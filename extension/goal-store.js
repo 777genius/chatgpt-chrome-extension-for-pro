@@ -57,7 +57,15 @@
       const path=requireUrl(url),name=key(path);
       return (await storage.get(name))[name]||null;
     }
+    function journalFailureScope(record) {
+      return JSON.stringify([record.phase,record.operation?.id||null,record.operation?.status||null,
+        record.expectedPromptKey||null,record.lastConfirmedOperation?.id||null,record.manualStartedAt||null]);
+    }
+    function currentJournalFailure(record) {
+      return record.recoveryJournalFailure?.scope===journalFailureScope(record);
+    }
     async function save(record) {
+      if(record.recoveryJournalFailure&&!currentJournalFailure(record))delete record.recoveryJournalFailure;
       await storage.set({[key(record.url)]:record});
       for(const [id,entry] of recoveryProofs)
         if(entry.url===record.url&&id!==record.operation?.id)recoveryProofs.delete(id);
@@ -470,8 +478,26 @@
     }
     function view(record) {
       if(!record)return null;
-      const {operation, ...safe}=record;
-      return {...safe,operation:operation?{id:operation.id,kind:operation.kind,status:operation.status,createdAt:operation.createdAt}:null};
+      const {operation, recoveryJournalFailure, ...safe}=record;
+      return {...safe,...(currentJournalFailure(record)?{recoveryJournalFailure}:{}),
+        operation:operation?{id:operation.id,kind:operation.kind,status:operation.status,createdAt:operation.createdAt}:null};
+    }
+    // A damaged or incomplete suffix is never evidence. Persist only a
+    // diagnostic for the exact still-current operation; do not write another
+    // audit event to the damaged journal or change any send authority.
+    async function recordJournalRecoveryFailure({url,tabId,expectedRecord,errorCode}) {
+      const target=requireUrl(url);requireTab(tabId);
+      return serialize(async()=>{
+        const old=await read(target);
+        if(!old||JSON.stringify(old)!==JSON.stringify(expectedRecord)||
+            !['blocked','stopped','waiting','paused','preparing','sending','clicked','recovering'].includes(old.phase))return {ok:false};
+        const code=['GOAL_JOURNAL_SCOPE','GOAL_JOURNAL_META','GOAL_JOURNAL_EVENT','GOAL_JOURNAL_ANCHOR','GOAL_JOURNAL_HEAD','GOAL_JOURNAL_SNAPSHOT'].includes(errorCode)
+          ?errorCode:'GOAL_JOURNAL_STORAGE';
+        const diagnostic={scope:journalFailureScope(old),code};
+        if(JSON.stringify(old.recoveryJournalFailure)!==JSON.stringify(diagnostic))
+          await save({...old,recoveryJournalFailure:diagnostic});
+        return {ok:true};
+      });
     }
     async function event(kind,record,tabId,details={},options) {
       return appendJournal({kind:'goal.'+kind,sourceUrl:record.url,operationId:record.operation?.id||record.id,
@@ -1489,7 +1515,7 @@
       if(early&&deferEarlyCompletion!==true)await completion(early);
     }
 
-    return Object.freeze({diagnostics:()=>({pending:pendingTasks,stage:queueStage}),get,start,composerGet,composerObserve,composerObserveBlockedRequest,composerArm,composerDisarm,composerIntent,composerRequest,composerObserveOrigin,composerFollowup,composerBind,composerRestore,restoreBoundHandoff,recoverTab,control,resumeObserved,resumeWithSupplements,expireQueuedResume,rebindPrompt,retryPreparation,check,intent,authorize,report,recoverAcknowledgement,clearStoppedPreparation,adoptObservedManuals,completion,manual,manualBind,retry,handoffBegin,contextSnapshot,handoffAfterUnsent,handoffFailed,handoffPreparationReady,handoffSourceCompleted,handoffConfirm,handoffRetryBind,stageHandoffCompletion,
+    return Object.freeze({diagnostics:()=>({pending:pendingTasks,stage:queueStage}),get,recordJournalRecoveryFailure,start,composerGet,composerObserve,composerObserveBlockedRequest,composerArm,composerDisarm,composerIntent,composerRequest,composerObserveOrigin,composerFollowup,composerBind,composerRestore,restoreBoundHandoff,recoverTab,control,resumeObserved,resumeWithSupplements,expireQueuedResume,rebindPrompt,retryPreparation,check,intent,authorize,report,recoverAcknowledgement,clearStoppedPreparation,adoptObservedManuals,completion,manual,manualBind,retry,handoffBegin,contextSnapshot,handoffAfterUnsent,handoffFailed,handoffPreparationReady,handoffSourceCompleted,handoffConfirm,handoffRetryBind,stageHandoffCompletion,
       context:async url=>{const record=await getRaw(url);return record&&(!['moved','completed','stopped','blocked'].includes(record.phase)||retryBlockedForHandoff(record))?policy.handoffText(record):'';}});
   }
   const api=Object.freeze({create});

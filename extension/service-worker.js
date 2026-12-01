@@ -2446,7 +2446,7 @@ async function reconcileStoppedGoalPreparation(tabId,url) {
   };
   const writer=journalQueue;await writer.catch(()=>{});
   if(journalFailure||ingressChanged())return;
-  let journal;try{journal=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,scope);}catch{return;}
+  let journal;try{journal=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,scope);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:goal,errorCode:error?.code});return;}
   const p=proof(journal);if(!p||ingressChanged())return;
   const probe=async args=>(await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args}))[0]?.result;
   const requests=journal.events.filter(e=>e.kind==='request.started');
@@ -2525,7 +2525,7 @@ async function reconcileStoppedGoalPreparation(tabId,url) {
   if(!latest?.ok||latest.url!==url||latest.isLatest!==true||latest.isReadOnly!==false||latest.userId!==last?.userId||
       latest.promptKey!==last.promptKey||latest.userText!==last.userText||latest.userSentAtMs!==last.userSentAtMs)return;
   const fresh=await probe([url,true]);
-  let final;try{final=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,journal);}catch{return;}
+  let final;try{final=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,journal);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:goal,errorCode:error?.code});return;}
   const q=proof(final),relevant=x=>x.events.filter(e=>e.operationId===op.id||handoff&&e.operationId===handoff.id||e.kind==='request.started');
   if(!q||q.release!==p.release||JSON.stringify(relevant(final))!==JSON.stringify(relevant(journal))||
       !fresh?.ok||fresh.isLatest!==true||fresh.isReadOnly!==false||fresh.userId!==latest.userId||fresh.userText!==latest.userText||
@@ -2602,7 +2602,7 @@ async function reconcileNativeGoalAcknowledgement(tabId,url,allowStopped=false) 
     stoppedProof=goalRecoveryProof(stoppedIngress,url);
     const writer=journalQueue;await writer.catch(()=>{});
     if(journalFailure||stoppedIngressChanged())return;
-    try{stoppedJournal=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,{url,goalId:record.id,operationId:op.id,tabIds:[op.tabId,tabId]});}catch{return;}
+    try{stoppedJournal=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,{url,goalId:record.id,operationId:op.id,tabIds:[op.tabId,tabId]});}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:record,errorCode:error?.code});return;}
     if(journalFailure||stoppedIngressChanged())return;
   }
   const proof=await readGoalAckProof(op.tabId,url,op,stoppedJournal);
@@ -2632,7 +2632,7 @@ async function reconcileNativeGoalAcknowledgement(tabId,url,allowStopped=false) 
   if(!latest?.ok||latest.url!==url||latest.nativeConversationId!==historical.nativeConversationId||latest.isLatest!==true||latest.isReadOnly!==false||
       timeline.at(-1)?.userId!==latest.userId||timeline.at(-1)?.promptKey!==latest.promptKey)return;
   let journal;
-  if(parked){try{journal=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,stoppedJournal);}catch{return;}}
+  if(parked){try{journal=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,stoppedJournal);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:record,errorCode:error?.code});return;}}
   else journal=await readJournal();
   const later=journal.events.filter(e=>e.kind==='request.started'&&(parked?
     e.sequence>proof.request.sequence:e.sourceUrl===url&&e.eventAt>proof.request.startedAt));
@@ -2650,7 +2650,7 @@ async function reconcileNativeGoalAcknowledgement(tabId,url,allowStopped=false) 
   if(!fresh?.ok||fresh.userId!==latest.userId||fresh.promptKey!==latest.promptKey||fresh.userText!==latest.userText||
       fresh.userSentAtMs!==latest.userSentAtMs||ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url)return;
   if(parked) {
-    let final;try{final=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,journal);}catch{return;}
+    let final;try{final=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,journal);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:record,errorCode:error?.code});return;}
     const relevant=value=>value.events.filter(e=>e.operationId===op.id||e.kind==='request.started');
     if(JSON.stringify(relevant(final))!==JSON.stringify(relevant(journal))||
         JSON.stringify(await readGoalAckProof(op.tabId,url,op,final))!==JSON.stringify(proof)||
@@ -3113,13 +3113,13 @@ async function reconcileGoalPreparation(tabId,url) {
   };
   const writer=journalQueue;await writer.catch(()=>{});
   if(journalFailure||ingressChanged())return;
-  let journal;try{journal=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,scope);}catch{return;}
+  let journal;try{journal=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,scope);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:goal,errorCode:error?.code});return;}
   if(!await noGrant(journal)||ingressChanged())return;
   const ready=await chrome.tabs.sendMessage(tabId,{type:'CHATGPT_GOAL_READINESS',url});
   if(!ready?.ok||ready.idle!==true||ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url)return;
-  let refreshed;try{refreshed=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,journal);}catch{return;}
+  let refreshed;try{refreshed=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,journal);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:goal,errorCode:error?.code});return;}
   if(!await noGrant(refreshed))return;
-  let final;try{final=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,refreshed);}catch{return;}
+  let final;try{final=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,refreshed);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:goal,errorCode:error?.code});return;}
   if(!proof(final)||JSON.stringify((await chrome.storage.local.get(key))[key])!==JSON.stringify(goal)||
       ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url||journalFailure||ingressChanged())return;
   if(ownGrant(final.meta.active?.[tabId])) {
@@ -3233,7 +3233,7 @@ async function reconcileUnstagedGoalFollowups(tabId,url) {
   if(!proofStillCurrent())return;
   const scope={url,goalId:goal.id,operationId:blocked?op.id:baseline.id,
     ...(blocked?{baselineOperationId:baseline.id}:{}),tabIds:[...owners]};
-  let journal;try{journal=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,scope);}catch{return;}
+  let journal;try{journal=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,scope);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:goal,errorCode:error?.code});return;}
   const noGrant=j=>{
     if(Object.entries(j.meta.active||{}).some(([owner,a])=>owners.has(Number(owner))||
         a.operationId===baseline.id||blocked&&a.operationId===op.id||a.chatUrl===url||a.sourceUrl===url))return false;
@@ -3321,7 +3321,7 @@ async function reconcileUnstagedGoalFollowups(tabId,url) {
   if(blocked&&(latest.generating!==false||latest.turnStatus!=='complete'||
       latest.assistantCompleted!==true||latest.assistantPhase!=='final_answer'))return;
   const fresh=await probe([url,true]);
-  let final;try{final=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,journal);}catch{return;}
+  let final;try{final=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,journal);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:goal,errorCode:error?.code});return;}
   const relevant=value=>value.events.filter(e=>e.operationId===baseline.id||blocked&&e.operationId===op.id||e.kind==='request.started');
   if(!sameLatest(fresh)||!noGrant(final)||JSON.stringify(relevant(final))!==JSON.stringify(relevant(journal))||
       JSON.stringify(await latestRequestReceipt(tabId))!==receiptSignature||JSON.stringify((await chrome.storage.local.get(key))[key])!==JSON.stringify(goal)||

@@ -197,6 +197,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
         message=phaseLabel(record)+' · '+record.continuations+' / '+record.maxContinuations+' continuations';
         if(record.deadlineAt)message+=' · deadline '+new Date(record.deadlineAt).toLocaleTimeString();
         if(record.reason)message+=' · '+record.reason;
+        if(record.recoveryJournalFailure)message+=' · Last recovery check could not verify the activity journal. Goal and history are preserved; no recovery was authorized. Review the activity log.';
         if(record.operation&&['blocked','stopped'].includes(record.phase))message+=record.operation.status==='reserved'
           ?' · Message was not sent. Resume verifies the saved operation before continuing.'
           :' · Previous send is unconfirmed. Resume verifies it before continuing. Your Goal and history are saved.';

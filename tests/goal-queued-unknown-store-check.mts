@@ -33,6 +33,26 @@ function fixture(status='intent') {
 }
 function limitsPreserved(actual:V,original:V){for(const name of ['id','goal','rules','startedAt','deadlineAt','maxMinutes','maxContinuations','continuations'])assert.equal(actual[name],original[name],name);}
 
+// A failed suffix proof is visible after restart, cannot change the saved
+// operation or grant, and cannot overwrite a later explicit control action.
+{
+  const h=fixture();await h.resume();const before=structuredClone(h.data[key]),events=h.events.length;
+  assert.equal((await h.store.recordJournalRecoveryFailure({url,tabId:7,expectedRecord:before,errorCode:'GOAL_JOURNAL_EVENT'})).ok,true);
+  const {recoveryJournalFailure,...unchanged}=h.data[key];
+  assert.equal(recoveryJournalFailure.code,'GOAL_JOURNAL_EVENT');assert.deepEqual(unchanged,before);
+  assert.equal((await h.fresh().get(url)).recoveryJournalFailure.code,'GOAL_JOURNAL_EVENT');
+  assert.deepEqual(h.data[metaKey].active[7],h.grant);assert.equal(h.events.length,events);assert.equal(h.messages.length,0);
+  const current=structuredClone(h.data[key]),writes=h.writes;
+  assert.equal((await h.store.recordJournalRecoveryFailure({url,tabId:7,expectedRecord:current,errorCode:'GOAL_JOURNAL_EVENT'})).ok,true);
+  assert.equal(h.writes,writes,'repeated failure does not rewrite the diagnostic');
+  await h.store.control({action:'stop',url,tabId:7,id:h.original.id});
+  const stopped=structuredClone(h.data[key]);
+  assert.equal((await h.store.recordJournalRecoveryFailure({url,tabId:7,expectedRecord:current,errorCode:'GOAL_JOURNAL_EVENT'})).ok,false);
+  assert.deepEqual(h.data[key],stopped,'stale diagnostic cannot overwrite explicit Stop');
+  assert.equal((await h.store.get(url)).recoveryJournalFailure,undefined);
+  assert.equal(h.messages.length,0);
+}
+
 // Queueing is only a persisted request for observation. Even a consumed
 // journal grant remains exactly consumed; it cannot be released by Resume.
 for(const status of ['intent','reserved','clicked']) {
