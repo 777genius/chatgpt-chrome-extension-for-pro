@@ -181,7 +181,8 @@ globalThis.ChatGPTGoalRecoveryJournal = (() => {
       });
     if([...owners].some(id=>!prior.owners.has(id))) {
       const sequences=new Set(events.map(event=>event.sequence));
-      for(let first=snapshot.head+1;first<=meta.sequence;first+=batchSize)
+      // A newly discovered owner may have ingress anywhere in the verified suffix.
+      for(let first=snapshot.firstSequence;first<=meta.sequence;first+=batchSize)
         await rows(storage,first,Math.min(meta.sequence,first+batchSize-1),(event,sequence)=>{
           validate(event,sequence);
           if(!sequences.has(sequence)&&ingress(event,owners,prior.scope)){events.push(immutable(event));sequences.add(sequence);}

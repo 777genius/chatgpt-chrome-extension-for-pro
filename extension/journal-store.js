@@ -479,7 +479,7 @@ function appendJournal(event, tab = {}, options = {}) {
           plan.sequence<intent.sequence&&intent.sequence<grant.sequence&&grant.sequence<proof.requestSequence&&
           grant.sequence<sent.sequence&&sent.sequence<clicked.sequence&&clicked.sequence<confirmed.sequence&&
           proof.requestSequence<confirmed.sequence&&confirmed.sequence<finished.sequence&&
-          typeof grant.text==='string'&&grant.text&&grant.text===sent.text&&
+          typeof grant.text==='string'&&grant.text&&grant.text===(sent.requestedText===undefined?sent.text:sent.requestedText)&&
           confirmed.confirmation==='native-user-and-request'&&confirmed.newPromptKey===binding.promptKey&&
           finished.clicked===true&&finished.confirmed===true);
       }
@@ -978,7 +978,7 @@ function journalRequest(kind, details) {
   const write=appendJournal({kind, tabId:details.tabId, requestId, attemptId:String(eventAt),
     eventAt, sourceUrl:details.documentUrl || details.initiator || '',
     statusCode:details.statusCode, error:details.error});
-  return kind==='request.started'?write.then(result=>({...result,requestId,eventAt})):write;
+  return kind==='request.started'?write.then(result=>({...result,kind,tabId:details.tabId,requestId,eventAt})):write;
 }
 let journalReadInFlight=null;
 function readJournal() {

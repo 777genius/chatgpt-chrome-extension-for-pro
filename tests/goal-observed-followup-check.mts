@@ -3,6 +3,8 @@ import {readFileSync} from 'node:fs';
 import {createContext,runInContext} from 'node:vm';
 const url='https://chatgpt.com/c/observed-followup',key='chatgpt-goal:'+url;
 const worker=readFileSync('extension/service-worker.js','utf8');
+const journal=readFileSync('extension/journal-store.js','utf8');
+const journalRequest=journal.slice(journal.indexOf('function journalRequest('),journal.indexOf('let journalReadInFlight='));
 const helper=worker.slice(worker.indexOf('const goalRequestObservations='),worker.indexOf('chrome.runtime.onMessage.addListener',worker.indexOf('const goalRequestObservations=')));
 async function fixture(phase='waiting') {
  const now=Date.now(),data:any={},events:any[]=[],messages:any[]=[];
@@ -17,8 +19,10 @@ async function fixture(phase='waiting') {
  const store=context.ChatGPTGoalStore.create({storage,uuid:()=> 'continuation-op',tabs:{get:async()=>({id:7,url}),sendMessage:async(_id:number,m:any)=>{messages.push(m);return {ok:true};}},appendJournal:async(e:any)=>{events.push(e);return {ok:true};}});context.goalController=store;
  data[key]={schema:1,id:'original',url,originUrl:url,goal:'Immutable objective',rules:'',phase,continuations:2,maxContinuations:30,maxMinutes:1440,startedAt:now-10000,manualStartedAt:now-10000,deadlineAt:now+3600000,expectedPromptKey:'/c/observed-followup|old',operation:null};
  runInContext(helper,context);
+ context.appendJournal=async(event:any)=>({ok:true,sequence:1,sourceUrl:event.sourceUrl});
+ runInContext(journalRequest,context);
  const event:any={sourceUrl:url,kind:'request.started',tabId:7,sequence:1,requestId:receipt.requestId,eventAt:receipt.startedAt},submission:any={userId:'submitted-user',userText:'User follow-up'};
- return {data,events,messages,native,receipt,event,submission,store,observe:(event:any,request:any,submission:any)=>context.observeSubmittedGoalRequest(7,event,request,submission),changed:()=>{changed=true;},stage:()=>context.stageObservedGoalFollowup(7,event,receipt,submission),bind:()=>context.bindNativeManualSupplement(7,url)};
+ return {data,events,messages,native,receipt,event,submission,store,observe:(event:any,request:any,submission:any)=>context.observeSubmittedGoalRequest(7,event,request,submission),journalRequest:()=>context.journalRequest('request.started',{tabId:7,requestId:receipt.requestId,timeStamp:receipt.startedAt,documentUrl:url}),changed:()=>{changed=true;},stage:()=>context.stageObservedGoalFollowup(7,event,receipt,submission),bind:()=>context.bindNativeManualSupplement(7,url)};
 }
 for(const phase of ['waiting','paused']) {
  const f=await fixture(phase),old=structuredClone(f.data[key]);await f.stage();await f.bind();
@@ -59,4 +63,13 @@ console.log('Observed Goal follow-up: missed UI send, native identity/text bindi
  const captured=[...(f.data[key].supplements||[]),...queued];
  assert.deepEqual(captured.map((x:any)=>x.requestId),['manual-request','second-request'],'both quick clarifications survive newer request receipts in ingress order');
  assert.equal(f.data[key].goal,'Immutable objective');assert.equal(f.messages.length,0);
+}
+
+// Use the real journalRequest adapter, rather than a fabricated enriched event.
+{
+ const f=await fixture();const event=await f.journalRequest();
+ assert.equal(event.kind,'request.started');assert.equal(event.tabId,7);
+ await f.observe(Promise.resolve(event),f.receipt,f.submission);await f.bind();
+ assert.equal(f.data[key].supplements?.length,1);assert.equal(f.data[key].supplements[0].requestId,f.receipt.requestId);
+ assert.equal(f.messages.length,0);
 }

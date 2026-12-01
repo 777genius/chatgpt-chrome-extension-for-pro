@@ -18,7 +18,9 @@ async function fixture(variant='valid') {
   await append({kind:'send.authorized',sourceUrl:url,operationId:previous,text});
   now+=1000;const startedAt=now;
   const request=await append({kind:'request.started',sourceUrl:url,requestId,eventAt:startedAt});
-  await append({kind:'send.dispatched',sourceUrl:url,operationId:previous,text});
+  await append({kind:'send.dispatched',sourceUrl:url,operationId:previous,
+    text:variant==='native-serialization'?'Continue with native serialization':text,
+    ...(variant==='native-serialization'||variant==='wrong-requested-payload'?{requestedText:variant==='native-serialization'?text:'Different'}:{})});
   await append({kind:'retry.clicked',sourceUrl:url,operationId:previous,requestId:'old-request'});
   await append({kind:'retry.confirmed',sourceUrl:url,operationId:previous,requestId:'old-request',confirmation:'native-user-and-request',newPromptKey:newKey});
   await append({kind:'retry.finished',sourceUrl:url,operationId:previous,clicked:true,confirmed:true});
@@ -46,8 +48,9 @@ await assert.rejects(()=>good.append({kind:'send.authorized',sourceUrl:url,opera
  await f.append({kind:'request.started',sourceUrl:url,requestId:'late-request',eventAt:f.now+5},{id:8,url});
  await assert.rejects(()=>f.append({kind:'send.authorized',sourceUrl:url,operationId:'next-op',text:'Continue again'}),'a new request before send invalidates the reservation');
 }
+const serialized=await fixture('native-serialization');assert.equal((await serialized.append(serialized.next)).ok,true,'verified native serialization does not invalidate the requested text');
 const unrelated=await fixture('other-chat');assert.equal((await unrelated.append(unrelated.next)).ok,true,'a positively identified different chat does not suppress recovery');
-for(const variant of ['missing-grant','wrong-prompt','unconfirmed','wrong-payload','write-error','new-request','unknown-request']) {
+for(const variant of ['missing-grant','wrong-prompt','unconfirmed','wrong-payload','wrong-requested-payload','write-error','new-request','unknown-request']) {
  const f=await fixture(variant);await assert.rejects(()=>f.append(f.next),/уже запускался/,variant+' must stay fenced');
 }
 console.log('Confirmed retry successor: exact durable chain permits one reservation; incomplete, ambiguous and racing chains remain fenced.');

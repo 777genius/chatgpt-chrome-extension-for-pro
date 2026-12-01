@@ -231,13 +231,19 @@ for(const patch of [
 
 // Appended reservation rebound records can reveal another ingress owner.
 {
-  const storage=fixture(),snapshot=await reader.read(storage,scope);
+  const storage=fixture();
+  storage.put({sequence:115,kind:'request.started',sourceUrl:foreign,tabId:8,requestId:'earlier-owner-request',eventAt:0});
+  const snapshot=await reader.read(storage,scope);
+  assert.equal(snapshot.events.some(event=>event.requestId==='earlier-owner-request'),false);
   storage.calls=[];storage.meta.sequence=150;
   storage.put({sequence:125,kind:'goal.reservation_rebound',operationId:'current-op',goalId:scope.goalId,sourceUrl:url,tabId:8,previousTabId:7});
   storage.put({sequence:140,kind:'request.started',sourceUrl:foreign,tabId:8,requestId:'rebound-owner-request',eventAt:0});
   const fresh=await reader.refresh(storage,snapshot);
   assert.ok(fresh.events.some(event=>event.requestId==='rebound-owner-request'),'refresh discovers ingress for a rebound operation owner');
-  assert.ok(storage.sequences().every(sequence=>sequence>snapshot.head),'owner catch-up never rereads prior history');
+  assert.ok(fresh.events.some(event=>event.requestId==='earlier-owner-request'),'refresh also discovers earlier ingress in the verified suffix');
+  assert.ok(storage.sequences().every(sequence=>sequence>=snapshot.firstSequence),'owner catch-up never reads before the verified suffix');
+  const freshRead=await reader.read(storage,scope);
+  assert.deepEqual(Array.from(fresh.events,e=>e.sequence),Array.from(freshRead.events,e=>e.sequence),'refresh and a fresh read retain the same ingress');
 }
 // Response-size retries keep the backwards creation boundary and never combine
 // foreign large payloads into a full-history allocation.
