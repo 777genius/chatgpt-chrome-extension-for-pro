@@ -53,13 +53,16 @@ globalThis.ChatGPTHandoffHistory = (() => {
         userId:confirms.length===1?confirms[0].userId:null,promptKey:confirms.length===1?confirms[0].promptKey:null});
     }
     const candidates=messages.map(message=>message.role==='user'?
-      automatic.filter(a=>a.text===message.text&&(a.userId&&message.id===a.userId||
+      automatic.filter(a=>(a.text===message.text||message.bodyOmitted===true&&a.text.length===message.textLength)&&(a.userId&&message.id===a.userId||
         a.promptKey&&message.promptKey===a.promptKey||Number.isFinite(message.sentAtMs)&&
           message.sentAtMs>=a.notBefore-10000&&message.sentAtMs<=a.at+120000&&message.sentAtMs<a.nextRequest)):[]);
     const clean=messages.filter((message,index)=>{
       // Native fallbackMarkdown escapes the underscore in an otherwise exact
       // marker. Preserve explanations and all other assistant content.
-      if(message.role==='assistant'&&/^GOAL\\?_(?:COMPLETE|BLOCKED)$/.test(message.text.trim()))return false;
+      if(message.role==='assistant'&&(message.terminalMarker===true||/^GOAL\\?_(?:COMPLETE|BLOCKED)$/.test(message.text.trim())))return false;
+      // Omitted user text is not proof of automatic provenance, but its
+      // possible matches still count against another message's uniqueness.
+      if(message.bodyOmitted===true)return true;
       const matches=candidates[index];
       if(matches.length!==1)return true;
       return candidates.filter(x=>x.includes(matches[0])).length!==1;
@@ -72,8 +75,8 @@ globalThis.ChatGPTHandoffHistory = (() => {
       const previous=grouped.at(-1);
       if(message.role==='assistant'&&typeof message.turnId==='string'&&message.turnId&&
           previous?.role==='assistant'&&previous.turnId===message.turnId) {
-        previous.text+='\n\n'+message.text;
-      } else grouped.push({...message});
+        previous.parts.push(message);
+      } else grouped.push({...message,parts:[message]});
     }
     const start=Math.max(0,grouped.length-limit);
     const tail=grouped.slice(start);
@@ -83,7 +86,10 @@ globalThis.ChatGPTHandoffHistory = (() => {
       const lastUser=grouped.slice(0,start).findLast(item=>item.role==='user');
       if(lastUser)tail.splice(0,1,lastUser);
     }
-    return tail.map(({role,text,id})=>({role,text,id}));
+    return tail.map(({role,id,parts})=>{
+      if(parts.some(part=>part.bodyOmitted===true))return {role,id,text:'',bodyOmitted:true};
+      return {role,id,text:parts.map(part=>part.text).join('\n\n')};
+    });
   }
   return Object.freeze({select,canFilter});
 })();

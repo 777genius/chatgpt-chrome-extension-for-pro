@@ -155,6 +155,17 @@ assert.match(selectedLong.at(-1).text,/Progress 199$/);
 const oversized=JSON.parse(JSON.stringify(runInContext('inspectChatError(0,true)',agentCtx)));
 assert.equal(oversized.incomplete,true);assert.equal(oversized.messages.length,0);
 assert.equal(oversized.historyDiagnostics.captureTooLarge,true,'oversized history is never returned as a complete partial capture');
+assert.ok(select(oversized.historyCandidates,[]).some((m:any)=>m.bodyOmitted===true),'required oversized agent turn remains incomplete');
+agentButton.__reactFiber$test.return.memoizedProps.entries=[
+ {id:'old-large',turn:{items:[{type:'user-message',messageId:'old-large-user',message:'Old task'},
+ {type:'assistant-message',messageId:'old-large-answer',phase:'final_answer',content:'X'.repeat(2000001)}]}},...nativePrior];
+const bounded=JSON.parse(JSON.stringify(runInContext('inspectChatError(0,true)',agentCtx)));
+assert.equal(bounded.historyDiagnostics.captureTooLarge,true);
+assert.equal(bounded.historyLoaded,true);
+assert.equal(bounded.messages.length,0,'partial raw capture is not itself a handoff');
+assert.ok(bounded.historyCandidates.some((m:any)=>m.id==='old-large-answer'&&m.bodyOmitted===true));
+assert.deepEqual(select(bounded.historyCandidates,[]),select(nativeLong.messages.filter((m:any)=>m.id.startsWith('prior-')),[]),
+ 'an oversized older answer does not evict the latest ten complete messages');
 
 for(const variant of ['https://chatgpt.com/c/source?model=pro','https://chatgpt.com/c/source#latest','https://chatgpt.com/c/source/']) {
  const equivalent=events.map(event=>({...event,sourceUrl:variant}));

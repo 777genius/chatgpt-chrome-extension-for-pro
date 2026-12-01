@@ -212,16 +212,12 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
   if (!entries||!historyBound) return { action, ...localNavigation, messages: [], incomplete: true, recoveryBinding,deliveryUserSentAtMs,
     historyDiagnostics:{entriesPresent:Boolean(entries),historyBound,historyReady,entryCount:entries?.length||0,...historyNativeState} };
   let captureTooLarge=false;
-  function messageText(item) {
-    if (item.type === 'user-message') return typeof item.message === 'string' ? item.message : '';
+  function assistantParts(item) {
     const fallbacks = (item.contentReferences || []).map((ref) => ref.model_dil_v2?.fallbackMarkdown).filter((text) => typeof text === 'string' && text.trim());
-    if (fallbacks.length) {
-      if(fallbacks.reduce((size,text)=>size+text.length,2*(fallbacks.length-1))>2000000){captureTooLarge=true;return '';}
-      return fallbacks.join('\n\n');
-    }
+    if (fallbacks.length) return fallbacks;
     const text = typeof item.content === 'string' ? item.content : '';
     // Never forward a placeholder as if it were the full assistant response.
-    return /::chatgpt-content-reference\{/.test(text) ? '' : text;
+    return [/::chatgpt-content-reference\{/.test(text) ? '' : text];
   }
   const eligiblePreamble=part=>part.type==='reasoning'&&part.presentation==='preamble'&&part.completed===true&&
     part.isTransient!==true&&typeof part.content==='string'&&Boolean(part.content.trim());
@@ -268,7 +264,7 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
         : eligibleAssistant(item) ? 'assistant' : null;
       if (role) {
         const sentAtMs=role==='user'?userTimes[userIndex++]?.sentAtMs:undefined;
-        all.push({ role, text:role==='user'?messageText(item):'',...(role==='assistant'?{nativeAssistant:item}:{}), id: item.messageId || `${entry.id}:${historyOffset+all.length}`,turnId,
+        all.push({ role, text:role==='user'&&typeof item.message==='string'?item.message:'',...(role==='assistant'?{nativeAssistant:item}:{}), id: item.messageId || `${entry.id}:${historyOffset+all.length}`,turnId,
           ...(role==='user'?{promptKey:location.pathname+'|'+entry.id+':'+itemIndex+':user'}:{}),
           ...(Number.isFinite(sentAtMs)?{sentAtMs}:{}) });
       }
@@ -282,17 +278,26 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
   // Its progress fragments are grouped as one message by the history filter.
   for(const [index,item] of all.entries())if(item.role==='assistant'&&assistantTurns.has(item.turnId))selected.add(index);
   const messages=[];let captureSize=0;
-  for(const [index,candidate] of all.entries()) {
+  // Reserve the body budget newest first. Keep metadata for omitted bodies
+  // so the worker can still apply the exact journal filter and detect whether
+  // any omitted message belongs to the required ten-message handoff.
+  for(let index=all.length-1;index>=0;index--) {
     if(!selected.has(index))continue;
-    // Native references are temporary and never cross the MAIN-world boundary.
-    const {nativeAssistant,...message}=candidate;
-    const text=nativeAssistant?messageText(nativeAssistant):message.text;
-    captureSize+=text.length;
-    // Fail closed before building more strings; never return a partial history.
-    if(captureTooLarge||captureSize>2000000)return {action,...localNavigation,messages:[],incomplete:true,recoveryBinding,deliveryUserSentAtMs,
-      historyDiagnostics:{entriesPresent:true,historyBound,historyReady,entryCount:entries.length,captureTooLarge:true,...historyNativeState}};
-    messages.push({...message,text});
+    const {nativeAssistant,...message}=all[index];
+    const parts=nativeAssistant?assistantParts(nativeAssistant):[message.text];
+    const textLength=parts.reduce((size,text)=>size+text.length,2*(parts.length-1));
+    if(captureSize+textLength>2000000) {
+      captureTooLarge=true;
+      messages.push({...message,text:'',bodyOmitted:true,textLength,
+        ...(message.role==='assistant'&&parts.length===1&&/^\s*GOAL\\?_(?:COMPLETE|BLOCKED)\s*$/.test(parts[0])?{terminalMarker:true}:{})});
+      continue;
+    }
+    captureSize+=textLength;
+    messages.push({...message,text:parts.join('\n\n')});
   }
+  messages.reverse();
+  if(captureTooLarge)return {action,...localNavigation,messages:[],historyCandidates:messages,incomplete:true,recoveryBinding,deliveryUserSentAtMs,
+    historyLoaded:historyReady===true,historyDiagnostics:{entriesPresent:true,historyBound,historyReady,entryCount:entries.length,captureTooLarge:true,...historyNativeState}};
   const shortHistory = messages.filter((item) => item.role === 'user').length < 50 ||
     messages.filter((item) => item.role === 'assistant').length < 50;
   return { action, ...localNavigation, messages, recoveryBinding,deliveryUserSentAtMs, historyLoaded:historyReady===true,

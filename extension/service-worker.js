@@ -3958,16 +3958,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             ChatGPTHandoffTitle.chatUrl((await chrome.tabs.get(sender.tab.id)).url)!==bindingUrl)return {ok:false,action:'unknown'};
         result={...result,deliveryRequestVerified:true};
       }
-      if(!message.captureHistory||!Array.isArray(result?.messages)||!result.messages.length)return {ok:true,...result};
+      const {historyCandidates,...visibleResult}=result||{};
+      const boundedFallback=message.captureHistory&&result?.historyDiagnostics?.captureTooLarge===true&&Array.isArray(historyCandidates);
+      const candidates=boundedFallback?historyCandidates:result?.messages;
+      if(!message.captureHistory||!Array.isArray(candidates)||!candidates.length)return {ok:true,...visibleResult};
       const url=ChatGPTHandoffTitle.chatUrl(sender.tab.url),journal=await readJournal();
       if(!url||!journal.ok||journal.storageError||
-          !ChatGPTHandoffHistory.canFilter(result.messages,journal.events,journal.meta)||
+          !ChatGPTHandoffHistory.canFilter(candidates,journal.events,journal.meta)||
           ChatGPTHandoffTitle.chatUrl((await chrome.tabs.get(sender.tab.id)).url)!==url)
         return {ok:false,action:'unknown'};
-      const lastNativeUserText=result.messages.filter(item=>item.role==='user').at(-1)?.text||'';
-      const messages=ChatGPTHandoffHistory.select(result.messages,journal.events,url);
+      const lastNativeUserText=candidates.filter(item=>item.role==='user').at(-1)?.text||'';
+      const messages=ChatGPTHandoffHistory.select(candidates,journal.events,url);
+      const requiredIncomplete=messages.some(item=>item.bodyOmitted===true||!item.text.trim())||
+        messages.reduce((size,item)=>size+item.text.length,0)>2000000;
+      if(requiredIncomplete||boundedFallback&&(!result.historyLoaded||!lastNativeUserText.trim()))
+        return {ok:true,...visibleResult,messages:[],incomplete:true};
       const short=messages.filter(item=>item.role==='user').length<50||messages.filter(item=>item.role==='assistant').length<50;
-      return {ok:true,...result,messages,lastNativeUserText,incomplete:result.incomplete||!messages.some(item=>item.role==='user')||short&&!result.historyLoaded};
+      return {ok:true,...visibleResult,messages,lastNativeUserText,incomplete:(!boundedFallback&&result.incomplete)||!messages.some(item=>item.role==='user')||short&&!result.historyLoaded};
     })().then(sendResponse)
       .catch(() => sendResponse({ ok: false, action: 'unknown' }));
     return true;
