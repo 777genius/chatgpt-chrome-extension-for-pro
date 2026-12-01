@@ -952,7 +952,7 @@ async function handleHandoffMessage(message, tabId) {
       await chrome.storage.local.set({[key]:record});
       return {ok:true,claimed:true,record};
     }
-    let acceptance=null,observedAcceptance=null;
+    let acceptance=null,observedAcceptance=null,observedCommit=null;
     if(message.type==='CHATGPT_HANDOFF_RECONCILE'||message.stage==='sent') {
       if(current.stage==='sent'){
         await goalController.handoffConfirm({deferEarlyCompletion:true,sourceUrl:current.sourceUrl,targetUrl:current.targetUrl,handoffId:current.id,tabId,acceptedUserId:current.acceptance?.messageId});
@@ -983,7 +983,10 @@ async function handleHandoffMessage(message, tabId) {
             args:[targetUrl,true,null,selection.startedAt,null,selection.submittedText]}))[0]?.result,
           getCurrent:async()=>({handoff:(await chrome.storage.local.get(key))[key],goal:await readGoal(current),
             targetUrl:ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)})});
-        if(observed?.acceptance&&proofStillCurrent()) {acceptance=observed.acceptance;observedAcceptance=observed.observedAcceptance;}
+        if(observed?.acceptance&&proofStillCurrent()) {
+          acceptance=observed.acceptance;observedAcceptance=observed.observedAcceptance;
+          observedCommit={expected:current,goal,meta:observed.journal.meta,proofStillCurrent};
+        }
       }
       if(!acceptance) {
         if(message.type==='CHATGPT_HANDOFF_RECONCILE')return {ok:true,record:current,confirmed:false};
@@ -1004,11 +1007,21 @@ async function handleHandoffMessage(message, tabId) {
       ...(acceptance?{acceptance:{messageId:acceptance.messageId,entryId:acceptance.entryId,targetUrl:acceptance.targetUrl,confirmedAt:Date.now()}}:{}),
       ...(observedAcceptance?{observedAcceptance}:{}),
       ...(message.stage==='sent'?{sentAt:Date.now()}: {}) };
-    await appendJournal({kind:`handoff.${message.stage}`,operationId:record.id,sourceUrl:record.sourceUrl,
-      targetUrl:record.targetUrl,reason:record.reason,...(record.preparationPhase?{preparationPhase:record.preparationPhase}:{})}, {id:tabId});
-    const lineageUrl=message.stage==='sent'&&record.naming?ChatGPTHandoffTitle.chatUrl(record.targetUrl):'';
-    await chrome.storage.local.set({ [key]: record,
-      ...(lineageUrl?{[`chatgpt-handoff-title:${lineageUrl}`]:{...record.naming,targetUrl:lineageUrl,transferred:true,confirmed:false}}:{}) });
+    const terminalEvent={kind:`handoff.${message.stage}`,operationId:record.id,sourceUrl:record.sourceUrl,
+      targetUrl:record.targetUrl,reason:record.reason,...(record.preparationPhase?{preparationPhase:record.preparationPhase}:{})};
+    if(observedCommit) {
+      try {await appendJournal(terminalEvent,{id:tabId},{handoffAcceptanceCAS:{...observedCommit,next:record}});}
+      catch(error) {
+        if(error?.code==='HANDOFF_ACCEPTANCE_CHANGED'&&message.type==='CHATGPT_HANDOFF_RECONCILE')
+          return {ok:true,record:current,confirmed:false};
+        throw error;
+      }
+    } else {
+      await appendJournal(terminalEvent,{id:tabId});
+      const lineageUrl=message.stage==='sent'&&record.naming?ChatGPTHandoffTitle.chatUrl(record.targetUrl):'';
+      await chrome.storage.local.set({ [key]: record,
+        ...(lineageUrl?{[`chatgpt-handoff-title:${lineageUrl}`]:{...record.naming,targetUrl:lineageUrl,transferred:true,confirmed:false}}:{}) });
+    }
     if(message.stage==='sent')
       await goalController.handoffConfirm({deferEarlyCompletion:true,sourceUrl:record.sourceUrl,targetUrl:record.targetUrl,handoffId:record.id,tabId,acceptedUserId:record.acceptance?.messageId});
     if(message.stage==='failed')await goalController.handoffFailed({sourceUrl:record.sourceUrl,handoffId:record.id,tabId,reason:record.reason});

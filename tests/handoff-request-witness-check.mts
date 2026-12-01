@@ -81,7 +81,19 @@ assert.equal(data[handoffKey].requestWitnesses.length,1,'duplicate delivery cann
 await runInContext('forgetRequestReceipts(7)',context);
 assert.equal(await runInContext("readRequestReceipt(7,{requestId:'actual-pipeline-post',startedAt:1450})",context),null);
 route=target;time=2000;
+// Simulate a worker interruption after the atomic acceptance write but
+// before the Goal migration. The next reconciliation must finish the same
+// operation without asking for native proof or appending a second sent event.
+context.goalController={...goals,handoffConfirm:async()=>{throw Error('synthetic worker interruption');}};
+await assert.rejects(handle({type:'CHATGPT_HANDOFF_RECONCILE',id:'pipeline-transfer'}),/synthetic worker interruption/);
+assert.equal(data[handoffKey].stage,'sent');
+assert.equal(data[sourceKey].phase,'handoff');
+const sentEvents=()=>Object.values(data).filter((row:any)=>row?.kind==='handoff.sent'&&row.operationId==='pipeline-transfer');
+assert.equal(sentEvents().length,1);
+assert.equal(data['chatgpt-journal:meta'].active[7],undefined,'the consumed grant is released with the accepted record');
+context.goalController=goals;
 const result=await handle({type:'CHATGPT_HANDOFF_RECONCILE',id:'pipeline-transfer'});
+assert.equal(sentEvents().length,1,'retry cannot duplicate the terminal event');
 assert.equal(result.record.stage,'sent','durable POST/body witness survives cache eviction and proves native acceptance');
 saved=data[handoffKey];
 assert.equal(saved.sendReceipt,undefined);assert.equal(saved.observedAcceptance.kind,'request-native');

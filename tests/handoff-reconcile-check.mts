@@ -48,7 +48,11 @@ function harness(dropReply=false,observed=false) {
       bindRequestOperationReceipt:async()=>true,
       inspectCompletedTurn:()=>({ok:true,url:targetUrl,isReadOnly:false,historicalUserBound:true,userId:'accepted-user-message',
         userText:entries[0].turn.items[0]?.message,userSentAtMs:100000,promptKey:'/c/target|accepted-turn:0:user',firstTurnMessageIds:['accepted-user-message']}),
-      appendJournal:async(event:RecordValue)=>{journal.push(structuredClone(event));if(event.kind!=='handoff.native_seed')storage.meta.active[7]={operationId:event.operationId,kind:event.kind,at:100000};return {ok:true};},
+      appendJournal:async(event:RecordValue,_tab?:RecordValue,options?:RecordValue)=>{
+        journal.push(structuredClone(event));if(event.kind!=='handoff.native_seed')storage.meta.active[7]={operationId:event.operationId,kind:event.kind,at:100000};
+        if(options?.handoffAcceptanceCAS){const next=options.handoffAcceptanceCAS.next;storage['chatgpt-handoff:7']=structuredClone(next);
+          if(next.naming)storage['chatgpt-handoff-title:'+next.targetUrl]={...next.naming,targetUrl:next.targetUrl,transferred:true,confirmed:false};}
+        return {ok:true};},
       chrome:{runtime:{onMessage:{addListener:(fn:typeof listener)=>{listener=fn;}}},
         storage:{local:{get:async(input:string|string[])=>structuredClone(Object.fromEntries((Array.isArray(input)?input:[input]).map(key=>[key,storage[key]]))),set:async(value:RecordValue)=>{Object.assign(storage,structuredClone(value));}}},
         tabs:{get:async()=>({id:7,url:location.href})},

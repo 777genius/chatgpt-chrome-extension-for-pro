@@ -367,13 +367,18 @@ function appendJournal(event, tab = {}, options = {}) {
         savedMeta=(await chrome.storage.local.get(JOURNAL_META))[JOURNAL_META];
       }
     }
-    const goalCAS=options?.goalCAS;
+    const goalCAS=options?.goalCAS, handoffCAS=options?.handoffAcceptanceCAS;
     const existingGoalCAS=goalCAS?(await chrome.storage.local.get(GOAL_CAS_RECEIPT))[GOAL_CAS_RECEIPT]:null;
     const goalFenceChanged=()=>Object.assign(new Error('Goal или журнал изменились до подтверждения ответа'),{journalPolicy:true,code:'GOAL_FENCE_CHANGED'});
     // A CAS refusal must not even write a legacy metadata migration. The
     // caller can retry after normal journal initialization has completed.
     if(goalCAS&&(!savedMeta||savedMeta.retrySchema!==1||savedMeta.handoffSourceClaimSchema!==1||
         savedMeta.retrySendClaimSchema!==2||journalFailure||existingGoalCAS!==null&&existingGoalCAS!==undefined))throw goalFenceChanged();
+    // Only the internal receiptless acceptance path supplies this proof. It
+    // acknowledges a historical send, never authorizes a new click.
+    const handoffRace=()=>Object.assign(new Error('Handoff acceptance changed before commit'),{journalPolicy:true,code:'HANDOFF_ACCEPTANCE_CHANGED'});
+    if(handoffCAS&&(goalCAS||event.kind!=='handoff.sent'||journalFailure||
+        JSON.stringify(savedMeta)!==JSON.stringify(handoffCAS.meta)))throw handoffRace();
     const meta = retryDraftMetadata(await retryMetadata(savedMeta || { sequence: 0, startedAt: Date.now() }));
     // Save a legacy replay even if the requested operation is then refused.
     // This checkpoint changes metadata only, under the same serialized writer.
@@ -895,10 +900,32 @@ function appendJournal(event, tab = {}, options = {}) {
       if(!retryCAS.expected?.blocked||retryCAS.next?.blocked!==false)throw Object.assign(
         new Error('Автоповтор изменился до восстановления'),{journalPolicy:true,code:'RETRY_LEGACY_RACE'});
     }
+    let handoffChanges={};
+    if(handoffCAS) {
+      const {expected,next,goal,proofStillCurrent}=handoffCAS;
+      const source=retryDraftUrl(event.sourceUrl),target=retryDraftUrl(event.targetUrl),key='chatgpt-handoff:'+tabId;
+      if(!source||!target||source===target||!Number.isInteger(tabId)||tabId<0||
+          !expected||!next||!goal||expected.id!==operationId||next.id!==operationId||
+          !['sending','awaiting-confirmation'].includes(expected.stage)||expected.sendReceipt||expected.acceptance||
+          next.stage!=='sent'||next.sourceUrl!==expected.sourceUrl||retryDraftUrl(expected.sourceUrl)!==source||
+          retryDraftUrl(next.targetUrl)!==target||next.acceptance?.targetUrl!==target||
+          next.observedAcceptance?.operationId!==operationId||next.observedAcceptance?.kind!=='request-native'||
+          !next.acceptance?.messageId||next.acceptance.messageId!==next.observedAcceptance.submittedUserId||
+          goal.id!==expected.goalId||goal.handoffId!==operationId||goal.handoffTabId!==tabId||goal.phase!=='handoff'||
+          typeof proofStillCurrent!=='function'||!proofStillCurrent())throw handoffRace();
+      const goalKey='chatgpt-goal:'+source,stored=await chrome.storage.local.get([key,goalKey]);
+      if(JSON.stringify(stored[key])!==JSON.stringify(expected)||JSON.stringify(stored[goalKey])!==JSON.stringify(goal)||
+          retryDraftUrl((await chrome.tabs.get(tabId)).url)!==target||journalFailure||!proofStillCurrent())throw handoffRace();
+      // The terminal audit, release of the consumed grant, accepted record and
+      // title lineage are persisted in one storage write. A lost worker reply
+      // can replay the existing sent state without creating a second event.
+      handoffChanges={[key]:next,...(next.naming?{['chatgpt-handoff-title:'+target]:{
+        ...next.naming,targetUrl:target,transferred:true,confirmed:false}}:{})};
+    }
     const provisional=goalCAS?{schema:1,url:goalCAS.url,tabId,sequence,kind:event.kind,expected:goalCAS.expected,next:goalCAS.next}:null;
     await chrome.storage.local.set({ [`${JOURNAL_PREFIX}${String(sequence).padStart(12, '0')}`]: entry,
       [JOURNAL_META]: updatedMeta,...(goalCASKey?{[goalCASKey]:goalCAS.next,[GOAL_CAS_RECEIPT]:provisional}:{}),
-      ...(retryCAS?{[RETRY_CAS_RECEIPT]:{schema:1,...retryCAS}}:{}) });
+      ...(retryCAS?{[RETRY_CAS_RECEIPT]:{schema:1,...retryCAS}}:{}),...handoffChanges });
     if(retryCAS&&protectedIngressChanged()) {
       await recoverProvisionalRetryCASLocked();
       throw Object.assign(new Error('Запрос изменился до восстановления автоповтора'),{journalPolicy:true,code:'RETRY_LEGACY_RACE'});
