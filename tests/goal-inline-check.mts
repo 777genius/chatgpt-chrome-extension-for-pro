@@ -371,6 +371,32 @@ for(const order of ['old-arm-first','stop-first']) {
   const count=f.calls.length;await f.advance(1000);assert.equal(f.calls.length,count);f.instance.dispose();
 }
 
+// Allocating the root chat retires an in-flight observation without keeping
+// Restore disabled forever. Its stale reply cannot replace the new snapshot.
+{
+  const root='https://chatgpt.com/',f=fixture(root);await tick();f.click(f.toggle());await tick();
+  const armed=f.composerState()!;
+  await f.instance.manualIntent({text:'Original objective before allocation',baselineKey:'',eventAt:f.now()});
+  const saved=f.composerState()!,oldGet=deferred<Result>(),freshGet=deferred<Result>();
+  f.respond(value=>value.action==='get'?(value.url===root?oldGet.promise:freshGet.promise):
+    {ok:true,pending:true,url:value.url,composer:saved});
+  const oldReading=f.instance.refresh();
+  assert.equal(f.calls.at(-1)!.url,root);
+  f.setUrl(chat);const freshReading=f.instance.refresh();
+  assert.equal(f.calls.at(-1)!.action,'get');
+  assert.equal(f.calls.at(-1)!.url,chat,'allocation must allow a fresh read while the obsolete root GET is outstanding');
+  freshGet.resolve({ok:true,url:chat,composer:saved});await freshReading;await tick();
+  f.details().click();
+  assert.equal(f.action('restore').hidden,false);
+  assert.equal(f.action('restore').disabled,false,'a completed current read releases Restore even before the obsolete read settles');
+  oldGet.resolve({ok:true,url:root,composer:armed});await oldReading;await tick();
+  assert.match(f.toggle().getAttribute('aria-description')||'',/Confirmation pending/,'an obsolete root reply cannot replace the saved intent');
+  assert.equal(f.action('restore').disabled,false);
+  assert.equal(f.toggle().disabled,false);
+  assert.deepEqual(f.composerState(),saved,'observation preserves the original objective and limits');
+  assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+
 // The worker can confirm allocation before this page's route event arrives.
 // Keep the first-message intent pending and paint a Goal only on its real URL.
 {

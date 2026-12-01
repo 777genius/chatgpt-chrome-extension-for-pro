@@ -273,6 +273,9 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       route=next;epoch++;sequence++;
       if(allocation) {
         binding.allocated=next;
+        // The obsolete root read can no longer clear its own loading flag.
+        // Keep a captured Arm/intent action's separate busy ownership intact.
+        loading=false;pendingRefresh=false;
         if(record&&policy.canonical(record.url)!==next)record=null;
         return true;
       }
