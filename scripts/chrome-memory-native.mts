@@ -14,7 +14,7 @@ export function createNativeCensus(config:{port:number;token:string}):NativeTabC
   catch{throw new NativeCensusFault('native-census-transport-failed');}
   const value=await response.json() as {result?:any;error?:{code?:string}};
   if(!response.ok||value.error||!Object.hasOwn(value,'result')){
-   const safe=new Set(['native-census-busy','native-observation-timeout','native-metadata-unavailable','owned-native-page-changed','native-page-not-ready','native-lease-mismatch']);
+   const safe=new Set(['native-census-busy','native-observation-timeout','native-metadata-unavailable','owned-native-page-changed','native-page-not-ready','native-lease-mismatch','native-cleanup-outcome-unresolved']);
    throw new NativeCensusFault(safe.has(value.error?.code||'')?value.error!.code!:'native-census-bridge-failed');
   }return value.result;
  };
@@ -25,6 +25,29 @@ export function createNativeCensus(config:{port:number;token:string}):NativeTabC
   return rows as NativeTabState[];
  };
  read.prepare=async()=>{const status=await request('/native/status');if(status?.leaseActive===true)throw new NativeCensusFault('native-census-busy');const result=await request('/native/begin');if(typeof result?.lease!=='string'||!result.lease)throw new NativeCensusFault('native-lease-not-confirmed');lease=result.lease;};
- read.dispose=async()=>{if(!lease)return;const result=await request('/native/end',{lease});if(result?.restored!==true)throw Error('native-census-cleanup-not-confirmed');lease=null;};
+ read.dispose=async()=>{
+  if(!lease)return;
+  const ownedLease=lease;
+  let result:any;
+  try{result=await request('/native/end',{lease:ownedLease});}
+  catch(error){
+   if(!(error instanceof NativeCensusFault)||error.code!=='native-cleanup-outcome-unresolved')throw error;
+   // An already issued read may settle after its observation timeout. Never
+   // retry a mutation with unknown outcome or adopt another client's lease.
+   const deadline=performance.now()+10000;
+   while(performance.now()<deadline){
+    const status=await request('/native/status');
+    if(lease!==ownedLease||status?.leaseActive!==true||status.recoveryProof?.lease!==ownedLease||
+      status.unknownMutationCount!==0||!Number.isInteger(status.pendingCount)||status.pendingCount<0)throw error;
+    if(status.pendingCount===0&&status.lifecycleBusy===false){
+     result=await request('/native/end',{lease:ownedLease});break;
+    }
+    await new Promise(resolve=>setTimeout(resolve,Math.min(250,Math.max(0,deadline-performance.now()))));
+   }
+   if(result===undefined)throw error;
+  }
+  if(result?.restored!==true)throw Error('native-census-cleanup-not-confirmed');
+  lease=null;
+ };
  return read;
 }

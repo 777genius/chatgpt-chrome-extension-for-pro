@@ -7,7 +7,7 @@ import {installNativeMemoryRoutes} from '../scripts/memory-bridge-native.mts';
 async function fixture() {
  const server=createServer();let listener:(event:{data:string})=>void=()=>{};
  let next=0,url='chrome://chrome-urls/',present=true,restore=false,closeSuccess=true;
- let holdCensus=false,held:number|undefined,throwClose=false;
+ let holdCensus=false,holdGc=false,held:number|undefined,throwClose=false;
  let notReadyReads=0,onNotReady=()=>{};
  const methods:string[]=[];
  const reply=(id:number,result:unknown)=>listener({data:JSON.stringify({id,result})});
@@ -20,6 +20,7 @@ async function fixture() {
   else if(v.method==='Target.getTargets')result={targetInfos:present?[{targetId:'owned-diagnostic',type:'page',url}]:[]};
   else if(v.method==='Page.navigate')url=v.params.url+'/';
   else if(v.method==='Target.closeTarget'){result={success:closeSuccess};if(closeSuccess)present=false;}
+  else if(v.method==='HeapProfiler.collectGarbage'&&holdGc){held=v.id;return;}
   else if(v.method==='Runtime.evaluate'){
    if(v.params.expression.includes('getTabDiscardsInfo')){
     if(holdCensus){held=v.id;return;}result={result:{value:[{url:'https://synthetic.invalid/',loading:'loaded',visibility:'hidden'}]}};
@@ -37,7 +38,7 @@ async function fixture() {
  const address=server.address();assert(address&&typeof address!=='string');
  const request=async(path:string,body:unknown={})=>{const response=await fetch(`http://127.0.0.1:${address.port}${path}`,{method:'POST',headers:{Authorization:'Bearer synthetic'},body:JSON.stringify(body)});return await response.json() as any;};
  const begin=async()=>{const response=await request('/native/begin');assert(response.result?.lease);return {lease:response.result.lease,target:'owned-diagnostic',session:'owned-session',restore};};
- return {request,begin,methods,reply,set notReadyReads(v:number){notReadyReads=v;},set onNotReady(v:()=>void){onNotReady=v;},get held(){return held;},set holdCensus(v:boolean){holdCensus=v;},set present(v:boolean){present=v;},set restore(v:boolean){restore=v;},set closeSuccess(v:boolean){closeSuccess=v;},set throwClose(v:boolean){throwClose=v;},set url(v:string){url=v;},close:()=>new Promise<void>(resolve=>server.close(()=>resolve()))};
+ return {request,begin,methods,reply,set notReadyReads(v:number){notReadyReads=v;},set onNotReady(v:()=>void){onNotReady=v;},get held(){return held;},set holdCensus(v:boolean){holdCensus=v;},set holdGc(v:boolean){holdGc=v;},set present(v:boolean){present=v;},set restore(v:boolean){restore=v;},set closeSuccess(v:boolean){closeSuccess=v;},set throwClose(v:boolean){throwClose=v;},set url(v:string){url=v;},close:()=>new Promise<void>(resolve=>server.close(()=>resolve()))};
 }
 {
  const f=await fixture();try{
@@ -107,3 +108,22 @@ for(const restore of [false,true]){
  }finally{if(descriptor)Object.defineProperty(performance,'now',descriptor);else delete (performance as unknown as {now?:unknown}).now;}
 }
 console.log('Native relay recovery: exact ownership, pending acknowledgements, ambiguous sends and absent target restoration fences passed.');
+
+ // Accelerate only the synthetic 60 s GC timer, leaving production deadlines intact.
+{
+ const f=await fixture(),original=globalThis.setTimeout;
+ try{
+  f.holdGc=true;let observedTimeout=false;
+  globalThis.setTimeout=((callback:Parameters<typeof setTimeout>[0],delay?:number,...args:any[])=>{
+   if(delay===60000){observedTimeout=true;return original(callback,1,...args);}
+   return original(callback,delay,...args);
+  }) as typeof setTimeout;
+  const gc=await f.request('/memory-gc',{method:'HeapProfiler.collectGarbage',sessionId:'synthetic-isolate'});
+  assert.equal(observedTimeout,true);assert.equal(gc.error.code,'native-observation-timeout');
+  const status=(await f.request('/native/status')).result;
+  assert.equal(status.pendingCount,1);assert.equal(status.unknownMutationCount,0);
+  assert.equal((await f.request('/native/begin')).error.code,'native-cleanup-outcome-unresolved');
+  f.reply(f.held!,{});const proof=await f.begin();
+  assert.equal((await f.request('/native/end',proof)).result.restored,true);
+ }finally{globalThis.setTimeout=original;await f.close();}
+}

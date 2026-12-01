@@ -20,7 +20,7 @@ export function installNativeMemoryRoutes(owner:Owner) {
  socket.addEventListener('message',event=>{let value;try{value=JSON.parse(String(event.data));}catch{return;}const item=pending.get(value.id);if(!item)return;pending.delete(value.id);clearTimeout(item.timer);value.error?item.reject(Error('native-cdp-command-failed')):item.resolve(value.result);});
  const call=(method:string,params:Record<string,unknown>={},sessionId?:string,timeout=5000):Promise<any>=>new Promise((resolve,reject)=>{
   if(socket.readyState!==1){reject(Error('existing-browser-socket-unavailable'));return;}
-  const id=nextId(),timer=setTimeout(()=>{if(!['Target.getTargets','Runtime.evaluate'].includes(method)||params.awaitPromise===true&&String(params.expression).includes('button.click()'))unknownMutations.add(id);reject(Error('native-observation-timeout'));},timeout);
+  const id=nextId(),timer=setTimeout(()=>{if(!['Target.getTargets','Runtime.evaluate','HeapProfiler.collectGarbage'].includes(method)||params.awaitPromise===true&&String(params.expression).includes('button.click()'))unknownMutations.add(id);reject(Error('native-observation-timeout'));},timeout);
   pending.set(id,{resolve,reject,timer});try{socket.send(JSON.stringify({id,method,params,...(sessionId?{sessionId}:{})}));}catch{pending.delete(id);clearTimeout(timer);unknownMutations.add(id);reject(Error('existing-browser-socket-send-failed'));}
  });
  const evaluate=async(expression:string,timeout=5000)=>{const result=await call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true},lease?.session,timeout);if(result.exceptionDetails){if(expression.includes('button.click()'))unknownMutations.add(-1);throw Error('native-metadata-unavailable');}return result.result?.value;};
