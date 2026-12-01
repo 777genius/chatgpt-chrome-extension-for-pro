@@ -5,6 +5,9 @@ import { parseHTML } from 'linkedom';
 const source=readFileSync('extension/memory-maintenance.js','utf8')+'\n'+readFileSync('extension/handoff-title.js','utf8')+'\n'+readFileSync('extension/content-script.js','utf8');
 const probe=readFileSync('extension/page-probe.js','utf8');
 const workerSource=readFileSync('extension/service-worker.js','utf8');
+const journalSource=readFileSync('extension/journal-store.js','utf8');
+const ingressHelpers=journalSource.slice(journalSource.indexOf('const journalIngressByTab ='),journalSource.indexOf('async function hasProvisionalGoalCAS'))+
+ journalSource.slice(journalSource.indexOf('function retryDraftUrl('),journalSource.indexOf('function retryAttemptAtOrAfter('));
 const seedHandler=workerSource.slice(workerSource.indexOf("  if (message?.type === 'CHATGPT_INSPECT_HANDOFF_SEED')"),workerSource.indexOf("  if (message?.type === 'CHATGPT_INSPECT_ATTACHMENT')"));
 const handoffWorker=workerSource.slice(workerSource.indexOf('const handoffWrites ='),workerSource.indexOf('chrome.runtime.onMessage.addListener'));
 function testClock() {
@@ -320,7 +323,7 @@ async function transferCheck(long=false,ambiguous=false,hiddenFirstPrompt=false,
      if(!lateTarget)clock.setTimeout(()=>{loc.href='https://chatgpt.com/c/target';loc.pathname='/c/target';},300);
    }else{loc.href='https://chatgpt.com/c/target';loc.pathname='/c/target';}
  });
- runInContext(readFileSync('extension/goal-policy.js','utf8')+'\n'+readFileSync('extension/goal-store.js','utf8')+'\nconst goalController=ChatGPTGoalStore.create({storage:chrome.storage.local,tabs:chrome.tabs,appendJournal});\n'+probe+'\n'+handoffWorker+'\n'+source,context);
+ runInContext(readFileSync('extension/goal-policy.js','utf8')+'\n'+readFileSync('extension/goal-store.js','utf8')+'\nconst goalController=ChatGPTGoalStore.create({storage:chrome.storage.local,tabs:chrome.tabs,appendJournal});\n'+probe+'\n'+ingressHelpers+'\n'+handoffWorker+'\n'+source,context);
  const alert=document.createElement('aside');alert.setAttribute('role','alert');alert.className='text-danger';alert.innerHTML=`<div>${restoredUnknown?'Unknown error':'最大長'}</div><button>新しいチャット</button>`;
  if(restoredUnknown)(alert.querySelector('button')! as any).__reactFiber$test={memoizedProps:{children:{props:{id:'chatgptConversations.responseError.startNewChat'}}},return:{memoizedProps:{isChatConversation:true,conversationId:'source',isConversationFetching:false,isConversationLoading:false,hasLoadError:false,entries:messages.map(m=>({id:m.id,turn:{items:[m.role==='user'?{type:'user-message',messageId:m.id,message:m.text}:{type:'assistant-message',phase:'final_answer',messageId:m.id,content:m.text}]}}))},return:null}};
  if(effortOptions.escalate){
