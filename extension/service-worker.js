@@ -623,6 +623,7 @@ async function recoverHandoffReadiness(tabId, expected) {
     if(current?.id!==expected.id||current.stage!=='failed'||
         current.reason!=='Не удалось дождаться готовности нового чата'||current.sendReceipt||
         (current.preparationRecoveries||0)>=3)return current;
+    const ingressAtStart=journalIngressSnapshot(tabId,current.sourceUrl);
     const tab=await chrome.tabs.get(tabId);
     if(tab.url!=='https://chatgpt.com/'||tab.status!=='complete'||(current.targetUrl&&current.targetUrl!==tab.url))return current;
     const journal=await readJournal();
@@ -668,7 +669,8 @@ async function recoverHandoffReadiness(tabId, expected) {
       ?latestGoal?.id===current.goalId&&(current.goalRequired!==false&&activeGoalBound||
         current.goalRequired!==true&&terminalGoalBound)
       :!latestGoal;
-    if(JSON.stringify(latest)!==JSON.stringify(current)||finalTab?.url!==tab.url||finalTab?.status!=='complete'||!goalStillBound)
+    if(JSON.stringify(latest)!==JSON.stringify(current)||finalTab?.url!==tab.url||finalTab?.status!=='complete'||
+        !goalStillBound||journalIngressChanged(ingressAtStart,tabId,current.sourceUrl,{}))
       return latest||current;
     await chrome.storage.local.set({[key]:record});
     return record;
