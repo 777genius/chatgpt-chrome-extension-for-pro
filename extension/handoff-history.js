@@ -87,7 +87,7 @@ globalThis.ChatGPTHandoffHistory = (() => {
       if(lastUser)tail.splice(0,1,lastUser);
     }
     return tail.map(({role,id,parts})=>{
-      if(parts.some(part=>part.bodyOmitted===true))return {role,id,text:'',bodyOmitted:true};
+      if(parts.some(part=>part.bodyOmitted===true||!part.text.trim()))return {role,id,text:'',bodyOmitted:true};
       return {role,id,text:parts.map(part=>part.text).join('\n\n')};
     });
   }
