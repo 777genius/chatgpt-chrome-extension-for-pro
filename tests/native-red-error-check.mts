@@ -41,7 +41,14 @@ entry.turn.status='pending';assert.equal(inspect().action,'unknown','unsupported
 alert.getClientRects=()=>[];assert.equal(inspect().action,'unknown');delete alert.getClientRects;
 const newer=document.createElement('div');newer.setAttribute('data-message-author-role','user');document.querySelector('main')!.append(newer);assert.equal(inspect().action,'unknown');newer.remove();
 alert.firstChild!.textContent=terminal;fiber.memoizedProps.children={props:{id:'chatgptConversations.responseError.retry'}};
-assert.equal(inspect().action,'new-chat','exact terminal error wins even with a Retry CTA');button.remove();assert.equal(inspect().action,'new-chat','buttonless terminal error remains terminal');alert.append(button);delete fiber.memoizedProps.children;
+assert.equal(inspect().action,'new-chat','exact terminal error wins even with a Retry CTA');
+assert.equal(inspect().localNavigation,'retry','terminal classification must preserve the actual local Retry action');
+assert.equal(runInContext('inspectChatError(0,true).localNavigation',context),'retry','history inspection must preserve the action distinction');
+fiber.memoizedProps.children=[{props:{id:'chatgptConversations.responseError.retry'}},{props:{id:'chatgptConversations.responseError.startNewChat'}}];
+assert.equal(inspect().localNavigation,'unverified','conflicting native controls must not be treated as verified navigation');
+delete fiber.memoizedProps.children;
+assert.equal(inspect().localNavigation,'unverified','unidentified local button cannot authorize navigation from terminal text alone');
+button.remove();assert.equal(inspect().action,'new-chat','buttonless terminal error remains terminal');assert.equal(inspect().localNavigation,undefined);alert.append(button);
 alert.firstChild!.textContent='Ordinary failure';let stops=0;document.querySelector('[data-testid="stop-button"]')!.addEventListener('click',()=>stops++);
 Object.assign(context,{binding});
 assert.equal(runInContext("inspectChatError(0,false,'stop-recovery','https://chatgpt.com/c/synthetic','/c/synthetic|user',binding).stopped",context),true);assert.equal(stops,1);

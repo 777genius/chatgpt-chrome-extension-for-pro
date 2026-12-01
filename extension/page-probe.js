@@ -127,6 +127,12 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
     : knownLengthLimit ? 'new-chat'
     : messageIds.has('chatgptConversations.responseError.retry') ? 'retry'
     : recoverySurface || inputDeliveryError || nativeRedSurface ? 'retry' : 'unknown';
+  // A terminal classification is not proof that its local button navigates.
+  // An explicit Retry must not be clicked as New Chat; ambiguous controls
+  // are refused instead of guessing from their label.
+  const localNavigation=action==='new-chat'&&button&&
+    (!messageIds.has('chatgptConversations.responseError.startNewChat')||messageIds.has('chatgptConversations.responseError.retry'))
+    ?{localNavigation:messageIds.has('chatgptConversations.responseError.retry')&&!messageIds.has('chatgptConversations.responseError.startNewChat')?'retry':'unverified'}:{};
   if(nativeRedSurface)recoveryEntry=nativeRedEntry;
   const deliveryTimestamp=(nativeRedSurface?nativeRedEntry:inputDeliveryEntry)?.timestampTurns?.filter(item=>item.role==='user').at(-1)?.sentAtMs;
   const deliveryUserSentAtMs=Number.isFinite(deliveryTimestamp)?deliveryTimestamp:null;
@@ -200,10 +206,10 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
     stop.click();
     return {ok:true,stopped:true};
   }
-  if (!captureHistory || action !== 'new-chat'&&!(captureRetryHistory&&action==='retry')) return { action, messages: [], recoveryBinding,
+  if (!captureHistory || action !== 'new-chat'&&!(captureRetryHistory&&action==='retry')) return { action, ...localNavigation, messages: [], recoveryBinding,
     recoverySurface:nativeRedSurface?'native-error':recoverySurface?'recovery':null,
     deliveryUserSentAtMs };
-  if (!entries||!historyBound) return { action, messages: [], incomplete: true, recoveryBinding,deliveryUserSentAtMs,
+  if (!entries||!historyBound) return { action, ...localNavigation, messages: [], incomplete: true, recoveryBinding,deliveryUserSentAtMs,
     historyDiagnostics:{entriesPresent:Boolean(entries),historyBound,historyReady,entryCount:entries?.length||0,...historyNativeState} };
   let captureTooLarge=false;
   function messageText(item) {
@@ -283,13 +289,13 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
     const text=nativeAssistant?messageText(nativeAssistant):message.text;
     captureSize+=text.length;
     // Fail closed before building more strings; never return a partial history.
-    if(captureTooLarge||captureSize>2000000)return {action,messages:[],incomplete:true,recoveryBinding,deliveryUserSentAtMs,
+    if(captureTooLarge||captureSize>2000000)return {action,...localNavigation,messages:[],incomplete:true,recoveryBinding,deliveryUserSentAtMs,
       historyDiagnostics:{entriesPresent:true,historyBound,historyReady,entryCount:entries.length,captureTooLarge:true,...historyNativeState}};
     messages.push({...message,text});
   }
   const shortHistory = messages.filter((item) => item.role === 'user').length < 50 ||
     messages.filter((item) => item.role === 'assistant').length < 50;
-  return { action, messages, recoveryBinding,deliveryUserSentAtMs, historyLoaded:historyReady===true,
+  return { action, ...localNavigation, messages, recoveryBinding,deliveryUserSentAtMs, historyLoaded:historyReady===true,
     historyDiagnostics:{entriesPresent:true,historyBound,historyReady,entryCount:entries.length,...historyNativeState,
       messageCount:messages.length,userCount:messages.filter(item=>item.role==='user').length,
       emptyCount:messages.filter(item=>!item.text.trim()).length},

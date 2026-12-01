@@ -1337,7 +1337,10 @@
     // An explicit disabled native control is a refusal, not permission to use
     // a different button. Escalation still selects navigation, never Retry.
     if(local&&!enabled(local))return null;
-    if(local&&!escalated)return local;
+    // Terminal error classification can override a native Retry action.
+    // Never confuse that enabled Retry control with a New Chat control.
+    if(local&&!escalated&&info?.localNavigation==='unverified')return null;
+    if(local&&!escalated&&info?.localNavigation!=='retry')return local;
     return Array.from(document.querySelectorAll('a[href="/"],button.button-toolbar:has(svg path[d^="M8.16675 2.501"])')).find(node=>{
       const owner=node.closest('[data-app-shell-active-page]');
       return (!owner||owner===root)&&enabled(node);
