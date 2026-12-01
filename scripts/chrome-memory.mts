@@ -24,7 +24,11 @@ export function nativeUnloadedPeers(pages:Page[],rows:NativeTabState[]):Set<stri
   const peers=pages.filter(page=>page.target.url===url),native=rows.filter(row=>row.url===url);
   if(!peers.every(page=>httpPage(page.target))||native.length!==peers.length)continue;
   const unknown=peers.filter(page=>!page.isolateId),unloaded=native.filter(row=>row.loading==='unloaded'&&row.visibility==='hidden');
-  if(!unknown.length||unloaded.length!==unknown.length||native.some(row=>row.loading!=='loaded'&&row.loading!=='unloaded'))continue;
+  // The native census is URL-only, not target-ID-bound. If a URL has both
+  // known and unknown peers, an unloaded row cannot be attributed safely to
+  // the unknown target. Prove the whole URL cohort unloaded or keep it unknown.
+  if(!unknown.length||unknown.length!==peers.length||unloaded.length!==peers.length||
+      native.some(row=>row.loading!=='loaded'&&row.loading!=='unloaded'))continue;
   for(const page of unknown)result.add(page.target.targetId);
  }
  return result;

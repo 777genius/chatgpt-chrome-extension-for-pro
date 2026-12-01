@@ -11,13 +11,24 @@ let journalFailure = '';
 // Observe ingress synchronously, scoped both to the exact tab and canonical
 // conversation. An unidentifiable source may belong to any conversation.
 const journalIngressByTab = new Map(), journalIngressByChat = new Map(), journalIngressRoutes = new Map();
+const JOURNAL_INGRESS_MAX_ROUTES = 2048;
 let journalUnknownIngress = 0, journalIngressSerial = 0;
+function compactJournalIngress() {
+  // Old snapshots must fail closed after compaction; new snapshots start from
+  // a clean bounded index and only need to observe ingress after their barrier.
+  journalUnknownIngress++;
+  journalIngressRoutes.clear();
+  journalIngressByTab.clear();
+  journalIngressByChat.clear();
+}
 function recordJournalIngress(event,tab) {
   const tabId=tab?.id??event?.tabId,source=retryDraftUrl(event?.sourceUrl||event?.url||''),
     observed=retryDraftUrl(tab?.url||''),chat=source||observed;
   // A network request can name chat B while the durable tab snapshot still
   // observes chat A. Retain both identities until protected writes finish.
   const route=JSON.stringify([Number.isInteger(tabId)?tabId:null,source,observed]);
+  if(!journalIngressRoutes.has(route)&&journalIngressRoutes.size>=JOURNAL_INGRESS_MAX_ROUTES)
+    compactJournalIngress();
   journalIngressRoutes.set(route,++journalIngressSerial);
   if(Number.isInteger(tabId)&&tabId>=0)journalIngressByTab.set(tabId,(journalIngressByTab.get(tabId)||0)+1);
   else journalUnknownIngress++;

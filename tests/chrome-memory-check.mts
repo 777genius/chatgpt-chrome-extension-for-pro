@@ -280,26 +280,39 @@ try {
   }
   // Native unloaded peers are proved by a complete browser-owned URL census,
   // never inferred from Runtime timeouts or a permissive unknown-peer flag.
-  for(const scenario of ['census-failure','unloaded','missing','ambiguous','visible-unloaded','loaded-before-intent','loaded-after-intent','duplicate-loaded-sibling'] as const) {
+  for(const scenario of ['census-failure','unloaded','missing','ambiguous','visible-unloaded','loaded-before-intent','loaded-after-intent','duplicate-loaded-sibling','duplicate-all-unloaded'] as const) {
     const selected=page('native-selected'),peer=page('native-unloaded');
-    const sibling=page('native-sibling');if(scenario==='duplicate-loaded-sibling')sibling.url=peer.url;
-    const pages=scenario==='duplicate-loaded-sibling'?[selected,peer,sibling]:[selected,peer];
-    const f=fake(pages,(method,session)=>{if(method==='Runtime.getIsolateId'&&session==='session-native-unloaded')throw new MemoryFault('isolate-unknown');});
+    const sibling=page('native-sibling');
+    if(['duplicate-loaded-sibling','duplicate-all-unloaded'].includes(scenario))sibling.url=peer.url;
+    const pages=['duplicate-loaded-sibling','duplicate-all-unloaded'].includes(scenario)?[selected,peer,sibling]:[selected,peer];
+    const f=fake(pages,(method,session)=>{
+      if(method==='Runtime.getIsolateId'&&(session==='session-native-unloaded'||
+          scenario==='duplicate-all-unloaded'&&session==='session-native-sibling'))throw new MemoryFault('isolate-unknown');
+    });
     let censusReads=0;
     const census=async()=>{
       if(scenario==='census-failure')throw new MemoryFault('native-metadata-unavailable');
       censusReads++;
       const loaded=scenario==='loaded-before-intent'&&censusReads>=2||scenario==='loaded-after-intent'&&censusReads>=3;
-      const rows=pages.map(p=>({url:p.url,loading:p===peer&&!loaded?'unloaded':'loaded',visibility:scenario==='visible-unloaded'&&p===peer?'visible':'hidden'}));
+      const rows=pages.map(p=>({url:p.url,loading:(p===peer||scenario==='duplicate-all-unloaded'&&p===sibling)&&!loaded?'unloaded':'loaded',
+        visibility:scenario==='visible-unloaded'&&p===peer?'visible':'hidden'}));
       if(scenario==='missing')rows.pop();if(scenario==='ambiguous')rows.push({...rows.at(-1)!});
       return rows;
     };
     const report=await runMemory(options({collect:true,maxTabs:1}),f.call,()=>5000000,census);
-    const success=scenario==='unloaded'||scenario==='duplicate-loaded-sibling';
+    const success=scenario==='unloaded'||scenario==='duplicate-all-unloaded';
     assert.equal(f.gc,success?1:0,scenario);
     if(scenario==='census-failure'){assert.ok(report.errors.includes('native-metadata-unavailable'));assert.ok(!f.calls.some(c=>c.method==='Target.attachToTarget'),'failed native census must stop before probing potentially unloaded working tabs');}
     if(success){assert.equal(report.unmeasuredPeerCount,0);assert.equal(report.pages.find(p=>p.target.targetId===peer.id)?.reason,'native-unloaded');}
-    if(scenario==='unloaded')assert.ok(!f.calls.some(c=>c.method==='Target.attachToTarget'&&c.params.targetId===peer.id),'proven unloaded peers are not loaded or inspected');
+    if(scenario==='unloaded'||scenario==='duplicate-all-unloaded')
+      assert.ok(!f.calls.some(c=>c.method==='Target.attachToTarget'&&c.params.targetId===peer.id),'proven unloaded peers are not loaded or inspected');
+    if(scenario==='duplicate-all-unloaded')
+      assert.equal(report.pages.find(p=>p.target.targetId===sibling.id)?.reason,'native-unloaded','a URL cohort is attributable only when every peer is unknown and every native row is unloaded');
+    if(scenario==='duplicate-loaded-sibling') {
+      assert.equal(report.unmeasuredPeerCount,1,'a URL-only row cannot be attributed to the unknown peer when a known sibling shares that URL');
+      assert.notEqual(report.pages.find(p=>p.target.targetId===peer.id)?.reason,'native-unloaded');
+      assert.equal(report.groups.find(g=>g.isolateId===selected.isolate)?.reason,'unknown-peer-isolate');
+    }
     if(scenario.startsWith('loaded-'))assert.equal(report.groups.find(g=>g.isolateId===selected.isolate)?.reason,'native-peer-state-changed');
   }
   {
