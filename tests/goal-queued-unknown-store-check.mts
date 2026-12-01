@@ -79,7 +79,7 @@ for(const scenario of ['Stop','Pause','manual-pending','manual-queue','manual-ov
 }
 
 // Only the separate positive native/no-grant proof can retire the queued
-// operation. It first keeps the Goal stopped and preserves the queued flag.
+// operation. The old observation request is consumed; a new explicit Resume is required.
 for(const status of ['intent','reserved']) {
   const h=fixture(status);await h.resume();
   const args=h.clearArgs(),newPrompt=prefix+'new-manual';
@@ -87,10 +87,14 @@ for(const status of ['intent','reserved']) {
     startedAt:600,userSentAtMs:605,promptKey:newPrompt}];
   args.latest={userId:'new-user',promptKey:newPrompt,userText:'Keep new sent clarification',userSentAtMs:605};
   assert.equal((await h.store.clearStoppedPreparation(args)).ok,true);
-  const stopped=h.data[key];assert.equal(stopped.phase,'stopped');assert.equal(stopped.resumeRequested,true);assert.equal(stopped.operation,null);
+  const stopped=h.data[key];assert.equal(stopped.phase,'stopped');assert.equal(stopped.resumeRequested,false,'the completed observation cannot disable the next explicit Resume');assert.equal(stopped.operation,null);
   assert.equal(stopped.stoppedReconciliation.operationId,'unknown-operation');assert.equal(stopped.expectedPromptKey,newPrompt);
   assert.deepEqual(stopped.supplements.map((item:V)=>item.userText),['Keep earlier clarification','Keep new sent clarification']);
   limitsPreserved(stopped,h.original);assert.equal(h.messages.length,0);assert.equal(h.ids,0);
+  const snapshot=structuredClone(stopped);
+  await h.store.recoverTab({id:7,url});
+  assert.deepEqual(h.data[key],snapshot,'restart cannot implicitly resume a reconciled stopped Goal');
+  assert.equal(h.messages.length,0);
   const verified=await h.store.get(url);
   assert.equal((await h.store.control({action:'resume',url,tabId:7,id:h.original.id,verifiedResumeRecord:verified})).ok,true);
   assert.equal(h.data[key].phase,'waiting');assert.equal(h.data[key].resumeRequested,false);assert.equal(h.data[key].operation,null);
@@ -154,4 +158,4 @@ for(const flag of ['stopRequested','pauseRequested']) {
   assert.equal(h.data[key].phase,flag==='stopRequested'?'stopped':'paused');assert.equal(h.data[key][flag],true);
   assert.equal(h.data[key].resumeRequested,false,'consuming an ACK never clears an explicit Stop/Pause fence');assert.equal(h.messages.length,0);
 }
-console.log('Queued unknown Goal: Resume persists observation only, exact unknown/grants and budgets survive; native no-grant cleanup preserves Stop/queued intent and all proof/identity fences.');
+console.log('Queued unknown Goal: Resume persists observation only, exact unknown/grants and budgets survive; native no-grant cleanup consumes queued observation, preserves Stop and all proof/identity fences.');
