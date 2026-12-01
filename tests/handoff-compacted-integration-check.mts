@@ -14,12 +14,12 @@ async function run(options:{gap?:boolean;old?:boolean;changed?:boolean;storageEr
   if(options.gap)snapshot.events.splice(2,1);
   if(options.storageError)snapshot.storageError='unavailable';
   const captured=structuredClone(messages);if(options.old)captured[0].sentAtMs=1000001;
-  const fallback=[{role:'assistant',text:'',id:'large-old',bodyOmitted:true,textLength:2000001},
+  const fallback: Array<{role:string;text:string;id:string;sentAtMs?:number;bodyOmitted?:boolean;textLength?:number;turnId?:string}>=[{role:'assistant',text:'',id:'large-old',bodyOmitted:true,textLength:2000001},
     ...Array.from({length:10},(_,i)=>({role:i%2?'assistant':'user',id:'recent-'+i,text:'Recent '+i,sentAtMs:1120000+i}))];
   if(options.requiredMissing)Object.assign(fallback.at(-1)!,{text:'',bodyOmitted:true,textLength:2000001});
   if(options.emptyFragment) {
     Object.assign(fallback.at(-1)!,{turnId:'latest-turn'});
-    fallback.push({role:'assistant',text:'',id:'missing-fragment',turnId:'latest-turn'} as typeof fallback[number]);
+    fallback.push({role:'assistant',text:'',id:'missing-fragment',turnId:'latest-turn'});
   }
   const result=options.bounded?{action:'new-chat',messages:[],historyCandidates:fallback,historyDiagnostics:{captureTooLarge:true},
     historyLoaded:!options.unloaded,incomplete:true}:{action:'new-chat',messages:captured,historyLoaded:true,incomplete:false};
