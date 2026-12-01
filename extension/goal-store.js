@@ -291,7 +291,7 @@
           if(userConfirmed!==true||current?.id!==armId||current.phase!=='armed'||current.url!=='https://chatgpt.com/'||
               JSON.stringify(current)!==JSON.stringify(expectedComposer)||current.requestCandidateAmbiguous||current.intent||
               !candidate||candidate.url!==current.url||candidate.requestId!==requestId||candidate.startedAt!==startedAt||
-              !Number.isFinite(startedAt)||startedAt<current.armedAt||candidate.submission?.userId!==userId||
+              !Number.isFinite(startedAt)||startedAt<(current.armActionAt??current.armedAt)||candidate.submission?.userId!==userId||
               candidate.submission?.userText!==userText||firstTurn!==true||nativeVerified!==true||recovery!==undefined||
               await read(target)||(await storage.get(composerBindingKey(armId)))[composerBindingKey(armId)])
             throw Error('Восстановление включённой цели не подтверждено первым отправленным сообщением');
@@ -921,7 +921,7 @@
         }
         const last=supplements.at(-1);
         if(!proofCurrent(proofStillCurrent)||(last?last.userId!==latest.userId||last.promptKey!==latest.promptKey:latest.promptKey!==old.expectedPromptKey))return {ok:false};
-        const next={...old,phase:'stopped',operation:null,pendingSendKind:null,reason:'Остановлено пользователем',
+        const next={...old,phase:'stopped',operation:null,pendingSendKind:null,resumeRequested:false,reason:'Остановлено пользователем',
           stoppedReconciliation:{operationId,promptKey:latest.promptKey,userId:latest.userId,userText:latest.userText,userSentAtMs:latest.userSentAtMs},
           supplements:[...(old.supplements||[]),...supplements.map(x=>({...x,text:x.userText,eventAt:x.startedAt}))],
           expectedPromptKey:latest.promptKey,...(last?{manualStartedAt:last.startedAt,manualSupplementBinding:last}:{})};

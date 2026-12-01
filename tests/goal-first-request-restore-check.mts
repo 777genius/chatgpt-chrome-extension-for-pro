@@ -9,7 +9,7 @@ const root='https://chatgpt.com/',chat=root+'c/first-request-restore',other=root
 const worker=readFileSync('extension/service-worker.js','utf8');
 const from=worker.indexOf('async function restoreArmedComposerGoal('),until=worker.indexOf('async function bindNativeComposerGoal(',from);
 assert.ok(from>0&&until>from);
-async function fixture() {
+async function fixture(delayedArm=false) {
   const data:Value={},events:Value[]=[],messages:Value[]=[];
   let time=100000,release:(()=>void)|null=null,live=chat,afterProbe:(()=>Promise<void>|void)|null=null;
   let receipt:Value|null={requestId:'first-request',startedAt:100100,url:root};
@@ -29,7 +29,8 @@ async function fixture() {
     appendJournal:async(e:Value)=>{events.push(structuredClone(e));return {ok:true};},now:()=>time,uuid:()=> 'original-arm',
     ready:async()=>{if(release)await new Promise<void>(done=>{release=done;});}};
   const store=context.ChatGPTGoalStore.create(options);
-  const armed=await store.composerArm({tabId:7,url:root,rules:'Keep the saved criteria',maxContinuations:9,maxMinutes:70});
+  if(delayedArm)time=100200;
+  const armed=await store.composerArm({tabId:7,url:root,...(delayedArm?{armActionAt:100000}:{}),rules:'Keep the saved criteria',maxContinuations:9,maxMinutes:70});
   await store.composerRequest({tabId:7,armId:armed.record.id,requestId:receipt!.requestId,startedAt:receipt!.startedAt,url:root,
     submission:{userId:native.userId,userText:text}});
   context.goalController=store;runInContext(worker.slice(from,until),context);
@@ -82,6 +83,13 @@ for(const failure of ['ambiguous','no-candidate','different-request','route','st
 {
   const h=await fixture();Object.assign(h.native,{turnStatus:'complete',generating:false,assistantCompleted:true});
   assert.equal((await h.restore()).record.phase,'completed');assert.equal(h.messages.length,0,'a completed Goal is not continued');
+}
+// Arm click preceded durable write; the actual request is still within its trusted window.
+{
+  const h=await fixture(true);h.clock(500000);
+  assert.equal(h.armed.record.armedAt,100200);assert.equal(h.armed.record.armActionAt,100000);
+  const restored=await h.restore();assert.equal(restored.ok,true);
+  assert.equal(restored.record.startedAt,100100);assert.equal(restored.record.id,'original-arm');assert.equal(h.messages.length,0);
 }
 // Timeliness is measured at worker receipt, before a slow coordinator awaits.
 {

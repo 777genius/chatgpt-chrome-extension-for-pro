@@ -92,6 +92,10 @@
     handoffReadinessTimer=null;
     if(retryReadinessTimer!==null)clearTimeout(retryReadinessTimer);
     retryReadinessTimer=null;
+    for(const state of retryStates.values()) {
+      const deferred=state.goalPreparationRetry;
+      if(deferred?.timer!=null){clearTimeout(deferred.timer);deferred.timer=null;}
+    }
     if(draftRestoreTimer!==null)clearTimeout(draftRestoreTimer);
     draftRestoreTimer=null;
     manualSendIntent = null;
@@ -707,15 +711,15 @@
 
   function scheduleGoalPreparationRetry(error,attempt,path,promptKey,state,requestId) {
     const deferred=state.goalPreparationRetry;
-    if(!deferred||retryReadinessTimer!==null)return;
+    if(!deferred||deferred.timer!=null)return;
     const current=()=>runtimeAvailable()&&location.pathname===path&&retryStates.get(path)===state&&!state.blocked&&
       state.goalPreparationRetry===deferred&&Date.now()<deferred.deadlineAt&&
       watchToken===deferred.watchToken&&
       (globalThis.__chatgptNotifierAttemptId||'')===attempt&&(globalThis.__chatgptNotifierRequestId||null)===requestId&&
       (latestPromptSnapshot()?.promptKey||path)===promptKey;
     const delay=Date.now()-deferred.startedAt<RETRY_WINDOW_MS?5000:30000;
-    retryReadinessTimer=setTimeout(async()=>{
-      retryReadinessTimer=null;
+    deferred.timer=setTimeout(async()=>{
+      deferred.timer=null;
       if(!current()){if(state.goalPreparationRetry===deferred)state.goalPreparationRetry=null;return;}
       const result=await runtimeMessage({type:'CHATGPT_GOAL_INLINE',action:'get',url:new URL(path,'https://chatgpt.com').href});
       if(!current())return;
@@ -928,6 +932,7 @@
           typeof cause.goalOperationId==='string'&&cause.goalOperationId) {
         const previous=state.goalPreparationRetry,attemptKey=`${promptKey}|${requestId||attempt}`;
         const same=previous?.attemptKey===attemptKey&&previous.fingerprint===error.fingerprint&&previous.goalId===cause.goalId;
+        if(previous?.timer!=null)clearTimeout(previous.timer);
         state.goalPreparationRetry={goalId:cause.goalId,operationId:cause.goalOperationId,attemptKey,fingerprint:error.fingerprint,ready:false,watchToken:expectedToken,
           startedAt:same?previous.startedAt:Date.now(),observedDeadline:same?previous.observedDeadline:Number.isFinite(cause.goalDeadlineAt),
           deadlineAt:same?previous.deadlineAt:Number.isFinite(cause.goalDeadlineAt)?cause.goalDeadlineAt:Date.now()+RETRY_WINDOW_MS};
@@ -1842,11 +1847,15 @@
       const deferred=retryState().goalPreparationRetry;
       const sameUnadmitted=deferred&&!deferred.ready&&watchToken===deferred.watchToken&&Date.now()<deferred.deadlineAt&&
         deferred.attemptKey===`${promptKey}|${globalThis.__chatgptNotifierRequestId||globalThis.__chatgptNotifierAttemptId||''}`;
+      const sameReady=deferred?.ready===true&&deferred.fingerprint===fingerprint&&
+        (watchToken===deferred.recheckToken||watchToken===deferred.watchToken)&&Date.now()<deferred.deadlineAt&&
+        deferred.attemptKey===`${promptKey}|${globalThis.__chatgptNotifierRequestId||globalThis.__chatgptNotifierAttemptId||''}`;
       const terminal=retryState().handoffGoalRetry;
       const sameTerminal=terminal&&watchToken===terminal.watchToken&&Date.now()<terminal.deadlineAt&&
         terminal.attemptKey===`${promptKey}|${globalThis.__chatgptNotifierRequestId||globalThis.__chatgptNotifierAttemptId||''}`;
       watchToken += 1;
       if(sameUnadmitted){deferred.fingerprint=fingerprint;deferred.watchToken=watchToken;}
+      if(sameReady)deferred.recheckToken=watchToken;
       if(sameTerminal)terminal.watchToken=watchToken;
       answerWaitSlot.cancel();
       void routeError({

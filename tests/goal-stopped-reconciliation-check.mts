@@ -277,3 +277,12 @@ for(const scenario of ['no-resume','Stop','Pause','consumed','authorized','draft
  await h.reconcile();assert.ok(h.data[key].operation,scenario);assert.equal(h.sends.length,0,scenario);
  assert.equal(h.events.some(e=>e.kind==='goal.unsent_release'),false,scenario);
 }
+
+// Clearing a proven unspent reservation must retire the old queued Resume.
+{
+ const h=await fixture();h.goal.phase='blocked';h.goal.resumeRequested=true;
+ const latest={userId:'base-user',promptKey:prefix+'base',userText:h.base.userText,userSentAtMs:150};
+ const r=await h.store.clearStoppedPreparation({url,tabId:7,expectedRecord:structuredClone(h.goal),operationId:'unspent-op',latest,nativeVerified:true,noGrantVerified:true,proofStillCurrent:()=>true});
+ assert.equal(r.ok,true);const g=h.data[key];assert.equal(g.phase,'stopped');assert.equal(g.resumeRequested,false);
+ assert.equal(g.stoppedReconciliation.operationId,'unspent-op');assert.equal(h.sends.length,0);
+}
