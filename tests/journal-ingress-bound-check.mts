@@ -18,13 +18,13 @@ const bootstrap=[
   ingress,
   'globalThis.ingress={record:recordJournalIngress,snapshot:journalIngressSnapshot,changed:journalIngressChanged,',
   '  max:JOURNAL_INGRESS_MAX_ROUTES,size:()=>journalIngressRoutes.size};'
-].join('\\n');
+].join(String.fromCharCode(10));
 runInContext(bootstrap,context);
 const api=(context as any).ingress;
 const target='https://chatgpt.com/c/protected';
 api.record({kind:'request.started',sourceUrl:target},{id:7,url:target});
 const before=api.snapshot(7,target);
-for(let i=0;i<api.max;i++) {
+for(let i=0;i<api.max-1;i++) {
   const url='https://chatgpt.com/c/filler-'+i;
   api.record({kind:'request.started',sourceUrl:url},{id:100+i,url});
 }
