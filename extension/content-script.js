@@ -27,6 +27,7 @@
   const listeners = new AbortController();
   const answerWaitSlot = ChatGPTNotifierMemory.createLatestTaskSlot();
   const recoveryFirstSeen = new Map();
+  const retryStates = new Map();
   let visibleErrors = new Set();
   let errorScanTimer = null;
   let errorObserver = null;
@@ -359,7 +360,6 @@
   const ERROR_SELECTOR = 'aside[role="alert"].text-danger, [role="status"]:has(.text-chatgpt-recovery)';
   const RECOVERY_GRACE_MS = 3000;
   const RETRY_WINDOW_MS = 120000;
-  const retryStates = new Map();
   let retryRestoredPath = '';
   let retryRestoreTask = null;
   let retryTask = Promise.resolve();
@@ -743,7 +743,7 @@
       // Reclassify only this still-visible failed request. Its original error
       // count and retry budget remain intact; the planner must admit it anew.
       deferred.ready=true;
-      deferred.recheckToken=watchToken+1;
+      deferred.recheckToken=watchToken;
       visibleErrors.delete(deferred.fingerprint);
       scheduleErrorCheck(0);
     },delay);
@@ -1641,13 +1641,14 @@
       catch (cause) {
         notifyOperationWarning(error, String(cause.message || cause));
         const failedStartedAt=Number(attemptId);
-        const pendingGoal=cause?.code==='HANDOFF_GOAL_PENDING'&&typeof cause.goalId==='string'&&cause.goalId&&
-          Number.isFinite(cause.goalDeadlineAt)&&Date.now()<cause.goalDeadlineAt&&
+        const pendingGoalFailure=failure=>failure?.code==='HANDOFF_GOAL_PENDING'&&typeof failure.goalId==='string'&&failure.goalId&&
+          Number.isFinite(failure.goalDeadlineAt)&&Date.now()<failure.goalDeadlineAt&&
           Number.isFinite(cancellationToken)&&Number.isFinite(failedStartedAt)&&failedStartedAt>0;
+        let pendingGoal=Boolean(pendingGoalFailure(cause));
         if((cause?.message==='Не удалось получить полные последние сообщения; исходный чат сохранён'||pendingGoal)&&historyRetryTimer===null) {
-          const beganAt=Date.now(),goalId=pendingGoal?cause.goalId:null,legacyAlert=pendingGoal?null:alert;
-          let deadlineAt=pendingGoal?cause.goalDeadlineAt:Infinity;
-          const deferred=pendingGoal?{goalId,deadlineAt,watchToken:cancellationToken,
+          const beganAt=Date.now(),legacyAlert=pendingGoal?null:alert;
+          let goalId=pendingGoal?cause.goalId:null,deadlineAt=pendingGoal?cause.goalDeadlineAt:Infinity;
+          let deferred=pendingGoal?{goalId,deadlineAt,watchToken:cancellationToken,
             attemptKey:`${promptKey}|${requestId||attemptId}`} :null;
           if(deferred)state.handoffGoalRetry=deferred;
           const cancel=()=>{if(deferred&&state.handoffGoalRetry===deferred)state.handoffGoalRetry=null;};
@@ -1705,8 +1706,24 @@
             try {await beginHandoff(currentError,next,currentAlert);cancel();}
             catch(failure) {
               notifyOperationWarning(currentError,String(failure.message||failure));
-              if(failure?.message==='Не удалось получить полные последние сообщения; исходный чат сохранён'||
-                  pendingGoal&&failure?.code==='HANDOFF_GOAL_PENDING'&&failure.goalId===goalId)schedule();else cancel();
+              if(failure?.message==='Не удалось получить полные последние сообщения; исходный чат сохранён'){schedule();return;}
+              if(pendingGoalFailure(failure)) {
+                if(pendingGoal) {
+                  if(failure.goalId!==goalId){cancel();return;}
+                  deadlineAt=Math.min(deadlineAt,failure.goalDeadlineAt);deferred.deadlineAt=deadlineAt;
+                } else {
+                  // History became ready before the Goal reservation. Adopt
+                  // the explicit pre-claim refusal only for the original failure.
+                  if(!sameFailedRequest()||watchToken!==cancellationToken||
+                      (latestPromptSnapshot()?.promptKey||sourcePath)!==promptKey||
+                      !Number.isFinite(next.deliveryUserSentAtMs)||Math.abs(next.deliveryUserSentAtMs-failedStartedAt)>10000){cancel();return;}
+                  pendingGoal=true;goalId=failure.goalId;deadlineAt=failure.goalDeadlineAt;
+                  deferred={goalId,deadlineAt,watchToken:cancellationToken,attemptKey:`${promptKey}|${requestId||attemptId}`};
+                  state.handoffGoalRetry=deferred;
+                }
+                schedule();return;
+              }
+              cancel();
             }
           };
           schedule();
@@ -1848,7 +1865,7 @@
       const sameUnadmitted=deferred&&!deferred.ready&&watchToken===deferred.watchToken&&Date.now()<deferred.deadlineAt&&
         deferred.attemptKey===`${promptKey}|${globalThis.__chatgptNotifierRequestId||globalThis.__chatgptNotifierAttemptId||''}`;
       const sameReady=deferred?.ready===true&&deferred.fingerprint===fingerprint&&
-        (watchToken===deferred.recheckToken||watchToken===deferred.watchToken)&&Date.now()<deferred.deadlineAt&&
+        watchToken===deferred.recheckToken&&Date.now()<deferred.deadlineAt&&
         deferred.attemptKey===`${promptKey}|${globalThis.__chatgptNotifierRequestId||globalThis.__chatgptNotifierAttemptId||''}`;
       const terminal=retryState().handoffGoalRetry;
       const sameTerminal=terminal&&watchToken===terminal.watchToken&&Date.now()<terminal.deadlineAt&&

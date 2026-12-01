@@ -14,7 +14,7 @@ const url='https://chatgpt.com/c/goal-busy-reobserve',path='/c/goal-busy-reobser
 const failure='Synthetic unchanged native error',fingerprint=`error|${promptKey}|${failure}`;
 
 function fixture() {
- let inspectionFailures=0;
+ let inspectionFailures=0,cancelOnWait=false;
  let now=100000,sequence=0,reply:'busy'|'admit'|'duplicate'|'unknown'='busy',alive=true,errorVisible=true,visibleFailure=failure;
  const timers=new Map<number,{delay:number,callback:()=>void|Promise<void>}>(),events:Value[]=[],messages:Value[]=[],errors:string[]=[];
  const state:Value={failures:[],blocked:false,lastAttempt:'',reason:'',remainingRetries:3};
@@ -43,7 +43,7 @@ function fixture() {
    if(message.type==='CHATGPT_GOAL_INLINE')return {ok:true,record:structuredClone(goal)};
    if(message.type==='CHATGPT_INSPECT_ERROR'){if(inspectionFailures>0){inspectionFailures--;return null;}return {ok:true,action:'retry'};}
    if(message.type==='CHATGPT_RETRY_STATE')return {ok:true,state:{preparationRecovered:false}};
-   if(message.type==='CHATGPT_WAIT'){now+=message.delayMs;return {ok:true};}
+   if(message.type==='CHATGPT_WAIT'){if(cancelOnWait){cancelOnWait=false;context.watchToken++;}now+=message.delayMs;return {ok:true};}
    if(message.type==='CHATGPT_COMPOSER_CONTROL')throw Error('A recheck must never bypass the guarded sender');
    return {ok:true};
   },
@@ -73,7 +73,7 @@ function fixture() {
  };
  return {goal,state,context,events,messages,timers,errors,check,tick,settle,
   planCount:()=>events.filter(event=>event.kind==='retry.planned').length,
-  failInspection:()=>{inspectionFailures++;},mode:(value:typeof reply)=>{reply=value;},hideError:()=>{errorVisible=false;},changeError:(value:string)=>{visibleFailure=value;},advance:(ms:number)=>{now+=ms;},
+  failInspection:()=>{inspectionFailures++;},cancelOnWait:()=>{cancelOnWait=true;},mode:(value:typeof reply)=>{reply=value;},hideError:()=>{errorVisible=false;},changeError:(value:string)=>{visibleFailure=value;},advance:(ms:number)=>{now+=ms;},
   retire:()=>{goal.phase='waiting';goal.operation=null;}};
 }
 
@@ -151,5 +151,11 @@ console.log('Goal-busy error observation: exact unadmitted failure rechecks the 
  const h=fixture();await h.check();h.retire();h.mode('admit');h.failInspection();await h.tick();
  assert.equal(h.planCount(),2);assert.equal(h.messages.filter(m=>m.type==='CHATGPT_INSPECT_ERROR').length,3);
  assert.equal(h.state.failures.length,1);assert.equal(h.state.remainingRetries,2);
+ assert.equal(h.messages.some(m=>m.type==='CHATGPT_COMPOSER_CONTROL'),false);
+}
+
+{
+ const h=fixture();await h.check();h.retire();h.mode('admit');h.cancelOnWait();await h.tick();
+ assert.equal(h.planCount(),1,'a cancellation before the ready scan cannot masquerade as that scan');
  assert.equal(h.messages.some(m=>m.type==='CHATGPT_COMPOSER_CONTROL'),false);
 }

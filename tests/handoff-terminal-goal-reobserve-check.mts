@@ -34,7 +34,7 @@ for(const scenario of ['terminal','retry','wrong-time','unknown','failed-probe',
  else assert.equal(routed.length,0,scenario+' cannot trigger handoff or retry');
 }
 
-function pendingFixture() {
+function pendingFixture(historyFirst=false) {
  let time=100000,sequence=0,attempts=0,navigations=0;
  const timers=new Map<number,{fn:()=>void,delay:number}>(),messages:Value[]=[];
  let activeAlert={isConnected:true,text:'Discussion length limit',querySelector:()=>null};
@@ -58,7 +58,8 @@ function pendingFixture() {
    return {ok:true,action:'new-chat',deliveryUserSentAtMs:100000,messages:[{role:'user',text:'Sent objective'}],incomplete:false};
   },beginHandoff:async(error:Value,_info:Value,alert:typeof activeAlert)=>{
    attempts++;
-   if(attempts===1)throw Object.assign(Error('Goal preparation has not been reconciled'),
+   if(historyFirst&&attempts===1)throw Error('Не удалось получить полные последние сообщения; исходный чат сохранён');
+   if(attempts===(historyFirst?2:1))throw Object.assign(Error('Goal preparation has not been reconciled'),
     {code:'HANDOFF_GOAL_PENDING',goalId:goal.id,goalDeadlineAt:goal.deadlineAt});
    navigations++;handoffs.push({error,alert});
   }});
@@ -144,3 +145,16 @@ for(const metadata of [{goalId:'original-goal',goalRequired:true},{goalId:null,g
  }
 }
 console.log('Terminal handoff: positively bound inherited banners re-observe once; the same Goal must recover before navigation, with Stop/unknown/request/deadline and retry budgets preserved.');
+
+// The history wait can turn into a Goal wait after its first successful capture.
+for(const scenario of ['resume','Stop','request-changed','cancel-before-upgrade']) {
+ const h=pendingFixture(true);await h.route();
+ if(scenario==='cancel-before-upgrade')h.context.watchToken++;
+ await h.tick();assert.equal(h.attempts(),2);assert.equal(h.navigations(),0);
+ if(scenario==='cancel-before-upgrade'){assert.equal(h.timers.size,0);continue;}
+ assert.equal(h.state.handoffGoalRetry.goalId,h.goal.id);assert.equal(h.timers.size,1);
+ if(scenario==='Stop')h.goal.stopRequested=true;
+ if(scenario==='request-changed')h.context.__chatgptNotifierRequestId='new-request';
+ h.goal.phase='waiting';h.goal.operation=null;await h.tick();
+ assert.equal(h.navigations(),scenario==='resume'?1:0);assert.equal(h.timers.size,0);
+}
