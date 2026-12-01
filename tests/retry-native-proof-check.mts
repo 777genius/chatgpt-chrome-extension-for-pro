@@ -34,4 +34,20 @@ for(const change of [(x:any)=>x.journal.ok=false,(x:any)=>x.journal.events=[],(x
  (x:any)=>x.journal.events[0].operationId='automatic']) {
  const result=await verify(change);assert.equal(result.retryUserId,'user');assert.equal(result.legacyRetryProof,undefined,'a legacy exception requires one exact manual request record');
 }
+const automatic=(x:any)=>{
+ x.receipt.operationId='prior';x.journal.events[0].operationId='prior';
+ x.journal.events.push({kind:'retry.planned',operationId:'prior',tabId:7,sourceUrl:url,sequence:5,promptKey:'/c/proof|old:0:user'},
+   {kind:'retry.confirmed',operationId:'prior',tabId:7,sourceUrl:url,sequence:14,confirmation:'native-user-and-request',newPromptKey:prompt});
+};
+const chained=await verify(automatic);
+assert.deepEqual(chained.legacyRetryProof,{kind:'confirmed-retry',priorOperationId:'prior',planSequence:5,requestId:'req',startedAt:1000,userId:'user',requestSequence:12});
+for(const change of [
+ (x:any)=>x.journal.events.at(-1).newPromptKey='/c/proof|wrong',
+ (x:any)=>x.journal.events.at(-1).confirmation='unverified',
+ (x:any)=>x.receipt.operationId='other',
+ (x:any)=>x.journal.events.push({...x.journal.events.at(-1),sequence:15})
+]) {
+ const result=await verify(x=>{automatic(x);change(x)});
+ assert.equal(result.legacyRetryProof,undefined,'automatic retry proof requires one matching confirmed operation and current receipt');
+}
 console.log('Retry native proof: actual worker correlates request, current native user and a unique manual journal record; untrusted identity is stripped.');

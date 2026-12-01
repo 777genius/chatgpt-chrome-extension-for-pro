@@ -1,23 +1,40 @@
 import {constants} from 'node:fs';
+import {NativeCensusFault} from './chrome-memory-native.mts';
 import {lstat,mkdir,open,rename,unlink} from 'node:fs/promises';
 import {resolve,join,dirname} from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 
 export type Call=(method:string,params?:Record<string,unknown>,sessionId?:string)=>Promise<unknown>;
-export interface Options {collect:boolean;includeActive:boolean;allowUnmeasuredPeers:boolean;maxTabs:number;minHeapMB:number;stateDir:string;timeoutMs:number;bridgeConfig?:string;cdp?:string;target?:string;help?:boolean}
+export interface Options {collect:boolean;includeActive:boolean;allowUnmeasuredPeers:boolean;maxTabs:number;minHeapMB:number;stateDir:string;timeoutMs:number;gcTimeoutMs?:number;nativeCensus?:boolean;bridgeConfig?:string;cdp?:string;target?:string;help?:boolean}
 interface Target {targetId:string;type:string;url:string;title?:string}
 interface Guard {url:string;title:string;visibility:string;focused:boolean;ready:string;generating:boolean;activityKnown:boolean;media:boolean}
 interface Heap {usedSize:number;totalSize:number}
 interface DOM {documents:number;nodes:number;jsEventListeners:number}
 interface Sample {heap:Heap;dom:DOM;guard:Guard}
-interface Page {target:Target;sessionId?:string;isolateId?:string;sample?:Sample;reason?:string}
+interface Page {target:Target;sessionId?:string;isolateId?:string;sample?:Sample;reason?:string;nativeUnloaded?:boolean}
+export interface NativeTabState {url:string;loading:string;visibility:string}
+export type NativeTabCensus=(()=>Promise<NativeTabState[]>)&{prepare?:()=>Promise<void>;dispose?:()=>Promise<void>};
+// A browser-native unloaded state is evidence of no current page execution.
+// URL multiplicity must account for every target and every loaded sibling; a
+// missing/ambiguous row or a timeout alone never proves an unloaded page.
+export function nativeUnloadedPeers(pages:Page[],rows:NativeTabState[]):Set<string> {
+ const result=new Set<string>();
+ for(const url of new Set(pages.map(page=>page.target.url))) {
+  const peers=pages.filter(page=>page.target.url===url),native=rows.filter(row=>row.url===url);
+  if(!peers.every(page=>httpPage(page.target))||native.length!==peers.length)continue;
+  const unknown=peers.filter(page=>!page.isolateId),unloaded=native.filter(row=>row.loading==='unloaded'&&row.visibility==='hidden');
+  if(!unknown.length||unloaded.length!==unknown.length||native.some(row=>row.loading!=='loaded'&&row.loading!=='unloaded'))continue;
+  for(const page of unknown)result.add(page.target.targetId);
+ }
+ return result;
+}
 export interface Entry {state:'intent'|'done'|'unknown';at:number;runId:string;isolateId:string;targetId:string;url:string;gc?:boolean}
 export interface Ledger {schema:1;entries:Record<string,Entry>}
 export interface Report {schema:1;runId:string;mode:'inspect'|'collect';startedAt:number;finishedAt?:number;maxIsolates:number;allowUnmeasuredPeers:boolean;unmeasuredPeerCount:number;sharedActivityUnverified:boolean;pages:Page[];groups:Array<{isolateId:string;targetIds:string[];reason?:string;gc?:boolean;before?:Sample;after?:Sample;heapUsedDeltaBytes?:number;heapAllocatedDeltaBytes?:number;error?:string}>;errors:string[];reportPath:string;note:string}
 export class MemoryFault extends Error {readonly code:string;constructor(code:string){super(code);this.code=code;}}
 function fault(code:string):never {throw new MemoryFault(code);}
-const code=(error:unknown)=>error instanceof MemoryFault?error.code:'operation-failed';
+const code=(error:unknown)=>error instanceof MemoryFault||error instanceof NativeCensusFault?error.code:'operation-failed';
 const missing=(error:unknown)=>typeof error==='object'&&error!==null&&'code' in error&&error.code==='ENOENT';
 const owned=(stat:{uid:number})=>!process.getuid||stat.uid===process.getuid();
 const finite=(value:unknown):value is number=>typeof value==='number'&&Number.isFinite(value)&&value>=0;
@@ -111,12 +128,12 @@ const loopback=(value:string,protocols:string[])=>{
 };
 export async function connect(options:Options):Promise<{call:Call;close():void}> {
   if(options.bridgeConfig) {
-    const config=await readPrivateJSON(options.bridgeConfig) as {port?:number;token?:string};
-    if(!Number.isInteger(config?.port)||config.port!<1||config.port!>65535||typeof config.token!=='string'||!config.token)fault('invalid-bridge-config');
+    const config=await readPrivateJSON(options.bridgeConfig) as {port?:number;token?:string;gcPath?:string};
+    if(!Number.isInteger(config?.port)||config.port!<1||config.port!>65535||typeof config.token!=='string'||!config.token||config.gcPath!==undefined&&config.gcPath!=='/memory-gc')fault('invalid-bridge-config');
     return {close(){},call:async(method,params={},sessionId)=>{
       try {
-        const response=await fetch(`http://127.0.0.1:${config.port}`,{method:'POST',redirect:'error',headers:{Authorization:`Bearer ${config.token}`,'Content-Type':'application/json'},
-          body:JSON.stringify({method,params,...(sessionId?{sessionId}:{})}),signal:AbortSignal.timeout(options.timeoutMs)});
+        const response=await fetch(`http://127.0.0.1:${config.port}${method==='HeapProfiler.collectGarbage'?config.gcPath||'':''}`,{method:'POST',redirect:'error',headers:{Authorization:`Bearer ${config.token}`,'Content-Type':'application/json'},
+          body:JSON.stringify({method,params,...(sessionId?{sessionId}:{})}),signal:AbortSignal.timeout(method==='HeapProfiler.collectGarbage'?(options.gcTimeoutMs??60000):options.timeoutMs)});
         if(!response.ok)fault('bridge-http-failed');
         const value=await response.json() as {result?:unknown;error?:unknown};
         if(value.error)fault('cdp-command-failed');
@@ -155,7 +172,7 @@ export async function connect(options:Options):Promise<{call:Call;close():void}>
   return {close(){socket.close();},call(method,params={},sessionId){
     if(closed)return Promise.reject(new MemoryFault('cdp-disconnected'));
     return new Promise((yes,no)=>{
-      const id=++serial,timer=setTimeout(()=>{pending.delete(id);no(new MemoryFault('command-timeout'));},options.timeoutMs);
+      const id=++serial,timer=setTimeout(()=>{pending.delete(id);no(new MemoryFault('command-timeout'));},method==='HeapProfiler.collectGarbage'?(options.gcTimeoutMs??60000):options.timeoutMs);
       pending.set(id,{resolve:yes,reject:no,timer});
       try {socket.send(JSON.stringify({id,method,params,...(sessionId?{sessionId}:{})}));}
       catch {pending.delete(id);clearTimeout(timer);no(new MemoryFault('cdp-send-failed'));}
@@ -186,7 +203,7 @@ function guardReason(guard:Guard,includeActive:boolean) {
   if(!includeActive&&!guard.activityKnown)return 'activity-unknown';
   return '';
 }
-export async function runMemory(options:Options,raw:Call,now=Date.now):Promise<Report> {
+export async function runMemory(options:Options,raw:Call,now=Date.now,nativeTabs?:NativeTabCensus):Promise<Report> {
   if(options.allowUnmeasuredPeers&&(!options.includeActive||!options.collect))fault('invalid-options');
   await privateDirectory(options.stateDir);
   const runId=randomUUID(),reportPath=join(options.stateDir,`report-${runId}.json`);
@@ -195,7 +212,7 @@ export async function runMemory(options:Options,raw:Call,now=Date.now):Promise<R
   let release:Awaited<ReturnType<typeof acquireLock>>|undefined;
   const call:Call=(method,params={},sessionId)=>{
     if(release?.interrupted())fault('interrupted');
-    return bounded(raw(method,params,sessionId),options.timeoutMs);
+    return bounded(raw(method,params,sessionId),method==='HeapProfiler.collectGarbage'?(options.gcTimeoutMs??60000):options.timeoutMs);
   };
   const targets=async()=>{
     const result=await call('Target.getTargets') as {targetInfos:Target[]};
@@ -217,31 +234,49 @@ export async function runMemory(options:Options,raw:Call,now=Date.now):Promise<R
   };
   try {
     const store=await openStore(options.stateDir,runId);release=store.release;
+    await nativeTabs?.prepare?.();
     const ledger=store.ledger,discovered=await targets();
     const signature=(items:Target[])=>JSON.stringify(items.map(target=>[target.targetId,target.url]).sort((a,b)=>a[0].localeCompare(b[0])));
     const initialSignature=signature(discovered);
     if(options.target&&!discovered.some(target=>target.targetId===options.target))fault('target-not-found');
-    for(const target of discovered) {
-      const page:Page={target};report.pages.push(page);
+    report.pages=discovered.map(target=>({target}));
+    let nativeRows:NativeTabState[]=[];
+    // Strict native mode must not probe unknown/unloaded working pages when
+    // its fresh census failed. Preserve the actual failure and clean up only
+    // our diagnostic lease; a later scheduled run can observe fresh state.
+    if(nativeTabs)nativeRows=await nativeTabs();
+    const initiallyUnloaded=nativeUnloadedPeers(report.pages,nativeRows);
+    for(const page of report.pages) {
+      const target=page.target;
+      if(initiallyUnloaded.has(target.targetId)){page.nativeUnloaded=true;page.reason='native-unloaded';continue;}
       try {
         const attached=await call('Target.attachToTarget',{targetId:target.targetId,flatten:true}) as {sessionId:string};
         if(typeof attached?.sessionId!=='string'||!attached.sessionId)fault('attach-unknown');
         page.sessionId=attached.sessionId;page.isolateId=await isolate(page.sessionId);
+        // Internal pages participate only in the isolate census. Never inspect
+        // their DOM, extension journals or other privileged page contents.
+        if(!httpPage(target)){page.reason='non-http-page';continue;}
         if(options.target&&target.targetId!==options.target){page.reason='target-not-selected';continue;}
         page.sample=await sample(page.sessionId);
         if(!sameDocumentURL(target,page.sample.guard.url))fault('url-changed');
         page.reason=!httpPage(target)?'non-http-page':guardReason(page.sample.guard,options.includeActive)||undefined;
       }catch(error){page.reason=code(error);}
     }
+    const provenUnloaded=nativeUnloadedPeers(report.pages,nativeRows);
+    for(const page of report.pages)if(provenUnloaded.has(page.target.targetId)){page.nativeUnloaded=true;page.reason='native-unloaded';}
     const groups=new Map<string,Page[]>();
     for(const page of report.pages)if(page.isolateId)groups.set(page.isolateId,[...(groups.get(page.isolateId)||[]),page]);
     let collected=0,uncertain=false;
     // Unknown peers can hide shared activity. Only the explicit combined opt-in
     // bypasses this initial veto; the selected isolate's own proof stays required.
-    report.unmeasuredPeerCount=report.pages.filter(page=>!page.isolateId).length;
+    report.unmeasuredPeerCount=report.pages.filter(page=>!page.isolateId&&!page.nativeUnloaded).length;
     report.sharedActivityUnverified=report.unmeasuredPeerCount>0;
     const unresolvedPeer=report.unmeasuredPeerCount>0&&!options.allowUnmeasuredPeers;
-    const ranked=Array.from(groups).sort((left,right)=>Math.max(...right[1].map(p=>p.sample?.heap.usedSize||0))-Math.max(...left[1].map(p=>p.sample?.heap.usedSize||0)));
+    // Rotate eligible heaps: permanently choosing the largest three can starve
+    // every other idle tab when the schedule exceeds the cooldown. Never-cleaned
+    // heaps go first; successful prior collections are ordered oldest first.
+    const lastCollected=(id:string)=>{const entry=ledger.entries[isolateKey(id)];return entry?.state==='done'&&entry.gc===true?entry.at:0;};
+    const ranked=Array.from(groups).sort((left,right)=>lastCollected(left[0])-lastCollected(right[0])||Math.max(...right[1].map(p=>p.sample?.heap.usedSize||0))-Math.max(...left[1].map(p=>p.sample?.heap.usedSize||0)));
     for(const [isolateId,pages] of ranked) {
       const row:Report['groups'][number]={isolateId,targetIds:pages.map(page=>page.target.targetId)};report.groups.push(row);
       const primary=pages[0],key=isolateKey(isolateId),old=ledger.entries[key];
@@ -259,6 +294,10 @@ export async function runMemory(options:Options,raw:Call,now=Date.now):Promise<R
       const recheck=async()=>{
         const current=await targets();
         if(signature(current)!==initialSignature)fault('target-set-changed');
+        if(provenUnloaded.size) {
+          const fresh=nativeUnloadedPeers(report.pages,await nativeTabs!());
+          if(fresh.size!==provenUnloaded.size||[...provenUnloaded].some(id=>!fresh.has(id)))fault('native-peer-state-changed');
+        }
         // An existing page can move into this renderer without changing its URL
         // or the target list. Revalidate the entire initially measured census.
         for(const page of report.pages)if(page.isolateId&&await isolate(page.sessionId!)!==page.isolateId)fault('isolate-changed');
@@ -298,6 +337,7 @@ export async function runMemory(options:Options,raw:Call,now=Date.now):Promise<R
   }catch(error){report.errors.push(code(error));}
   finally {
     for(const page of report.pages)if(page.sessionId)try{await call('Target.detachFromTarget',{sessionId:page.sessionId});}catch{report.errors.push('detach-failed');}
+    try{await nativeTabs?.dispose?.();}catch{report.errors.push('native-census-cleanup-failed');}
     report.finishedAt=now();
     try {await atomicJSON(reportPath,report);}finally{if(release)await release();}
   }
@@ -308,6 +348,7 @@ export const HELP=`Usage: node scripts/chrome-memory.mts [--collect] [options]
 Default: inspect only; no garbage collection or browser settings changes.
   --bridge-config FILE   Private regular 0600 JSON {port,token} for an existing localhost bridge
   --cdp HTTP_URL         Existing localhost CDP endpoint; no browser launch or debugging changes
+  --native-census        Use fresh browser-native unloaded metadata via the existing bridge
   --collect              Explicitly allow one sequential GC per eligible V8 isolate
   --include-active       Explicitly allow visible/focused/generating or unknown-activity pages; skip playing media
   --allow-unmeasured-peers  Bypass initial unknown-peer veto ONLY with --collect --include-active; shared activity is unverified
@@ -315,38 +356,43 @@ Default: inspect only; no garbage collection or browser settings changes.
   --max-tabs N           Maximum isolates collected (default 3)
   --min-heap-mb N        Minimum used JS heap per isolate (default 256)
   --state-dir DIR        Private 0700 ledger/report directory (default .chrome-memory)
-  --timeout-ms N         Per-command timeout (default 10000)
+  --timeout-ms N         Read-only command timeout (default 10000)
+  --gc-timeout-ms N      GC acknowledgement budget (default 60000; never authorizes a retry)
   --help                Print help without connecting
 Unknown prior GC outcomes block that isolate; successful GC has a 10-minute cooldown.
 No pages are killed, closed, reloaded or discarded. OS RSS/physical RAM release is not inferred.
 `;
 export function parseArgs(args:string[]):Options {
-  const options:Options={collect:false,includeActive:false,allowUnmeasuredPeers:false,maxTabs:3,minHeapMB:256,stateDir:resolve('.chrome-memory'),timeoutMs:10000};
+  const options:Options={collect:false,includeActive:false,allowUnmeasuredPeers:false,maxTabs:3,minHeapMB:256,stateDir:resolve('.chrome-memory'),timeoutMs:10000,gcTimeoutMs:60000};
   const strings:Record<string,'bridgeConfig'|'cdp'|'stateDir'|'target'>={'--bridge-config':'bridgeConfig','--cdp':'cdp','--state-dir':'stateDir','--target':'target'};
-  const numbers:Record<string,'maxTabs'|'minHeapMB'|'timeoutMs'>={'--max-tabs':'maxTabs','--min-heap-mb':'minHeapMB','--timeout-ms':'timeoutMs'};
+  const numbers:Record<string,'maxTabs'|'minHeapMB'|'timeoutMs'|'gcTimeoutMs'>={'--max-tabs':'maxTabs','--min-heap-mb':'minHeapMB','--timeout-ms':'timeoutMs','--gc-timeout-ms':'gcTimeoutMs'};
   if(args.includes('--help'))return {...options,help:true};
   for(let index=0;index<args.length;index++) {
     const arg=args[index];
     if(arg==='--collect')options.collect=true;
+    else if(arg==='--native-census')options.nativeCensus=true;
     else if(arg==='--include-active')options.includeActive=true;
     else if(arg==='--allow-unmeasured-peers')options.allowUnmeasuredPeers=true;
     else if(strings[arg]){const value=args[++index];if(!value||value.startsWith('--'))fault('invalid-options');options[strings[arg]]=value;}
     else if(numbers[arg]){const value=Number(args[++index]);if(!Number.isFinite(value)||(numbers[arg]==='minHeapMB'?value<0:value<=0))fault('invalid-options');options[numbers[arg]]=value;}
     else fault('invalid-options');
   }
-  if(options.bridgeConfig&&options.cdp||!Number.isInteger(options.maxTabs)||options.maxTabs>100||!Number.isInteger(options.timeoutMs)||options.timeoutMs<1||options.timeoutMs>120000||options.allowUnmeasuredPeers&&(!options.includeActive||!options.collect))fault('invalid-options');
+  if(options.nativeCensus&&!options.bridgeConfig||options.bridgeConfig&&options.cdp||!Number.isInteger(options.maxTabs)||options.maxTabs>100||!Number.isInteger(options.timeoutMs)||options.timeoutMs<1||options.timeoutMs>120000||!Number.isInteger(options.gcTimeoutMs)||options.gcTimeoutMs!<1||options.gcTimeoutMs!>120000||options.allowUnmeasuredPeers&&(!options.includeActive||!options.collect))fault('invalid-options');
   options.stateDir=resolve(options.stateDir);return options;
 }
 export async function main(args=process.argv.slice(2)) {
   let connection:ReturnType<typeof connect>|undefined;
   try {
     const options=parseArgs(args);if(options.help){process.stdout.write(HELP);return;}
-    const report=await runMemory(options,async(method,params,sessionId)=>{connection??=connect(options);return (await connection).call(method,params,sessionId);});
+    let nativeTabs:NativeTabCensus|undefined;
+    if(options.nativeCensus){const config=await readPrivateJSON(options.bridgeConfig!) as {port:number;token:string};const {createNativeCensus}=await import('./chrome-memory-native.mts');nativeTabs=createNativeCensus(config);}
+    const report=await runMemory(options,async(method,params,sessionId)=>{connection??=connect(options);return (await connection).call(method,params,sessionId);},Date.now,nativeTabs);
     const measured=report.groups.filter(group=>finite(Math.abs(group.heapUsedDeltaBytes??NaN)));
-    const top=report.groups.slice(0,5).map(group=>{const page=report.pages.find(item=>item.target.targetId===group.targetIds[0]);return {title:String(page?.sample?.guard.title||page?.target.title||'').replace(/\s+/g,' ').slice(0,120),heapUsedBytes:page?.sample?.heap.usedSize,heapAllocatedBytes:page?.sample?.heap.totalSize,reason:group.reason};});
+    const groupHeap=(group:Report['groups'][number])=>Math.max(0,...report.pages.filter(page=>group.targetIds.includes(page.target.targetId)).map(page=>page.sample?.heap.usedSize||0));
+    const top=report.groups.slice().sort((a,b)=>groupHeap(b)-groupHeap(a)).slice(0,5).map(group=>{const page=report.pages.find(item=>item.target.targetId===group.targetIds[0]);return {title:String(page?.sample?.guard.title||page?.target.title||'').replace(/\s+/g,' ').slice(0,120),heapUsedBytes:page?.sample?.heap.usedSize,heapAllocatedBytes:page?.sample?.heap.totalSize,reason:group.reason};});
     process.stdout.write(JSON.stringify({mode:report.mode,report:report.reportPath,pages:report.pages.length,collectedIsolates:report.groups.filter(group=>group.gc).length,
       measuredAfterCount:measured.length,heapUsedDeltaBytes:measured.reduce((sum,group)=>sum+group.heapUsedDeltaBytes!,0),heapAllocatedDeltaBytes:measured.reduce((sum,group)=>sum+group.heapAllocatedDeltaBytes!,0),
-      allowUnmeasuredPeers:report.allowUnmeasuredPeers,unmeasuredPeerCount:report.unmeasuredPeerCount,sharedActivityUnverified:report.sharedActivityUnverified,
+      allowUnmeasuredPeers:report.allowUnmeasuredPeers,unmeasuredPeerCount:report.unmeasuredPeerCount,nativeUnloadedPeers:report.pages.filter(page=>page.nativeUnloaded).length,sharedActivityUnverified:report.sharedActivityUnverified,
       unknown:report.groups.filter(group=>group.reason==='gc-outcome-unknown').length,errors:report.errors,top})+'\n');
     if(report.errors.length||report.groups.some(group=>group.reason==='gc-outcome-unknown'))process.exitCode=1;
   } catch(error) {process.stderr.write(`Chrome memory: ${code(error)}\n`);process.exitCode=1;}

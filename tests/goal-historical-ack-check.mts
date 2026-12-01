@@ -55,6 +55,9 @@ for(const scenario of ['stop','pause','manual-pending','new-operation','no-nativ
 }
 console.log('Historical Goal ACK: atomic observation-only recovery, sent clarifications, original limits, duplicate/Stop/Pause/race/deadline fences passed.');
 const worker=readFileSync('extension/service-worker.js','utf8');
+const proofFactory=worker.slice(worker.indexOf('function goalRecoveryProof('),worker.indexOf('async function reconcileStoppedGoalPreparation('));
+const journalSource=readFileSync('extension/journal-store.js','utf8');
+const ingressSource=journalSource.slice(journalSource.indexOf('const journalIngressByTab ='),journalSource.indexOf('async function hasProvisionalGoalCAS('));
 const reconciliation=worker.slice(worker.indexOf('const goalAckProofs='),worker.indexOf('async function reconcileAcceptedHandoffGoal('));
 async function workerFixture(){
  const h=await fixture(),op=h.record.operation;
@@ -63,23 +66,43 @@ async function workerFixture(){
    {userId:'manual-id',userText:'Sent clarification',userSentAtMs:29900,promptKey:prefix+'manual'}]};
  const latest:V={ok:true,url,nativeConversationId:'historical-ack-fixture',isLatest:true,isReadOnly:false,userId:'manual-id',userText:'Sent clarification',
   userSentAtMs:29900,promptKey:prefix+'manual',generating:true,turnStatus:'in_progress'};
- const events:V[]=[{kind:'send.authorized',operationId:op.id,tabId:7,sourceUrl:url,recordedAt:1900},
+ const events:V[]=[{kind:'goal.started',goalId:h.record.id,phase:'preparing',operationId:op.id,tabId:7,sourceUrl:url,recordedAt:1000},
+  {kind:'send.authorized',operationId:op.id,tabId:7,sourceUrl:url,recordedAt:1900},
   {kind:'send.dispatched',operationId:op.id,tabId:7,sourceUrl:url,requestedText:op.text,text:op.text,recordedAt:2100},
   {kind:'request.started',operationId:op.id,tabId:7,sourceUrl:url,requestId:'own-request',eventAt:20000},
-  {kind:'request.started',operationId:null,tabId:7,sourceUrl:url,requestId:'manual-request',eventAt:30000}];
+  {kind:'request.started',operationId:null,tabId:7,sourceUrl:url,requestId:'manual-request',eventAt:30000}]
+  .map((event,index)=>({...event,schema:1,sequence:index+1}));
  let live=url,probes=0,onLast:(()=>void)|null=null,ackCalls=0,ackOk=true,journalReads=0,journalError=false;
  let request:V|null={operationId:op.id,requestId:'own-request',startedAt:20000,url};
- const ctx=createContext({URL,console,goalController:h.store,readJournal:async()=>{journalReads++;if(journalError)throw Error('Full journal unavailable');return {events:structuredClone(events)};},
+ const meta:V={sequence:events.length,startedAt:1,active:{7:{kind:'goal.send_intent',operationId:op.id,goalId:h.record.id,chatUrl:url,consumed:true}}};
+ const storage={get:async(keys:string|string[])=>structuredClone(Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(key=>[key,
+  key==='chatgpt-journal:meta'?{...meta,sequence:events.length}:
+  key.startsWith('chatgpt-journal:event:')?events.find(event=>event.sequence===Number(key.slice('chatgpt-journal:event:'.length))):h.data[key]])))};
+ const ctx=createContext({URL,console,journalFailure:'',journalQueue:Promise.resolve(),goalController:h.store,readJournal:async()=>{
+   journalReads++;
+   if(h.data['chatgpt-goal:'+url]?.phase==='stopped')throw Error('Full journal forbidden for stopped recovery');
+   if(journalError)throw Error('Full journal unavailable');return {events:structuredClone(events)};
+  },
   latestRequestReceipt:async()=>structuredClone(request),
   confirmNativeGoalSend:async()=>{ackCalls++;return {ok:ackOk};},
   inspectCompletedTurn:function(){},ChatGPTGoalPolicy:{canonical:(u:string)=>u},
-  chrome:{storage:{local:{get:async(k:string)=>({[k]:structuredClone(h.data[k])})}},tabs:{get:async()=>({url:live})},
+  chrome:{storage:{local:storage},tabs:{get:async()=>({url:live})},
    scripting:{executeScript:async({args}:V)=>{probes++;if(probes===3)onLast?.();return [{result:structuredClone(args[3]?historical:latest)}];}}}});
- runInContext(reconciliation,ctx);
+ for(const name of ['goal-policy.js','goal-recovery-journal.js'])runInContext(readFileSync('extension/'+name,'utf8'),ctx);
+ ctx.retryDraftUrl=(value:string)=>ctx.ChatGPTGoalPolicy.canonical(value);
+ runInContext(ingressSource,ctx);runInContext(proofFactory,ctx);runInContext(reconciliation,ctx);
  return {...h,events,historical,latest,route:(v:string)=>{live=v;},onLast:(fn:()=>void)=>{onLast=fn;},
   run:()=>runInContext(`reconcileNativeGoalAcknowledgement(8,'${url}')`,ctx),
   runOwner:()=>runInContext(`reconcileNativeGoalAcknowledgement(7,'${url}')`,ctx),
-  ackCalls:()=>ackCalls,ackOk:(v:boolean)=>{ackOk=v;},journalReads:()=>journalReads,failJournal:()=>{journalError=true;},setRequest:(value:V|null)=>{request=value;}};
+  runStopped:()=>runInContext(`reconcileNativeGoalAcknowledgement(8,'${url}',true)`,ctx),
+  ackCalls:()=>ackCalls,ackOk:(v:boolean)=>{ackOk=v;},journalReads:()=>journalReads,failJournal:()=>{journalError=true;},setRequest:(value:V|null)=>{request=value;},
+  ingress:(tabId=7,sourceUrl=url)=>ctx.recordJournalIngress({kind:'request.started',sourceUrl},{id:tabId,url:sourceUrl}),
+  failPendingWrite:()=>{ctx.journalFailure='Synthetic unpersisted request failure';},
+  queueRequest:()=>{
+   ctx.recordJournalIngress({kind:'request.started',sourceUrl:url},{id:7,url});
+   let settle!:()=>void;ctx.journalQueue=new Promise<void>(resolve=>{settle=resolve;});
+   return ()=>{events.push({schema:1,sequence:events.length+1,kind:'request.started',requestId:'pending-before-proof',tabId:7,sourceUrl:url,eventAt:40000});settle();};
+  }};
 }
 for(const phase of ['sending','clicked']) {
  const h=await workerFixture();h.record.phase=phase;h.failJournal();
@@ -110,8 +133,8 @@ for(const flag of ['stopRequested','pauseRequested','manualOverride','manualPend
 }
 for(const scenario of ['duplicate-request','unknown-later-send','missing-manual','unrendered-history','wrong-native-text','route-race','goal-race','native-race']) {
  const h=await workerFixture();
- if(scenario==='duplicate-request')h.events.push({...h.events[2],requestId:'second-owned'});
- if(scenario==='unknown-later-send')h.events[3].operationId='another-automation';
+ if(scenario==='duplicate-request')h.events.push({...h.events.find(event=>event.requestId==='own-request'),requestId:'second-owned'});
+ if(scenario==='unknown-later-send')h.events.find(event=>event.requestId==='manual-request')!.operationId='another-automation';
  if(scenario==='missing-manual')h.events.pop();
  if(scenario==='unrendered-history')h.historical.recoveryTimeline=null;
  if(scenario==='wrong-native-text')h.historical.userText='Other text';
@@ -122,3 +145,44 @@ for(const scenario of ['duplicate-request','unknown-later-send','missing-manual'
  assert.equal(h.sends.length,before,scenario);
 }
 console.log('Historical ACK worker: exact grant/click/native text, all later manual requests, reopened tab, route/state/new-message races and no replay passed.');
+
+// Acknowledgement of a stopped operation is bookkeeping, never permission to resume.
+{
+ const h=await fixture();h.record.phase='stopped';h.args.expectedRecord=structuredClone(h.record);
+ const proof={...h.args,latest:{userId:'manual-id',promptKey:prefix+'manual',userText:'Sent clarification',userSentAtMs:2990}};
+ const before=h.sends.length;assert.equal((await h.store.recoverAcknowledgement(proof)).ok,true);
+ assert.equal(h.data['chatgpt-goal:'+url].phase,'stopped');assert.equal(h.data['chatgpt-goal:'+url].operation,null);
+ assert.equal(h.data['chatgpt-goal:'+url].stoppedReconciliation.userId,'manual-id');assert.equal(h.sends.length,before);
+}
+{
+ const h=await workerFixture();h.record.phase='stopped';h.historical.nativeConversationId='local-chatgpt:fixture';
+ h.historical.historicalUserBound=true;h.latest.nativeConversationId=h.historical.nativeConversationId;
+ assert.equal(await h.run(),undefined,'ordinary observations never scan a stopped operation');assert.equal(h.journalReads(),0);
+ assert.equal((await h.runStopped()).ok,true);assert.equal(h.data['chatgpt-goal:'+url].phase,'stopped');assert.equal(h.sends.length,1);
+ assert.equal(h.journalReads(),0,'explicit stopped acknowledgement uses only bounded scoped evidence');
+}
+{
+ const h=await workerFixture();h.historical.nativeConversationId='local-chatgpt:unproven';h.latest.nativeConversationId=h.historical.nativeConversationId;
+ await h.run();assert.ok(h.data['chatgpt-goal:'+url].operation,'an alias without the mounted historical user proof remains fenced');
+}
+
+for(const scenario of ['gap','previous-write-error','pending-owner','pending-peer','pending-unknown','pending-write-failure']) {
+ const h=await workerFixture();h.record.phase='stopped';
+ if(scenario==='gap')h.events[0].sequence=0;
+ if(scenario==='previous-write-error')h.events[1].previousWriteError='Synthetic missing request';
+ if(scenario==='pending-owner')h.onLast(()=>h.ingress(7,'https://chatgpt.com/c/other-ingress-fixture'));
+ if(scenario==='pending-peer')h.onLast(()=>h.ingress(9,url));
+ if(scenario==='pending-unknown')h.onLast(()=>h.ingress(9,''));
+ if(scenario==='pending-write-failure')h.onLast(()=>h.failPendingWrite());
+ await h.runStopped();
+ assert.ok(h.data['chatgpt-goal:'+url].operation,scenario+' retains the stopped operation');
+ assert.equal(h.journalReads(),0,scenario+' never falls back to a full journal read');assert.equal(h.sends.length,1);
+}
+{
+ const h=await workerFixture();h.record.phase='stopped';const commit=h.queueRequest();let settled=false;
+ const recovery=h.runStopped().then((result:V|undefined)=>{settled=true;return result;});
+ await new Promise<void>(resolve=>setImmediate(resolve));
+ assert.equal(settled,false,'stopped acknowledgement waits for requests already queued before its proof');
+ assert.ok(h.data['chatgpt-goal:'+url].operation);commit();await recovery;
+ assert.ok(h.data['chatgpt-goal:'+url].operation);assert.equal(h.journalReads(),0);assert.equal(h.sends.length,1);
+}

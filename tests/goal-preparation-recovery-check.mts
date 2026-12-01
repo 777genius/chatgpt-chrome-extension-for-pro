@@ -3,28 +3,40 @@ import {readFileSync} from 'node:fs';
 import {createContext,runInContext} from 'node:vm';
 const url='https://chatgpt.com/c/preparation-recovery-fixture';
 const worker=readFileSync('extension/service-worker.js','utf8');
+const proofFactory=worker.slice(worker.indexOf('function goalRecoveryProof('),worker.indexOf('async function reconcileStoppedGoalPreparation('));
+const journalSource=readFileSync('extension/journal-store.js','utf8');
+const ingressSource=journalSource.slice(journalSource.indexOf('const journalIngressByTab ='),journalSource.indexOf('async function hasProvisionalGoalCAS('));
 const helper=worker.slice(worker.indexOf('async function reconcileGoalPreparation('),worker.indexOf('async function confirmNativeGoalSend('));
 type V=Record<string,any>;
 function fixture(){
  const goal:V={schema:1,id:'goal',url,goal:'Complete objective',phase:'blocked',reason:'Editor unavailable',maxContinuations:10,maxMinutes:1440,
   startedAt:100,deadlineAt:100000,continuations:2,operation:{id:'unspent-operation',tabId:7,status:'reserved',kind:'continuation',text:'Exact continuation',createdAt:200}};
  const data:V={['chatgpt-goal:'+url]:goal,'chatgpt-journal:meta':{active:{}}},messages:V[]=[],events:V[]=[];
- const journal:V[]=[{sequence:1,kind:'goal.blocked',operationId:'unspent-operation'},{sequence:2,kind:'goal.dispatch_failed',operationId:'unspent-operation'}];
+ const journal:V[]=[{kind:'goal.answer_continue',phase:'preparing',goalId:goal.id,tabId:7,sourceUrl:url,operationId:'unspent-operation'},
+  {kind:'goal.blocked',operationId:'unspent-operation'},{kind:'goal.dispatch_failed',operationId:'unspent-operation'}]
+  .map((event,index)=>({...event,sequence:index+1}));
  const native:V={ok:true,isLatest:true,isReadOnly:false,promptKey:'/c/preparation-recovery-fixture|previous',userId:'previous-user',turnStatus:'complete',generating:false,hasError:false,assistantCompleted:true,assistantPhase:'final_answer'};
  const editor:V={ok:true};function inspectCompletedTurn(){}function controlChatComposer(){}
  let idle=true,live=url,after:(()=>void)|null=null,failReplacement=false;
- const storage={get:async(k:string)=>({[k]:structuredClone(data[k])}),set:async(v:V)=>{if(failReplacement&&v['chatgpt-goal:'+url]?.phase==='preparing'){failReplacement=false;throw Error('Replacement write failed');}return Object.assign(data,structuredClone(v));}};
+ const storage={get:async(keys:string|string[])=>structuredClone(Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(key=>[key,
+  key==='chatgpt-journal:meta'?{...data[key],sequence:journal.length,startedAt:1}:
+  key.startsWith('chatgpt-journal:event:')?journal.find(event=>event.sequence===Number(key.slice('chatgpt-journal:event:'.length))):data[key]]))),
+  set:async(v:V)=>{if(failReplacement&&v['chatgpt-goal:'+url]?.phase==='preparing'){failReplacement=false;throw Error('Replacement write failed');}return Object.assign(data,structuredClone(v));}};
  const tabs={get:async()=>({id:7,url:live}),sendMessage:async(id:number,m:V)=>{
   if(m.type==='CHATGPT_GOAL_READINESS'){after?.();return {ok:true,idle};}
   messages.push(m);return {ok:true};
  }};
- const ctx=createContext({URL,console,inspectCompletedTurn,controlChatComposer,readJournal:async()=>({ok:true,meta:{...structuredClone(data['chatgpt-journal:meta']),sequence:journal.length},events:structuredClone(journal)}),JOURNAL_META:'chatgpt-journal:meta',chrome:{storage:{local:storage},tabs,scripting:{executeScript:async({func}:V)=>[{result:structuredClone(func===inspectCompletedTurn?native:editor)}]}}});
- for(const f of ['goal-policy.js','goal-store.js'])runInContext(readFileSync('extension/'+f,'utf8'),ctx);
+ const ctx=createContext({URL,console,journalFailure:'',journalQueue:Promise.resolve(),inspectCompletedTurn,controlChatComposer,readJournal:async()=>({ok:true,meta:{...structuredClone(data['chatgpt-journal:meta']),sequence:journal.length},events:structuredClone(journal)}),JOURNAL_META:'chatgpt-journal:meta',chrome:{storage:{local:storage},tabs,scripting:{executeScript:async({func}:V)=>[{result:structuredClone(func===inspectCompletedTurn?native:editor)}]}}});
+ for(const f of ['goal-policy.js','goal-store.js','goal-recovery-journal.js'])runInContext(readFileSync('extension/'+f,'utf8'),ctx);
+ ctx.retryDraftUrl=(value:string)=>ctx.ChatGPTGoalPolicy.canonical(value);
+ runInContext(ingressSource,ctx);runInContext(proofFactory,ctx);
  ctx.appendJournal=async(e:V)=>{events.push(e);journal.push({...e,tabId:7,sequence:journal.length+1});delete data['chatgpt-journal:meta'].active[7];return {ok:true};};
  ctx.deps={storage,tabs,appendJournal:async(e:V)=>{events.push(e);return {ok:true};},now:()=>1000,uuid:()=> 'unused'};
  ctx.goalController=runInContext('ChatGPTGoalStore.create(deps)',ctx);
  runInContext(helper,ctx);
- return {goal,data,messages,events,journal,native,editor,failReplacement:()=>{failReplacement=true;},run:()=>runInContext(`reconcileGoalPreparation(7,'${url}')`,ctx),idle:(v:boolean)=>{idle=v;},route:(v:string)=>{live=v;},after:(f:()=>void)=>{after=f;}};
+ return {goal,data,messages,events,journal,native,editor,failReplacement:()=>{failReplacement=true;},run:()=>runInContext(`reconcileGoalPreparation(7,'${url}')`,ctx),idle:(v:boolean)=>{idle=v;},route:(v:string)=>{live=v;},after:(f:()=>void)=>{after=f;},
+  ingress:(tabId=7,sourceUrl=url)=>ctx.recordJournalIngress({kind:'request.started',sourceUrl},{id:tabId,url:sourceUrl}),
+  failJournal:()=>{ctx.journalFailure='Synthetic unpersisted request failure';}};
 }
 {
  const f=fixture();f.idle(false);await f.run();assert.equal(f.messages.length,0);
@@ -63,14 +75,14 @@ for(const kind of ['goal.send_intent','send.authorized','send.dispatched','reque
  const f=fixture();f.goal.operation.status='intent';
 
  if(kind==='gap')f.journal[0].sequence=0;
- else f.journal.push({sequence:3,kind:kind==='newer-manual'?'request.started':kind,
+ else f.journal.push({sequence:f.journal.length+1,kind:kind==='newer-manual'?'request.started':kind,
   operationId:kind==='newer-manual'?null:f.goal.operation.id,sourceUrl:url,eventAt:300});
  await f.run();assert.equal(f.messages.length,0,kind+' must preserve the fence');
 }
 
 {
  const f=fixture();
- f.journal.push({sequence:3,kind:'request.started',sourceUrl:url,eventAt:300});
+ f.journal.push({sequence:f.journal.length+1,kind:'request.started',sourceUrl:url,eventAt:300});
  await f.run();
  assert.equal(f.messages.length,0,'a later user request prevents replay of a reserved continuation');
 }
@@ -78,8 +90,8 @@ for(const kind of ['goal.send_intent','send.authorized','send.dispatched','reque
 {
  const f=fixture();f.goal.operation.status='intent';
  f.data['chatgpt-journal:meta'].active[7]={kind:'goal.send_intent',goalId:'goal',operationId:'unspent-operation',chatUrl:url};
- f.journal.push({sequence:3,kind:'goal.send_intent',operationId:'unspent-operation'},
-   {sequence:4,kind:'draft.not_clicked',operationId:'unspent-operation'});
+ f.journal.push({sequence:f.journal.length+1,kind:'goal.send_intent',operationId:'unspent-operation'},
+   {sequence:f.journal.length+2,kind:'draft.not_clicked',operationId:'unspent-operation'});
  await f.run();
  assert.equal(f.messages.length,1,'proven unconsumed intent is released and receives a new operation');
  assert.equal(f.messages[0].operationId,'unused');
@@ -88,15 +100,15 @@ for(const kind of ['goal.send_intent','send.authorized','send.dispatched','reque
 {
  const f=fixture();f.goal.operation.status='intent';
  f.data['chatgpt-journal:meta'].active[7]={kind:'goal.send_intent',goalId:'goal',operationId:'unspent-operation',chatUrl:url,consumed:true};
- f.journal.push({sequence:3,kind:'goal.send_intent',operationId:'unspent-operation'},
-   {sequence:4,kind:'draft.not_clicked',operationId:'unspent-operation'});
+ f.journal.push({sequence:f.journal.length+1,kind:'goal.send_intent',operationId:'unspent-operation'},
+   {sequence:f.journal.length+2,kind:'draft.not_clicked',operationId:'unspent-operation'});
  await f.run();assert.equal(f.messages.length,0,'consumed grant stays fenced');
 }
 function restartedIntent(){
  const f=fixture();f.goal.reason='Неподтверждённая отправка пережила перезапуск; автоматический повтор запрещён';
  f.goal.expectedPromptKey=f.native.promptKey;Object.assign(f.goal.operation,{status:'intent',baselineKey:f.native.promptKey});
  f.data['chatgpt-journal:meta'].active[7]={kind:'goal.send_intent',goalId:'goal',operationId:'unspent-operation',chatUrl:url};
- f.journal.unshift({sequence:1,kind:'goal.send_intent',operationId:'unspent-operation'});
+ f.journal.splice(1,0,{kind:'goal.send_intent',operationId:'unspent-operation'});
  f.journal.forEach((e,i)=>e.sequence=i+1);return f;
 }
 {
@@ -139,5 +151,17 @@ for(const scenario of ['wrong-goal','wrong-tab','wrong-url','duplicate','later-s
 }
 
 {
- const f=fixture();f.journal.pop();await f.run();assert.equal(f.messages.length,0,'ordinary no-click preparation still needs dispatch-failure evidence');
+ const f=fixture();f.journal.pop();await f.run();assert.equal(f.messages.length,1,'a complete no-grant proof does not require the best-effort dispatch-failure callback');
+}
+
+{const f=fixture();f.goal.operation.status='intent';f.journal.find(event=>event.kind==='goal.dispatch_failed')!.kind='other';await f.run();assert.equal(f.messages.length,1,'a complete no-grant proof remains valid when the best-effort goal.dispatch_failed audit is missing');}
+
+for(const scenario of ['owner','same-chat-peer','unknown-source','write-failure']) {
+ const f=restartedIntent();
+ f.after(()=>{
+  if(scenario==='write-failure')f.failJournal();
+  else f.ingress(scenario==='owner'?7:9,scenario==='unknown-source'?'':scenario==='owner'?'https://chatgpt.com/c/other-ingress-fixture':url);
+ });
+ await f.run();assert.equal(f.messages.length,0,scenario+' during readiness cannot release an unspent intent');
+ assert.equal(f.events.some(event=>event.kind==='goal.unsent_release'),false,scenario+' keeps the grant intact');
 }

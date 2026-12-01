@@ -1,6 +1,14 @@
 'use strict';
 let journal = null;
-let limit = 200;
+let cursor = 0, generation = 0, loading = false;
+let chatId=null,scopeError=null,scopeOperations=new Set();
+try {chatId=ChatGPTJournalReader.chatScope(location.search);}catch(error){scopeError=error.message;}
+const inScope=(entry,operations=scopeOperations)=>!chatId||ChatGPTJournalReader.matchesChat(entry,chatId)||operations.has(entry.operationId);
+if(chatId) {
+  document.querySelector('h1').textContent='Журнал чата '+chatId;
+  document.getElementById('export').textContent='Скачать журнал этого чата JSON';
+}
+if(scopeError){document.getElementById('status').textContent=scopeError;document.getElementById('export').disabled=true;}
 const labels = {
   'tab.snapshot':'Состояние вкладки при запуске', 'watcher.unavailable':'Наблюдение недоступно (вкладка выгружена или недоступна)', 'attachment.status':'Состояние вложения',
   'draft.restore_deferred':'Черновик сохранён; восстановление отложено ради безопасности', 'reasoning.selected':'Установлен уровень «Очень высокий»',
@@ -22,11 +30,9 @@ const labels = {
   'notification.result': 'Результат показа уведомления', 'response.complete': 'Ответ завершён',
   'tab.updated': 'Состояние вкладки изменилось', 'tab.closed': 'Вкладка закрыта'
 };
-function render() {
-  const query = document.getElementById('filter').value.trim().toLowerCase();
-  const entries = (journal?.events || []).filter(e => !query || JSON.stringify(e).toLowerCase().includes(query)).reverse();
-  const root = document.getElementById('events'); root.replaceChildren();
-  for (const entry of entries.slice(0, limit)) {
+function render(entries) {
+  const root = document.getElementById('events');
+  for (const entry of entries) {
     const article = document.createElement('article'); const details = document.createElement('details');
     const summary = document.createElement('summary');
     summary.textContent = `#${entry.sequence} · ${new Date(entry.recordedAt).toLocaleString()} · ${labels[entry.kind] || entry.kind} · ${entry.title || 'ChatGPT'}`;
@@ -42,20 +48,73 @@ function render() {
     const pre = document.createElement('pre'); pre.textContent = JSON.stringify(entry, null, 2); details.append(pre);
     article.append(details); root.append(article);
   }
-  const start = journal?.meta?.startedAt;
-  document.getElementById('status').textContent = `${entries.length} событий · журнал с ${start ? new Date(start).toLocaleString() : '—'}\nПрошлые автоповторы до начала журнала недоступны.${journal?.storage?.degraded ? '\n⚠️ Хранилище Chrome не принимает запись: данные временно пишутся в резервное хранилище и вернутся в основное после перезапуска Chrome.' : ''}${journal?.storageError ? '\n⚠️ Ошибка записи: ' + journal.storageError : ''}`;
-  document.getElementById('more').hidden = entries.length <= limit;
+}
+async function loadMore() {
+  if(!journal||loading)return;
+  const own=generation,query=document.getElementById('filter').value.trim().toLowerCase();
+  const entries=[];let position=cursor,invalid=0;
+  loading=true;document.getElementById('more').disabled=true;
+  try {
+    while(position>0&&entries.length<200) {
+      const first=Math.max(1,position-24);
+      const items=await ChatGPTJournalReader.readAvailable(chrome.storage.local,first,position);
+      if(own!==generation)return;
+      for(const {expectedSequence,event:entry} of items.reverse()) {
+        position=expectedSequence-1;
+        if(!entry||entry.sequence!==expectedSequence){invalid++;continue;}
+        if(inScope(entry)&&(!query||JSON.stringify(entry).toLowerCase().includes(query)))entries.push(entry);
+        if(entries.length===200)break;
+      }
+    }
+    cursor=position;render(entries);
+    document.getElementById('more').hidden=cursor===0;
+    const start=journal.meta?.startedAt;
+    document.getElementById('status').textContent=`Показаны события из ${journal.meta?.sequence||0} · журнал с ${start?new Date(start).toLocaleString():'—'}${cursor?' · доступны более ранние события':''}${invalid?`\n⚠️ Пропущено отсутствующих или повреждённых записей: ${invalid}.`:''}\nПрошлые автоповторы до начала журнала недоступны.`;
+  } catch(error) {document.getElementById('status').textContent=`Не удалось прочитать журнал: ${error.message}`;}
+  finally {loading=false;document.getElementById('more').disabled=false;if(own!==generation&&journal)void loadMore();}
 }
 async function refresh() {
-  try { const result = await chrome.runtime.sendMessage({ type: 'CHATGPT_JOURNAL_READ' }); if (!result?.ok) throw new Error(result?.error || 'Журнал недоступен'); journal = result; render(); }
+  if(scopeError)return;
+  const own=++generation;
+  try {
+    const result=await ChatGPTJournalReader.snapshot(chrome.storage.local);
+    if(own!==generation)return;
+    const operations=chatId?await ChatGPTJournalReader.operationsForChat(chrome.storage.local,result.meta.sequence,chatId):new Set();
+    if(own!==generation)return;
+    scopeOperations=operations;
+    journal=result;cursor=result.meta?.sequence||0;document.getElementById('events').replaceChildren();
+    void loadMore();
+  }
   catch(error) { document.getElementById('status').textContent = `Не удалось прочитать журнал: ${error.message}`; }
 }
 document.getElementById('refresh').addEventListener('click', refresh);
-document.getElementById('filter').addEventListener('input', () => { limit=200; render(); });
-document.getElementById('more').addEventListener('click', () => { limit+=200; render(); });
+document.getElementById('filter').addEventListener('input', () => { if(!journal){void refresh();return;} generation++;cursor=journal?.meta?.sequence||0;document.getElementById('events').replaceChildren();void loadMore(); });
+document.getElementById('more').addEventListener('click', loadMore);
 document.getElementById('export').addEventListener('click', async () => {
-  await refresh(); if (!journal) return;
-  const url = URL.createObjectURL(new Blob([JSON.stringify(journal,null,2)],{type:'application/json;charset=utf-8'}));
-  const link = document.createElement('a'); link.href=url; link.download=`chatgpt-journal-${new Date().toISOString().replace(/[:.]/g,'-')}.json`; link.click(); setTimeout(()=>URL.revokeObjectURL(url),10000);
+  if(scopeError)return;
+  const button=document.getElementById('export');button.disabled=true;
+  try {
+    const snapshot=await ChatGPTJournalReader.snapshot(chrome.storage.local),head=snapshot.meta?.sequence||0;
+    const operations=chatId?await ChatGPTJournalReader.operationsForChat(chrome.storage.local,head,chatId):new Set();
+    const parts=[JSON.stringify({...ChatGPTJournalReader.scopedSnapshot(snapshot,chatId),storage:globalThis.ChatGPTStorage?.status()||null}).slice(0,-1)+',"events":['];
+    const missing=[],damaged=[];let emitted=0;
+    for(let first=1;first<=head;first+=25) {
+      const entries=await ChatGPTJournalReader.readAvailable(chrome.storage.local,first,Math.min(head,first+24));
+      for(const {expectedSequence,event} of entries) {
+        if(event===undefined) {
+          const last=missing.at(-1);
+          if(last&&last[1]===expectedSequence-1)last[1]=expectedSequence;else missing.push([expectedSequence,expectedSequence]);
+        } else if(!event||event.sequence!==expectedSequence)damaged.push(chatId?{expectedSequence}:{expectedSequence,value:event});
+        else if(inScope(event,operations)){parts.push(emitted?',':'',JSON.stringify(event));emitted++;}
+      }
+      document.getElementById('status').textContent=`Подготовка экспорта: ${Math.min(head,first+24)} / ${head}`;
+    }
+    const integrity={coverage:chatId?'scoped-events-with-global-journal-gap-check':'full-journal',complete:missing.length===0&&damaged.length===0,missingRanges:missing,damagedRecords:damaged};
+    parts.push('],"integrity":',JSON.stringify(integrity),'}');
+    const url=URL.createObjectURL(new Blob(parts,{type:'application/json;charset=utf-8'}));
+    const link=document.createElement('a');link.href=url;link.download=`chatgpt-journal-${chatId?chatId+'-':''}${new Date().toISOString().replace(/[:.]/g,'-')}.json`;link.click();setTimeout(()=>URL.revokeObjectURL(url),10000);
+    document.getElementById('status').textContent=integrity.complete?`Экспорт подготовлен: ${emitted} событий.`:`⚠️ Экспорт неполный: сохранено ${emitted} событий; пропуски и повреждённые записи указаны в integrity.`;
+  } catch(error) {document.getElementById('status').textContent=`Не удалось экспортировать журнал: ${error.message}`;}
+  finally {button.disabled=false;}
 });
 void refresh();

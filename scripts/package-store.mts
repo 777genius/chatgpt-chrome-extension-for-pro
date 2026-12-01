@@ -9,8 +9,8 @@ import {execFileSync} from 'node:child_process';
 const root=fileURLToPath(new URL('../',import.meta.url));
 const runtimeFiles=[
   'chat-title-probe.js','completion-checkpoint.js','completion-probe.js','completion-state.js',
-  'content-script.js','deferred-task-status.js','goal-inline.js','goal-lineage.js','goal-request-proof.js','reply-probe.js','goal-policy.js','goal-store.js',
-  'handoff-history.js','handoff-renamer.js','handoff-title.js','journal-store.js','journal.html','journal.js',
+  'content-script.js','deferred-task-status.js','goal-inline.js','goal-lineage.js','goal-request-proof.js','goal-recovery-journal.js','reply-probe.js','goal-policy.js','goal-store.js',
+  'handoff-history.js','handoff-acceptance-proof.js','handoff-renamer.js','handoff-title.js','journal-reader.js','journal-store.js','journal.html','journal.js',
   'legacy-handoff-status.js','manifest.json','memory-maintenance.js','offscreen.html','offscreen.js',
   'page-probe.js','popup.html','popup.js','request-receipts.js','resilient-storage.js','service-worker.js',
   'status-animation.js','status-indicator.js','status-store.js','watcher-bootstrap.js',
@@ -29,7 +29,7 @@ requireValid(typeof manifest.description==='string'&&manifest.description.length
 requireValid(/^(0|[1-9]\d{0,4})(\.(0|[1-9]\d{0,4})){0,3}$/.test(manifest.version)&&manifest.version.split('.').every(n=>Number(n)<=65535)&&manifest.version.split('.').some(n=>Number(n)>0),'Invalid Chrome version');
 requireValid(manifest.version===pkg.version,'Package/manifest versions differ');
 requireValid(Number(manifest.minimum_chrome_version)>=116,'Offscreen runtime requires Chrome 116+');
-const permissions=['notifications','storage','offscreen','scripting','webRequest','unlimitedStorage'];
+const permissions=['alarms','notifications','storage','offscreen','scripting','webRequest','unlimitedStorage'];
 requireValid(JSON.stringify([...manifest.permissions].sort())===JSON.stringify(permissions.sort()),'Permissions changed: update the privacy audit before packaging');
 requireValid(JSON.stringify(manifest.host_permissions)===JSON.stringify(['https://chatgpt.com/*']),'Host access changed: update the privacy audit');
 for(const script of manifest.content_scripts)requireValid(JSON.stringify(script.matches)===JSON.stringify(['https://chatgpt.com/*']),'Unexpected content-script host');

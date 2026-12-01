@@ -726,7 +726,9 @@ for(const patch of [
  Object.assign(state(env),{phase:'blocked',reason:'Восстановление запроса завершилось ошибкой',...patch});
  const before=structuredClone(state(env));
  assert.equal(await env.store.context(URL_A),'','terminal/uncertain state cannot inject Goal context');
- await env.store.handoffBegin({sourceUrl:URL_A,handoffId:'refused-handoff',tabId:7});
+ if(['stopped','completed'].includes(before.phase))await env.store.handoffBegin({sourceUrl:URL_A,handoffId:'refused-handoff',tabId:7});
+ else await assert.rejects(()=>env.store.handoffBegin({sourceUrl:URL_A,handoffId:'refused-handoff',tabId:7}),
+  'active terminal/uncertain Goal must explicitly refuse handoff admission');
  assert.deepEqual(state(env),before,'terminal/uncertain state cannot migrate');assert.equal(env.messages.length,1);
 }
 console.log('Retry-blocked Goal handoff: shared exact eligibility, immutable objective/limits and model/unknown/manual stop fences passed');

@@ -138,8 +138,16 @@ function fixture() {
   assert.equal(env.state().handoffTabId,undefined,'a stale ID cannot claim the legacy binding');
   await env.fresh().handoffBegin({sourceUrl:source,handoffId:'legacy-handoff',tabId:7});
   assert.equal(env.state().handoffTabId,7);
-  await env.store.handoffBegin({sourceUrl:source,handoffId:'legacy-handoff',tabId:8});
-  assert.equal(env.state().handoffTabId,7,'an existing binding is never replaced');
+  const bound=structuredClone(env.state()),eventCount=env.events.length,messageCount=env.messages.length;
+  for(const preflight of [true,false])await assert.rejects(()=>env.fresh().handoffBegin({
+    sourceUrl:source,handoffId:'legacy-handoff',tabId:8,preflight,expectedGoalId:bound.id}),/другой вкладке/,
+    'another tab cannot receive a successful claim for the existing legacy binding');
+  assert.deepEqual(env.state(),bound,'a refused cross-tab replay cannot replace or alter the existing binding');
+  assert.equal(env.events.length,eventCount,'cross-tab refusal cannot append a handoff transition');
+  assert.equal(env.messages.length,messageCount,'cross-tab refusal cannot dispatch a message');
+  const replay=await env.fresh().handoffBegin({sourceUrl:source,handoffId:'legacy-handoff',tabId:7,expectedGoalId:bound.id});
+  assert.equal(replay.ok,true);assert.equal(replay.claimed,true);assert.equal(replay.goalId,bound.id);
+  assert.deepEqual(env.state(),bound,'only the exact owner may idempotently recover the same claim after restart');
   assert.equal(env.events.filter(event=>event.kind==='goal.handoff_begin').length,1);
   assert.equal(env.messages.length,1,'legacy backfill has no native send effect');
   assert.equal((await env.store.handoffFailed({sourceUrl:source,handoffId:'legacy-handoff',

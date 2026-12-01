@@ -35,7 +35,7 @@ globalThis.ChatGPTStatusIndicator=Object.freeze({
         node.setAttribute('rel',maskedRel);
       }
     }
-    function dispose(){if(disposed)return;disposed=true;request++;observer.disconnect();window.removeEventListener('popstate',route);icon?.remove();icon=null;status=null;restoreNativeIcons();}
+    function dispose(){if(disposed)return;disposed=true;request++;observer.disconnect();pageObserver.disconnect();window.removeEventListener('popstate',route);icon?.remove();icon=null;status=null;restoreNativeIcons();}
     function active(){
       try {
         const foreign=document.querySelector(`link[${ownedAttribute}]`);
@@ -47,6 +47,7 @@ globalThis.ChatGPTStatusIndicator=Object.freeze({
       try {const u=new URL(value);return u.origin==='https://chatgpt.com'&&/^\/c\/[a-z0-9-]+\/?$/.test(u.pathname)?u.origin+u.pathname.replace(/\/$/,''):'';}catch{return '';}
     };
     const deferredIcon='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="29" fill="white" stroke="#64748b" stroke-width="4"/><path d="M32 15v18l-11 10" fill="none" stroke="#475569" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>');
+    const interruptedIcon='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path d="M32 5 62 57H2Z" fill="#f59e0b" stroke="white" stroke-width="3" stroke-linejoin="round"/><path d="M32 22v16m0 8v1" fill="none" stroke="#1f2937" stroke-width="6" stroke-linecap="round"/></svg>');
     const icons={
       error:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="30" fill="#dc2626" stroke="white" stroke-width="3"/><path d="M22 22l20 20m0-20L22 42" fill="none" stroke="white" stroke-width="7" stroke-linecap="round"/></svg>',
       success:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="30" fill="#16a34a" stroke="white" stroke-width="3"/><path d="M17 32l10 10 21-22" fill="none" stroke="white" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/></svg>'
@@ -62,12 +63,23 @@ globalThis.ChatGPTStatusIndicator=Object.freeze({
       if(!active()||status?.kind!=='loading'||canonical(getUrl())!==url||value?.url!==url||!Number.isInteger(value.frame)||value.frame<0||value.frame>=frames.length)return false;
       frame=value.frame;render();return true;
     }
+    function loadFailureVisible() {
+      const root=document.querySelector('[data-app-shell-active-page="true"]')||document;
+      return Array.from(root.querySelectorAll('[data-rail-chat-transcript="true"] > div.rounded-xl.border')).some(node=>{
+        if(node.parentElement?.getAttribute('data-chatgpt-conversation-selection-target')!==new URL(url).pathname.split('/').at(-1))return false;
+        if(!node.isConnected||node.closest('[hidden],[inert],[aria-hidden="true"],[data-app-shell-active-page="false"]')||!node.getClientRects().length||!node.querySelector('button'))return false;
+        return /из-за временного ограничения не удалось загрузить этот чат|could not load this conversation due to a temporary restriction/i.test(node.textContent||'');
+      });
+    }
     function render() {
-      if(!active()||!status||status.kind==='loading'&&composerActivity()==='idle'&&!hasActiveRequest(url,status.eventAt)) {icon?.remove();icon=null;restoreNativeIcons();return;}
+      if(!active())return;
+      const root=document.querySelector('[data-app-shell-active-page="true"]')||document;
+      const interrupted=Boolean(url)&&Array.from(root.querySelectorAll('[role="status"] .text-chatgpt-recovery')).some(node=>node.isConnected&&!node.closest('[hidden],[inert],[aria-hidden="true"],[data-app-shell-active-page="false"]')&&node.getClientRects().length);
+      if(!interrupted&&(!status||status.kind==='loading'&&(loadFailureVisible()||composerActivity()==='idle'&&!hasActiveRequest(url,status.eventAt)))) {icon?.remove();icon=null;restoreNativeIcons();return;}
       if(!document.head)return;
       maskNativeIcons();
       if(!icon){icon=document.createElement('link');icon.rel='icon';icon.type='image/svg+xml';icon.sizes='any';icon.setAttribute(ownedAttribute,'');}
-      const href=status.kind==='loading'?frames[frame]:status.kind==='deferred'?deferredIcon:terminalIcons[`${status.kind}:${status.unread===true?'unread':'seen'}`];
+      const href=interrupted?interruptedIcon:status.kind==='loading'?frames[frame]:status.kind==='deferred'?deferredIcon:terminalIcons[`${status.kind}:${status.unread===true?'unread':'seen'}`];
       if(icon.getAttribute('href')!==href)icon.setAttribute('href',href);
       const links=document.head.querySelectorAll('link[rel~="icon"]');
       if(!icon.isConnected||links[links.length-1]!==icon)document.head.append(icon);
@@ -94,6 +106,8 @@ globalThis.ChatGPTStatusIndicator=Object.freeze({
       observeHead();
       if(canonical(getUrl())!==url)void refresh();else render();
     });
+    const pageObserver=new window.MutationObserver(()=>{if(canonical(getUrl())===url)render();});
+    pageObserver.observe(document.documentElement,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['hidden','aria-hidden','inert']});
     observeHead();
     if(!observingHead)observer.observe(document,{childList:true,subtree:true});
     const route=()=>{void refresh();};

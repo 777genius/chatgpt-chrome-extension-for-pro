@@ -3,11 +3,11 @@ import {readFileSync} from 'node:fs';
 import {createContext,runInContext} from 'node:vm';
 import {parseHTML} from 'linkedom';
 
-type GoalRecord={id:string;url:string;goal:string;rules:string;phase:string;reason?:string;resumeRequested?:boolean;continuations:number;maxContinuations:number;maxMinutes:number;deadlineAt:number;operation?:unknown;preHandoffPhase?:string;supplements?:{userText:string}[]};
+type GoalRecord={stoppedReconciliation?:unknown;id:string;url:string;goal:string;rules:string;phase:string;reason?:string;resumeRequested?:boolean;continuations:number;maxContinuations:number;maxMinutes:number;deadlineAt:number;operation?:unknown;preHandoffPhase?:string;supplements?:{userText:string}[]};
 type Config={rules:string;maxContinuations:number;maxMinutes:number};
-type Composer={id:string;phase:'armed'|'intent'|'bound'|'disabled';url:string;config:Config;eventAt?:number;intent?:{text:string;baselineKey:string;eventAt:number};binding?:{url:string}};
+type Composer={id:string;phase:'armed'|'intent'|'bound'|'disabled';url:string;config:Config;eventAt?:number;intent?:{text:string;baselineKey:string;eventAt:number};binding?:{url:string};requestCandidate?:{submission:{userText:string}};requestCandidateAmbiguous?:boolean};
 type Request={type:string;action:string;url:string;armId?:string;goalId?:string;text?:string;baselineKey?:string;eventAt?:number;rules?:string;maxContinuations?:number;maxMinutes?:number};
-type Result={ok:boolean;record?:GoalRecord|null;composer?:Composer|null;url?:string;error?:string;pending?:boolean;refused?:boolean};
+type Result={ok:boolean;record?:GoalRecord|null;composer?:Composer|null;url?:string;tabId?:number;error?:string;pending?:boolean;refused?:boolean};
 type Instance={refresh:()=>Promise<void>;dispose:()=>void;manualIntent:(value:{text:string;baselineKey:string;eventAt:number})=>Promise<{ok:boolean}>};
 const chat='https://chatgpt.com/c/synthetic-goal-a',other='https://chatgpt.com/c/synthetic-goal-b';
 const tick=()=>new Promise<void>(resolve=>setImmediate(resolve));
@@ -22,10 +22,10 @@ function deferred<T>() {
   const promise=new Promise<T>(done=>{resolve=done;});
   return {promise,resolve};
 }
-function fixture(initial=chat,beforeRoot=false,hiddenComposer=false,nestedReasoning=false,failInitialGet=false) {
+function fixture(initial=chat,beforeRoot=false,hiddenComposer=false,nestedReasoning=false,failInitialGet=false,diagnose:((url:string)=>Promise<any>)|null=null) {
   const {window,document}=parseHTML('<html><head></head><body><main></main></body></html>');
   const calls:Request[]=[];
-  let url=initial,record:GoalRecord|null=null,composerState:Composer|null=null,bindable=false,armCounter=0,nativeText='',live=true,subscription:(()=>void)|null=null,unsubscribed=0;
+  let url=initial,record:GoalRecord|null=null,composerState:Composer|null=null,bindable=false,armCounter=0,nativeText='',live=true,subscription:((keys?:string[])=>void)|null=null,unsubscribed=0;
   let responder:((value:Request)=>Result|Promise<Result>)|null=null;
   const state={nativeSends:0,draftReads:0};
   let clock=1800000000000,timerId=0;
@@ -76,7 +76,7 @@ function fixture(initial=chat,beforeRoot=false,hiddenComposer=false,nestedReason
   if(beforeRoot)html.remove();
   const context=createContext({document,console,URL,Date:ClockDate});
   runInContext(policy,context);runInContext(source,context);
-  const instance:Instance=runInContext('ChatGPTGoalInline',context).create({document,getUrl:()=>url,alive:()=>live,
+  const instance:Instance=runInContext('ChatGPTGoalInline',context).create({document,getUrl:()=>url,alive:()=>live,diagnose,version:'fixture-build',
     request:async(value:Request)=>{
       calls.push(value);
       if(value.action==='get'&&failInitialGet){failInitialGet=false;return {ok:false,error:'Initial Goal load failed'};}
@@ -95,8 +95,8 @@ function fixture(initial=chat,beforeRoot=false,hiddenComposer=false,nestedReason
       if(value.action==='pause'&&record)record=record.phase==='handoff'?{...record,preHandoffPhase:'paused'}:{...record,phase:'paused'};
       if(value.action==='resume'&&record)record=record.phase==='handoff'?{...record,preHandoffPhase:'waiting'}:{...record,phase:'waiting'};
       if(value.action==='stop'&&record)record={...record,phase:'stopped'};
-      return {ok:true,url:value.url,record,composer:composerState};
-    },subscribe:(fn:()=>void)=>{subscription=fn;return ()=>{subscription=null;unsubscribed++;};}});
+      return {ok:true,url:value.url,tabId:7,record,composer:composerState};
+    },subscribe:(fn:(keys?:string[])=>void)=>{subscription=fn;return ()=>{subscription=null;unsubscribed++;};}});
   function element<T=HTMLButtonElement>(selector:string):T {
     const result=document.querySelector(selector);assert.ok(result,selector);return result as unknown as T;
   }
@@ -135,7 +135,7 @@ function fixture(initial=chat,beforeRoot=false,hiddenComposer=false,nestedReason
     field:(name:string)=>element<HTMLInputElement|HTMLTextAreaElement>('[data-goal-field='+name+']'),
     action:(name:string)=>element('[data-goal-action='+name+']'),
     setUrl:(value:string)=>{url=value;},setRecord:(value:GoalRecord|null)=>{record=value;},
-    respond:(fn:typeof responder)=>{responder=fn;},notify:()=>subscription?.(),
+    respond:(fn:typeof responder)=>{responder=fn;},notify:(keys?:string[])=>subscription?.(keys),
     remount:()=>{form.remove();form=composer();},
     ready:()=>{document.append(html);document.dispatchEvent(new window.Event('readystatechange'));document.dispatchEvent(new window.Event('DOMContentLoaded'));},
     hiddenForm:()=>hiddenForm,nativeForm:()=>form,draft:()=>nativeDraft,unsubscribed:()=>unsubscribed,setLive:(value:boolean)=>{live=value;}};
@@ -499,15 +499,17 @@ for(const variant of ['same','different-intent','unrelated-error'] as const) {
   assert.match(f.panel().textContent!,/Previous send is unconfirmed/);f.instance.dispose();
 }
 
-// Stopping an uncertain send keeps the chat fence and directs a new Goal to
-// another chat without reading or submitting the owner draft.
+// Stopping an uncertain send retains the fence. An explicit Resume may ask
+// the worker to verify it; the switch never creates a replacement Goal.
 for(const opStatus of ['intent','clicked']) {
   const f=fixture();await tick();
   f.setRecord({...goal(chat,'stopped'),reason:'Явно остановлено после неизвестного исхода; проверьте журнал перед новым запуском',operation:{status:opStatus}});
-  await f.instance.refresh();assert.equal(f.toggle().disabled,true);
-  f.details().click();assert.match(f.panel().textContent!,/different chat in another tab/);
+  await f.instance.refresh();assert.equal(f.toggle().disabled,false);
+  f.details().click();assert.match(f.panel().textContent!,/Resume verifies/);
+  f.respond(()=>({ok:false,error:'Previous send is still unconfirmed'}));
   const draft=f.draft();f.click(f.toggle());await tick();
-  assert.ok(f.calls.every(c=>c.action==='get'),'the blocked toggle cannot create a replacement Goal');
+  assert.equal(f.calls.at(-1)!.action,'resume');assert.equal(f.calls.some(c=>c.action==='arm'),false);
+  assert.equal(f.toggle().getAttribute('aria-checked'),'false','a missing proof keeps the uncertain Goal stopped');
   assert.equal(f.draft(),draft);assert.equal(f.state.draftReads,0);
   assert.equal(f.state.nativeSends,0);
   f.instance.dispose();
@@ -693,4 +695,111 @@ console.log('Lag-tolerant Goal confirmation: 30-minute original window, sparse s
  assert.match(f.element<HTMLElement>('[data-chatgpt-goal-inline=banner]').textContent!,/Resume queued/);
  assert.equal(f.toggle().getAttribute('aria-checked'),'true');assert.equal(f.element<HTMLButtonElement>('[aria-label="Resume Goal"]').disabled,true);
  f.click(f.toggle());await tick();assert.equal(f.calls.at(-1)!.action,'stop','the user can cancel a queued resume');f.instance.dispose();
+}
+
+// A burst of storage notices must not replace every slow read before it can
+// hydrate the saved Goal. Coalesce observations, then fetch one fresh snapshot.
+{
+ const f=fixture();await tick();const saved=goal();f.setRecord(saved);
+ const slow=deferred<Result>();f.respond(()=>slow.promise);
+ const before=f.calls.length,reading=f.instance.refresh();
+ for(let i=0;i<25;i++)f.notify();
+ assert.equal(f.calls.length-before,1,'one in-flight Goal read per page under storage-notice bursts');
+ f.respond(null);slow.resolve({ok:true,url:chat,record:saved});await reading;await tick();
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true');assert.equal(f.toggle().disabled,false);
+ assert.equal(f.calls.length-before,2,'one trailing observation gets the newest state');
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+
+{
+ const health=deferred<any>();let queries=0;
+ const f=fixture(chat,false,false,false,false,async url=>{queries++;assert.equal(url,chat);return health.promise;});
+ await tick();const reads=f.calls.length;f.details().click();await tick();
+ const controls=f.element<HTMLElement>('[data-chatgpt-goal-inline=controls]');
+ assert.equal(controls.getAttribute('data-chatgpt-goal-version'),'fixture-build');
+ assert.equal(controls.getAttribute('data-chatgpt-goal-background'),'checking');assert.equal(queries,1);
+ health.resolve({ok:true,version:'fixture-worker',startupRecovered:false,queue:{stage:'recovery'},record:{goal:'Do not expose diagnostic record'}});await tick();
+ assert.equal(controls.getAttribute('data-chatgpt-goal-background'),'startup');assert.equal(controls.getAttribute('data-chatgpt-goal-worker-version'),'fixture-worker');
+ assert.equal(f.calls.length,reads,'health observation does not query or mutate Goal records');
+ assert.equal(f.document.body.textContent!.includes('Do not expose diagnostic record'),false);assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+
+// A background observation may stall while another tab or the machine is busy.
+// A hydrated switch remains usable; an older GET cannot overwrite a newer Arm.
+{
+ const f=fixture();await tick();const stale=deferred<Result>();
+ f.respond(value=>value.action==='get'?stale.promise:{ok:true,url:chat,composer:{id:'new-arm',phase:'armed',url:chat,config:{rules:'',maxContinuations:30,maxMinutes:1440}}});
+ const reading=f.instance.refresh();
+ assert.equal(f.toggle().disabled,false,'a background read must not disable a hydrated Goal switch');
+ f.click(f.toggle());await tick();
+ assert.equal(f.calls.at(-1)!.action,'arm');assert.equal(f.toggle().getAttribute('aria-checked'),'true');
+ stale.resolve({ok:true,url:chat,record:null,composer:null});await reading;await tick();
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true','late pre-action snapshot must not undo Arm');
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+
+// Shared Goal changes and this tab's composer reconcile; foreign tabs and
+// journal-overlay traffic do not create another read storm.
+{
+ const f=fixture();await tick();const before=f.calls.length;
+ for(let i=0;i<100;i++)f.notify(['chatgpt-goal-composer:'+(8+i),'chatgpt-journal-event:'+i]);
+ f.notify(['chatgpt-goal:'+other]);await tick();
+ assert.equal(f.calls.length,before,'unrelated storage notices cause no Goal reads');
+ f.notify(['chatgpt-goal-composer:7']);await tick();
+ assert.equal(f.calls.length,before+1,'own composer is observed');
+ f.setRecord(goal());f.notify(['chatgpt-goal:'+chat]);await tick();
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true');
+ f.setRecord({...goal(),phase:'stopped'});f.notify(['chatgpt-goal:'+chat]);await tick();
+ assert.equal(f.toggle().getAttribute('aria-checked'),'false','shared Stop remains authoritative');
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+{
+ const f=fixture('https://chatgpt.com/');await tick();
+ const config={rules:'Keep criteria',maxContinuations:9,maxMinutes:70};
+ f.setComposer({id:'saved-first-arm',phase:'armed',url:'https://chatgpt.com/',config,
+   requestCandidate:{submission:{userText:'Original sent objective'}}});
+ f.setUrl(chat);await f.instance.refresh();
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true','allocation keeps the saved armed state visible');
+ assert.match(f.element<HTMLElement>('[data-chatgpt-goal-inline=banner]').textContent!,/Goal pending.*Original sent objective/);
+ f.click(f.details());await tick();
+ assert.equal(f.action('restore').hidden,false);
+ const before=f.calls.length;
+ f.action('restore').click();await tick();assert.equal(f.calls.length,before,'page-created Restore is not consent');
+ f.respond(value=>value.action==='restore'?{ok:true,url:chat,tabId:7,record:{...goal(),id:'saved-first-arm',goal:'Original sent objective'},
+   composer:{id:'saved-first-arm',phase:'bound',url:'https://chatgpt.com/',config,binding:{url:chat}}}:{ok:false});
+ f.click(f.action('restore'));await tick();
+ assert.equal(f.calls.at(-1)!.action,'restore');assert.equal(f.calls.at(-1)!.armId,'saved-first-arm');
+ assert.match(f.element<HTMLElement>('[data-chatgpt-goal-inline=banner]').textContent!,/Checking chat/);
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true');assert.equal(f.action('restore').hidden,true);
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+
+{
+ const f=fixture();await tick();f.setRecord({...goal(chat,'stopped'),deadlineAt:f.now()+3600000,stoppedReconciliation:{operationId:'proven-old-op'}});await f.instance.refresh();
+ assert.equal(f.toggle().disabled,false);assert.equal(f.toggle().getAttribute('aria-checked'),'false');
+ const resume=f.element<HTMLButtonElement>('[aria-label="Resume Goal"]');assert.equal(resume.hidden,false);assert.equal(resume.disabled,false);
+ f.click(f.toggle());await tick();assert.equal(f.calls.at(-1)!.action,'resume','one click resumes the original reconciled Goal instead of replacing its objective');
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true');assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+
+{
+ const f=fixture();await tick();f.setRecord({...goal(chat,'stopped'),operation:{id:'unknown-op',status:'intent'}});await f.instance.refresh();
+ assert.equal(f.toggle().disabled,false,'a stopped operation offers an explicit verification action');
+ f.respond(()=>({ok:false,error:'Previous send is still unconfirmed. Goal and history were kept.'}));
+ f.click(f.toggle());await tick();assert.equal(f.calls.at(-1)!.action,'resume');assert.equal(f.calls.at(-1)!.goalId,goal().id);
+ assert.equal(f.toggle().getAttribute('aria-checked'),'false','unproven sends remain stopped after the failed verification');
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+
+for(const status of ['intent','reserved','clicked']) {
+ const f=fixture();await tick();
+ f.setRecord({...goal(chat,'blocked'),operation:{id:'unknown-op',status}});await f.instance.refresh();
+ const resume=f.element<HTMLButtonElement>('[aria-label="Resume Goal"]');
+ assert.equal(resume.hidden,false);assert.equal(resume.disabled,false);
+ f.respond(()=>({ok:true,url:chat,record:{...goal(chat,'blocked'),operation:{id:'unknown-op',status},resumeRequested:true}}));
+ f.click(f.toggle());await tick();assert.equal(f.calls.at(-1)!.action,'resume');
+ assert.equal(f.calls.at(-1)!.goalId,goal().id);assert.equal(f.calls.some(c=>c.action==='arm'),false);
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);
+ assert.equal(f.element<HTMLButtonElement>('[aria-label="Resume Goal"]').disabled,true,'queued observation cannot issue a second Resume');
+ f.instance.dispose();
 }

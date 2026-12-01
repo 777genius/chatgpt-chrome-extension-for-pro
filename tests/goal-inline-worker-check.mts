@@ -17,14 +17,17 @@ const calls:{kind:string,value:any}[]=[];
 const tabReads:number[]=[];
 let composerPhase='armed';
 let currentUrl=source,activeQueries=0,controllerFailure=false,composerUrlOverride='',tabClosed=false;
-const context=createContext({URL,setTimeout,
+let clock=100000,tabReadDelay=0,holdComposerGet=false,observeFailure=false,navigateDuringObserve=false;
+class ClockDate extends Date {static override now(){return clock;}}
+const context=createContext({URL,setTimeout,Date:ClockDate,
   chrome:{runtime:{onMessage:{addListener:(value:Listener)=>{listener=value;}}},tabs:{
-    get:async(id:number)=>{tabReads.push(id);if(tabClosed)throw Error('tab closed');return {id,url:currentUrl};},
+    get:async(id:number)=>{tabReads.push(id);clock+=tabReadDelay;if(tabClosed)throw Error('tab closed');return {id,url:currentUrl};},
     query:async()=>{activeQueries++;return [{id:99,url:other}];}
   }},
   bindNativeComposerGoal:async(tabId:number,url:string,armId:string)=>{calls.push({kind:'bind',value:{tabId,url,armId}});return {ok:true};},
   goalController:{
-    composerGet:async(value:any)=>{calls.push({kind:'composerGet',value});return {id:'armed',phase:composerPhase,url:composerUrlOverride||currentUrl};},
+    composerObserve:async(value:any)=>{calls.push({kind:'composerObserve',value});if(observeFailure)throw Error('Storage unavailable');if(navigateDuringObserve)currentUrl=other;return {id:'armed',phase:composerPhase,url:'https://chatgpt.com/'};},
+    composerGet:async(value:any)=>{calls.push({kind:'composerGet',value});if(holdComposerGet)await new Promise(()=>{});return {id:'armed',phase:composerPhase,url:composerUrlOverride||currentUrl};},
     composerArm:async(value:any)=>{calls.push({kind:'arm',value});return {ok:true,record:{id:'armed'}};},
     composerDisarm:async(value:any)=>{calls.push({kind:'disarm',value});return {ok:true,record:null};},
     composerIntent:async(value:any)=>{calls.push({kind:'intent',value});return {ok:true,record:{id:'armed',phase:'intent'}};},
@@ -85,6 +88,22 @@ for(const action of ['arm','disarm','intent','bind']) {
  assert.equal(mutation.value.tabId,7);
 }
 currentUrl='https://chatgpt.com/';
+const rootSender=()=>({tab:{id:7,url:'https://chatgpt.com/'},frameId:0});
+holdComposerGet=true;
+const beforeObservation=calls.length;
+const rootObservation=await call(request('get',{url:currentUrl}),rootSender());
+assert.equal(rootObservation.ok,true,'new-chat display bypasses the blocked coordinator read');
+assert.equal(rootObservation.record,null);assert.equal(rootObservation.composer.id,'armed');
+assert.deepEqual(calls.slice(beforeObservation).map(value=>value.kind),['composerObserve'],'root display performs only a composer observation');
+observeFailure=true;
+const failedObservation=await call(request('get',{url:currentUrl}),rootSender());
+assert.equal(failedObservation.ok,false);assert.match(failedObservation.error,/Storage unavailable/);
+observeFailure=false;navigateDuringObserve=true;
+assert.equal((await call(request('get',{url:currentUrl}),rootSender())).ok,false,'navigation during observation cannot hydrate the old root');
+navigateDuringObserve=false;currentUrl='https://chatgpt.com/';holdComposerGet=false;
+const observations=calls.filter(value=>value.kind==='composerObserve').length;
+assert.equal((await call(request('get',{url:currentUrl}),{...rootSender(),frameId:1})).ok,false);
+assert.equal(calls.filter(value=>value.kind==='composerObserve').length,observations,'subframes never reach the observation API');
 const root=await call(request('arm',{url:currentUrl}),{tab:{id:7,url:currentUrl},frameId:0});
 assert.equal(root.ok,true,'new chat root can arm before native send');
 assert.equal(root.record,null);assert.equal(root.composer.id,'armed');
@@ -115,7 +134,7 @@ for(const [patch,from] of [
 composerPhase='bound';assert.equal((await call({...rootIntent,action:'disarm'},{tab:{id:7,url:alias},frameId:0})).ok,false);
 composerPhase='armed';currentUrl=source;composerUrlOverride='';
 
-const mutations=()=>calls.filter(value=>!['get','composerGet'].includes(value.kind));
+const mutations=()=>calls.filter(value=>!['get','composerGet','composerObserve'].includes(value.kind));
 const accepted=mutations().length;
 const reads=tabReads.length;
 for(const [message,from] of [
@@ -146,5 +165,12 @@ const refused=await call(request('resume'));
 assert.equal(refused.ok,false);
 assert.match(refused.error,/Synthetic Goal refusal/);
 assert.equal(activeQueries,0);
+
+composerPhase='armed';composerUrlOverride='';tabReadDelay=30000;
+const receiptAt=clock;
+assert.equal((await call(request('intent',{armId:'armed',eventAt:receiptAt-10,receivedAt:receiptAt+999999,
+  text:'Exact trusted input',baselineKey:''}))).ok,true);
+assert.equal(calls.findLast(value=>value.kind==='intent')!.value.receivedAt,receiptAt,
+ 'worker stamps receipt before awaits and ignores caller-supplied timestamps');
 
 console.log('Goal inline worker: sender-tab ownership, route/frame/action fences and controller refusal passed.');

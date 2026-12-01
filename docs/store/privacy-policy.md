@@ -1,6 +1,6 @@
 # Privacy policy
 
-Effective date: November 4, 2026
+Effective date: November 30, 2026
 
 This policy covers ChatGPT Prompt-Bound Completion Alert, the open-source Chrome extension maintained in [777genius/chatgpt-chrome-extension-for-pro](https://github.com/777genius/chatgpt-chrome-extension-for-pro). It helps users monitor and continue long-running ChatGPT tasks with completion alerts, guarded retries, Goal continuations and conversation handoffs.
 
@@ -15,6 +15,8 @@ Local extension storage contains operation intents and confirmations, request/re
 ## Where information goes
 
 The extension has no developer-operated server, analytics, advertising or tracking endpoint. It does not upload your journal or drafts to the developer. Extension state uses Chrome local storage and, for some temporary request/bootstrap records, Chrome session storage. If Chrome's local storage temporarily rejects writes (for example a full disk), the same records are kept in this extension's own IndexedDB (`chatgpt-resilient-storage`) on your device until Chrome storage accepts writes again, then moved back and removed from it. It does not use Chrome storage sync.
+
+A Chrome alarm periodically asks already loaded, unfrozen ChatGPT tabs to check for late errors, normally every five minutes while Chrome is running. It does not open, reload or focus those pages or reset saved retry limits and Stop controls.
 
 Automatic retries and conversation handoffs are enabled. The extension can send continuation instructions, create a new chat in the same tab, submit recent context as text or a generated text attachment, and rename the new conversation through ChatGPT's own interface. Goal mode sends further continuations after you explicitly enable/start it, subject to saved limits and pause/stop controls. These actions send information to OpenAI through your logged-in ChatGPT session, where OpenAI's policies and your account settings apply. They may use your ChatGPT plan allowance. The extension does not independently verify that the model's claimed task completion is correct.
 

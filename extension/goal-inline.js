@@ -3,7 +3,7 @@
 // Presentation only: the worker and existing guarded sender own authorization.
 (function(root) {
   let instance=0;
-  function create({document,getUrl,request,subscribe=()=>()=>{},alive=()=>true,composerActivity=()=>'unknown'}) {
+  function create({document,getUrl,request,diagnose=null,version='',subscribe=()=>()=>{},alive=()=>true,composerActivity=()=>'unknown'}) {
     const policy=root.ChatGPTGoalPolicy;
     if(!policy)throw Error('Goal policy is not loaded');
     const win=document.defaultView||root;
@@ -11,7 +11,7 @@
     const ownerToken=prefix+'-'+Math.random().toString(36).slice(2);
     const ownerAttribute='data-chatgpt-goal-inline-owner';
     let ownsDOM=false;
-    let disposed=false,route=null,epoch=0,sequence=0,record=null,composer=null,loaded=false,loading=false;
+    let disposed=false,route=null,epoch=0,sequence=0,record=null,composer=null,loaded=false,loading=false,ownTabId=null;
     let busy=false,arming=null,pendingRefresh=false,error='',open=false,anchor=null,editor=null,layoutItem=null,hydrated=null;
     const cleanups=[];
     let observer=null,binding=null,bindTimer=null,bindGeneration=0,failedBinding=null;
@@ -30,6 +30,12 @@
     const valid=()=>!disposed&&alive()&&(!ownsDOM||document.documentElement?.getAttribute(ownerAttribute)===ownerToken);
     const current=()=>policy.pageUrl(getUrl());
     const armed=()=>['armed','intent'].includes(composer?.phase);
+    const restorableArmed=()=>composer?.phase==='armed'&&composer.url===ROOT_URL&&
+      !composer.requestCandidateAmbiguous&&!!composer.requestCandidate?.submission?.userText&&!!policy.canonical(route);
+    const savedObjective=()=>composer?.phase==='intent'?composer.intent?.text:restorableArmed()?composer.requestCandidate.submission.userText:'';
+    const resumableStopped=()=>record?.phase==='stopped'&&(!!record.operation||!!record.stoppedReconciliation&&
+      Date.now()<record.deadlineAt&&record.continuations<record.maxContinuations);
+    const resumableUnknown=()=>record?.phase==='blocked'&&['intent','reserved','clicked'].includes(record.operation?.status);
     const active=()=>!!record&&!['completed','blocked','stopped','moved'].includes(record.phase);
     const banner=node('div',{class:'cggi-banner','data-chatgpt-goal-inline':'banner'});
     const bannerStatus=node('strong'),bannerText=node('span',{class:'cggi-summary'}),bannerTime=node('span');
@@ -68,12 +74,13 @@
       }
       elapsedSince=(activity===null||activity==='generating')&&pageOpen&&id&&active()&&record.phase!=='paused'&&!record.pauseRequested&&!record.stopRequested?now:null;
       const seconds=Math.floor(elapsedBase/1000),minutes=Math.floor(seconds/60);
-      bannerTime.textContent=id?(minutes>=60?Math.floor(minutes/60)+'h '+minutes%60+'m':minutes?minutes+'m':seconds+'s'):'';
+      const elapsedText=id?(minutes>=60?Math.floor(minutes/60)+'h '+minutes%60+'m':minutes?minutes+'m':seconds+'s'):'';
+      if(bannerTime.textContent!==elapsedText)bannerTime.textContent=elapsedText;
     }
     const elapsedTimer=win.setInterval?.(updateElapsed,1000);
     listen(win,'pagehide',()=>{pageOpen=false;updateElapsed();});
     listen(win,'pageshow',()=>{pageOpen=true;updateElapsed();});
-    const controls=node('span',{'data-chatgpt-goal-inline':'controls',class:'cggi-controls'});
+    const controls=node('span',{'data-chatgpt-goal-inline':'controls','data-chatgpt-goal-version':version,class:'cggi-controls'});
     const toggle=node('button',{type:'button',role:'switch','aria-label':'Goal','aria-checked':'false',class:'cggi-switch'},'Goal');
     const track=node('span',{'aria-hidden':'true',class:'cggi-track'});
     toggle.append(track);
@@ -154,7 +161,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       value.operation?.status==='reserved'?'Send paused':'Needs review';
     function render() {
       if(!valid())return;
-      const goalText=record?.goal||(composer?.phase==='intent'?composer.intent?.text:'');
+      const goalText=record?.goal||savedObjective();
       banner.hidden=!goalText||record?.phase==='moved';
       bannerStatus.textContent='◎ '+(record?phaseLabel(record):'Goal pending');
       bannerText.textContent=goalText||'';
@@ -162,40 +169,41 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       updateElapsed();
       const on=(active()&&!record.stopRequested)||record?.resumeRequested===true||armed();
       toggle.setAttribute('aria-checked',String(on));
-      toggle.disabled=!route||loading||busy||(!loaded&&!error)||(!on&&(!!record?.operation||record?.phase==='blocked'));
+      toggle.disabled=!route||(loading&&!loaded)||busy||(!loaded&&!error)||(!on&&(!!record?.operation||record?.phase==='blocked')&&!resumableStopped()&&!resumableUnknown());
       toggle.title=!route?'Goal is available on ChatGPT chat pages':!loaded&&error?'Retry loading Goal':active()?'Stop Goal automatic continuations':armed()?'Turn Goal off':'Turn Goal on for the message you send';
       details.setAttribute('aria-expanded',String(open));
-      const editable=!!route&&loaded&&!loading&&!busy&&!active()&&!armed();
-      const paused=record?.phase==='paused'||record?.phase==='handoff'&&record.preHandoffPhase==='paused'||
+      const editable=!!route&&loaded&&!loading&&!busy&&!active()&&!armed()&&!resumableStopped();
+      const paused=resumableStopped()||resumableUnknown()||record?.phase==='paused'||record?.phase==='handoff'&&record.preHandoffPhase==='paused'||
         record?.phase==='blocked'&&!record.operation&&
         ['Восстановление запроса завершилось ошибкой','Модель ответила точным маркером GOAL_BLOCKED'].includes(record.reason);
       for(const input of Object.values(fields))input.disabled=!editable;
-      const restorable=!record&&composer?.phase==='intent'&&Boolean(policy.canonical(route));
+      const restorable=!record&&(composer?.phase==='intent'||restorableArmed())&&Boolean(policy.canonical(route));
       buttons.restore.hidden=!restorable;
       buttons.restore.disabled=busy||loading||!loaded;
       buttons.pause.hidden=!active()||paused;
       buttons.resume.hidden=!paused;
       buttons.stop.hidden=!active()&&record?.phase!=='blocked';
       buttons.pause.disabled=busy||loading||!loaded||!!record?.pauseRequested||!!record?.stopRequested;
-      buttons.resume.disabled=busy||loading||!loaded||!!record?.operation||!!record?.resumeRequested;
+      buttons.resume.disabled=busy||loading||!loaded||!!record?.operation&&!resumableStopped()&&!resumableUnknown()||!!record?.resumeRequested;
       buttons.stop.disabled=busy||loading||!loaded||!!record?.stopRequested;
       for(const action of ['stop','pause','resume']) {
         bannerActions[action].hidden=buttons[action].hidden;
         bannerActions[action].disabled=buttons[action].disabled;
       }
-      objective.hidden=!record?.goal&&!(restorable&&composer.intent?.text);
-      objective.textContent=restorable?'Saved objective: '+(composer.intent?.text||''):record?.goal?'Objective: '+record.goal+(record.supplements||[]).map((item,index)=>'\n\nFollow-up '+(index+1)+': '+item.userText).join(''):'';
+      objective.hidden=!record?.goal&&!(restorable&&savedObjective());
+      objective.textContent=restorable?'Saved objective: '+savedObjective():record?.goal?'Objective: '+record.goal+(record.supplements||[]).map((item,index)=>'\n\nFollow-up '+(index+1)+': '+item.userText).join(''):'';
       let message=!route?'Open a ChatGPT chat to use Goal.':!loaded?'Loading Goal…':'Off. Turn Goal on, then write the goal in the message box and send it yourself.';
       if(record) {
         message=phaseLabel(record)+' · '+record.continuations+' / '+record.maxContinuations+' continuations';
         if(record.deadlineAt)message+=' · deadline '+new Date(record.deadlineAt).toLocaleTimeString();
         if(record.reason)message+=' · '+record.reason;
         if(record.operation&&['blocked','stopped'].includes(record.phase))message+=record.operation.status==='reserved'
-          ?' · Message was not sent. Stop Goal before starting again.'
-          :' · Previous send is unconfirmed. Goal cannot continue automatically in this chat. Start a new Goal in a different chat in another tab; the saved operation and activity log are preserved.';
+          ?' · Message was not sent. Resume verifies the saved operation before continuing.'
+          :' · Previous send is unconfirmed. Resume verifies it before continuing. Your Goal and history are saved.';
         if(record.phase==='blocked'&&!paused)message+=' · Review the activity log before continuing.';
       }
       if(composer?.phase==='armed')message='On. Write the goal in the message box and send it yourself. Turn Goal off to change settings.';
+      if(restorableArmed())message='Your first message is saved. Restore saved goal to confirm Goal without resending it.';
       if(composer?.phase==='intent')message='Confirmation pending. Your objective is saved. Background verification continues without resending your message.';
       status.textContent=error||(busy?'Saving Goal…':message);
       toggle.setAttribute('aria-description',status.textContent);
@@ -224,6 +232,16 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       if(open) {
         if(!panel.isConnected)document.body.append(panel);
         panel.hidden=false;render();
+        if(typeof diagnose==='function') {
+          const url=route,revision=epoch;
+          controls.setAttribute('data-chatgpt-goal-background','checking');
+          Promise.resolve().then(()=>diagnose(url)).then(result=>{
+            if(!valid()||route!==url||epoch!==revision)return;
+            const stage=result?.ok===true?(result.startupRecovered===true?result.queue?.stage:result.startupStage||'startup'):'unavailable';
+            controls.setAttribute('data-chatgpt-goal-background',['startup','recovering-saved-state','initializing-journal','failed','idle','recovery','operation'].includes(stage)?stage:'unavailable');
+            if(result?.ok===true&&typeof result.version==='string')controls.setAttribute('data-chatgpt-goal-worker-version',result.version);
+          }).catch(()=>{if(valid()&&route===url&&epoch===revision)controls.setAttribute('data-chatgpt-goal-background','unavailable');});
+        }
         if(focus)(active()||armed()?close:route&&loaded?fields.rules:close).focus();
       } else {
         panel.hidden=true;render();
@@ -332,13 +350,14 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       if(result?.record&&policy.canonical(result.record.url)!==policy.canonical(url))throw Error('Goal response belongs to another chat');
     }
     function apply(result) {
+      if(Number.isInteger(result.tabId)&&result.tabId>=0)ownTabId=result.tabId;
       record=result.record||null;
       composer=result.composer||null;
       if(composer) {
         const source=policy.pageUrl(composer.url);
         const bound=policy.canonical(composer.binding?.url);
         const matches=composer.phase==='bound'?bound===policy.canonical(route):source===route||
-          (composer.phase==='intent'&&source===ROOT_URL&&!!policy.canonical(route));
+          (source===ROOT_URL&&!!policy.canonical(route)&&(composer.phase==='intent'||composer.phase==='armed'&&composer.requestCandidate));
         if(!matches)composer=null;
       }
       loaded=true;hydrate();
@@ -410,7 +429,9 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       syncRoute();attach();
       if(temporaryAllocation()){render();return;}
       if(!route){loaded=true;render();return;}
-      if(busy){pendingRefresh=true;return;}
+      // A slow read must be allowed to hydrate the UI. Storage notices from
+      // other tabs otherwise keep invalidating it and leave Loading Goal forever.
+      if(busy||loading){pendingRefresh=true;return;}
       const url=route,revision=epoch,serial=++sequence;
       loading=true;render();
       try {
@@ -430,13 +451,16 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
         if(!accepts(url,revision,serial))return;
         loaded=false;error='Goal: '+String(cause?.message||cause);
       } finally {
-        if(accepts(url,revision,serial)){loading=false;render();}
+        if(accepts(url,revision,serial)) {
+          loading=false;render();
+          if(pendingRefresh){pendingRefresh=false;void refresh();}
+        }
       }
     }
     async function act(action) {
       if(!valid())return;
       if(syncRoute()){void refresh();return;}
-      if(!route||!loaded||loading||busy)return;
+      if(!route||!loaded||busy)return;
       // Hidden/disabled actions fence stale events as well as duplicate clicks.
       if(buttons[action]&&(buttons[action].disabled||buttons[action].hidden))return;
       if(!buttons[action]&&!['arm','disarm'].includes(action))return;
@@ -448,8 +472,8 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
             maxContinuations:Number(fields.maxContinuations.value),maxMinutes:Number(fields.maxMinutes.value)});
         } catch(cause){error=String(cause?.message||cause);render();return;}
       }
-      if(action==='restore'){if(record||composer?.phase!=='intent')return;input={armId:composer.id};stopBinding();}
-      if(action==='stop'&&record?.id)input={goalId:record.id};
+      if(action==='restore'){if(record||composer?.phase!=='intent'&&!restorableArmed())return;input={armId:composer.id};stopBinding();}
+      if((action==='stop'||action==='resume')&&record?.id)input={goalId:record.id};
       if(action==='disarm') {
         if(!composer?.id)return;
         input={armId:composer.id};
@@ -462,7 +486,9 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       // A trusted native send captured during Arm may follow the same initial
       // allocation while the worker's acknowledgement is still in flight.
       const currentAction=()=>accepts(url,revision,serial)||arm?.token!=null&&contextMatches(arm.token);
-      busy=true;error='';failedBinding=null;render();
+      // A user action supersedes a read-only background snapshot. The sequence
+      // above rejects its late reply; only the worker validates the mutation.
+      loading=false;busy=true;error='';failedBinding=null;render();
       try {
         const result=await request({type:'CHATGPT_GOAL_INLINE',action,url,...input});
         if(!currentAction())return;
@@ -543,7 +569,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       // A click after a failed read retries that read only. Unknown state is
       // never permission to arm, disarm or stop an existing Goal.
       if(!loaded){void refresh();return;}
-      void act((active()&&!record.stopRequested)||record?.resumeRequested?'stop':armed()?'disarm':'arm');
+      void act((active()&&!record.stopRequested)||record?.resumeRequested?'stop':armed()?'disarm':resumableStopped()||resumableUnknown()?'resume':'arm');
     });
     listen(details,'click',()=>{if(syncRoute()||!loaded)void refresh();show(!open);});
     listen(close,'click',()=>show(false));
@@ -564,7 +590,13 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
     const ready=()=>{if(!observer&&document.documentElement)void refresh();};
     listen(document,'DOMContentLoaded',ready);
     listen(document,'readystatechange',ready);
-    const unsubscribe=subscribe(()=>void refresh());
+    const unsubscribe=subscribe(keys=>{
+      // Tab-local composer updates must not make every open chat read Goal.
+      // Before tab identity is hydrated, retain conservative reconciliation.
+      if(Array.isArray(keys)&&ownTabId!==null&&!keys.some(key=>key==='chatgpt-goal-composer:'+ownTabId||
+          key==='chatgpt-goal:'+policy.canonical(current())))return;
+      void refresh();
+    });
     void refresh();
     function dispose() {
       if(disposed)return;

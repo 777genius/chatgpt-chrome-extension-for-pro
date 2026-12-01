@@ -1,6 +1,6 @@
 # Dashboard privacy and permission answers
 
-Reviewed against extension source on November 4, 2026. These answers describe this implementation, not a promise of store approval. Recheck after permission/data-flow changes. Do not select "no user data" simply because processing is local.
+Reviewed against extension source on November 30, 2026. These answers describe this implementation, not a promise of store approval. Recheck after permission/data-flow changes. Do not select "no user data" simply because processing is local.
 
 ## Single purpose
 
@@ -10,6 +10,7 @@ Help users monitor and continue long-running ChatGPT tasks with prompt-bound com
 
 | Permission | Justification |
 | --- | --- |
+| alarms | Wake the bundled service worker every five minutes to ask already loaded, unfrozen ChatGPT chats to recheck errors through the existing protected retry path. The alarm does not open, reload or focus pages, read other sites, or grant additional sends. |
 | notifications | Show desktop completion/error notices, with the matching ChatGPT title and response/error preview, and open the associated chat when clicked. |
 | storage | Persist Goal limits and controls, duplicate-send fences, drafts, handoff recovery context, per-chat status and the activity journal so an extension restart does not repeat uncertain sends. Session storage holds temporary request/bootstrap metadata. No storage sync is used. |
 | offscreen | Create a bundled offscreen audio document to synthesize notification tones while the service worker is active. No microphone or remote audio is used. |
@@ -44,7 +45,7 @@ All three limited-use certifications are supported by the audited extension: no 
 
 ## Audit anchors
 
-- `extension/manifest.json`: six permissions and only chatgpt.com host access.
+- `extension/manifest.json`: seven permissions and only chatgpt.com host access.
 - `extension/service-worker.js`: scoped request observation, notifications and 260-character maximum response preview; native page inspection via packaged scripting; no direct fetch/XHR/WebSocket/upload endpoint.
 - `extension/handoff-renamer.js`: bounded matching native rename-request body inspection; request status acknowledgement.
 - `extension/journal-store.js`, `goal-store.js`, `request-receipts.js`: persistent local journal/state and temporary session records; `extension/resilient-storage.js`: temporary local IndexedDB copy of the same records only while Chrome local storage rejects writes; no storage sync; no automatic journal deletion.

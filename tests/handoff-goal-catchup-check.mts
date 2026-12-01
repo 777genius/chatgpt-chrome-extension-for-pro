@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createContext,runInContext} from 'node:vm';
 const worker=readFileSync('extension/service-worker.js','utf8');
-const source=worker.slice(worker.indexOf('async function reconcileAcceptedHandoffGoal('),worker.indexOf('async function confirmNativeGoalSend('));
+const journalSource=readFileSync('extension/journal-store.js','utf8');
+const ingressSource=journalSource.slice(journalSource.indexOf('const journalIngressByTab ='),journalSource.indexOf('async function hasProvisionalGoalCAS('));
+const proofSource=worker.slice(worker.indexOf('function goalRecoveryProof('),worker.indexOf('async function reconcileStoppedGoalPreparation('));
+const source=worker.slice(worker.indexOf('async function reconcileHandoffManuals('),worker.indexOf('async function confirmNativeGoalSend('));
 const url='https://chatgpt.com/c/handoff-catchup-fixture';
 type V=Record<string,any>;
 function fixture(){
@@ -16,13 +19,13 @@ function fixture(){
   userId:'accepted-user',userText:'Exact sent history',promptKey:'/c/handoff-catchup-fixture|user',assistantKey:'answer',assistantCompleted:true,assistantPhase:'final_answer',goalResponse:'Continue work',goalRawExact:false};
  const storage={get:async(keys:string|string[])=>structuredClone(Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(k=>[k,data[k]]))),set:async(v:V)=>Object.assign(data,structuredClone(v))};
  const tabs={get:async()=>({id:7,url:live}),sendMessage:async(id:number,message:V)=>{messages.push(message);return {ok:true};}};
- const ctx=createContext({URL,console,handoffKey:(id:number)=>'chatgpt-handoff:'+id,inspectCompletedTurn:function(){},
+ const ctx=createContext({URL,console,journalFailure:'',retryDraftUrl:(u:string)=>u,handoffKey:(id:number)=>'chatgpt-handoff:'+id,inspectCompletedTurn:function(){},
   readJournal:async()=>({ok:true,events:structuredClone(journal),meta:{sequence:journal.length}}),ChatGPTGoalPolicy:{canonical:(u:string)=>u},
   chrome:{storage:{local:storage},tabs,scripting:{executeScript:async()=>{const result=structuredClone(native);after?.();return[{result}];}}}});
  for(const f of ['goal-policy.js','goal-store.js'])runInContext(readFileSync('extension/'+f,'utf8'),ctx);
  ctx.deps={storage,tabs,appendJournal:async(e:V)=>{events.push(e);return{ok:true};},now:()=>1000,uuid:()=> 'operation'};
  const store=runInContext('ChatGPTGoalStore.create(deps)',ctx);ctx.goalController=store;
- runInContext(source,ctx);
+ runInContext(ingressSource+proofSource+source,ctx);
  return{data,goal,handoff,native,messages,events,journal,run:()=>runInContext(`reconcileAcceptedHandoffGoal(7,'${url}')`,ctx),waiting:()=>runInContext(`reconcileWaitingGoalAnswer(7,'${url}')`,ctx),after:(f:()=>void)=>{after=f;},route:(u:string)=>{live=u;}};
 }
 {

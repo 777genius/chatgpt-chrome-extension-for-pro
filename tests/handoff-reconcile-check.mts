@@ -8,13 +8,15 @@ const stateCode=worker.slice(worker.indexOf('const handoffWrites ='),worker.inde
 const listenerCode=worker.slice(worker.indexOf('chrome.runtime.onMessage.addListener'),worker.indexOf('chrome.tabs.onRemoved.addListener'));
 const pageCode=readFileSync('extension/page-probe.js','utf8');
 const titleCode=readFileSync('extension/handoff-title.js','utf8');
+const journalCode=readFileSync('extension/journal-store.js','utf8');
+const ingressCode=journalCode.slice(journalCode.indexOf('const journalIngressByTab ='),journalCode.indexOf('async function hasProvisionalGoalCAS('));
 const sourceUrl='https://chatgpt.com/c/source';
 const targetUrl='https://chatgpt.com/c/target';
 const alias='local-chatgpt:accepted-id';
 const payload='Exact handoff payload\nKeep whitespace  unchanged';
 type RecordValue=Record<string,any>;
 
-function harness(dropReply=false) {
+function harness(dropReply=false,observed=false) {
   const {document,window}=parseHTML('<html><body><section data-app-shell-active-page="true"><header><button>Share</button></header><main></main><form data-composer-body><div id="prompt-textarea" contenteditable="true"></div><button type="submit">Send</button><button type="button" data-composer-navigation-target="reasoning" data-selected-reasoning-effort="max"></button></form></section></body></html>');
   Object.defineProperty(window.HTMLElement.prototype,'getClientRects',{value:()=>[{width:240,height:32}],configurable:true});
   const editor=document.querySelector('[contenteditable]')!;editor.textContent=payload;
@@ -30,6 +32,7 @@ function harness(dropReply=false) {
     meta:{active:{7:{operationId:'handoff',kind:'handoff.sending',at:100000}}}
   };
   const journal:RecordValue[]=[];
+  let capturedReceipt:RecordValue|null=null;
   let clicks=0;
   let routeAfterProof='';
   document.querySelector('button[type="submit"]')!.addEventListener('click',()=>{
@@ -40,16 +43,22 @@ function harness(dropReply=false) {
   let context:ReturnType<typeof createContext>;
   function restart() {
     context=createContext({URL,document,location,Date:class extends Date{static now(){return 100000;}},JOURNAL_META:'meta',
-      appendJournal:async(event:RecordValue)=>{journal.push(structuredClone(event));storage.meta.active[7]={operationId:event.operationId,kind:event.kind,at:100000};return {ok:true};},
+      journalFailure:'',retryDraftUrl:(value:string)=>value,
+      readRequestReceipt:async()=>structuredClone(capturedReceipt),
+      bindRequestOperationReceipt:async()=>true,
+      inspectCompletedTurn:()=>({ok:true,url:targetUrl,isReadOnly:false,historicalUserBound:true,userId:'accepted-user-message',
+        userText:entries[0].turn.items[0]?.message,userSentAtMs:100000,promptKey:'/c/target|accepted-turn:0:user',firstTurnMessageIds:['accepted-user-message']}),
+      appendJournal:async(event:RecordValue)=>{journal.push(structuredClone(event));if(event.kind!=='handoff.native_seed')storage.meta.active[7]={operationId:event.operationId,kind:event.kind,at:100000};return {ok:true};},
       chrome:{runtime:{onMessage:{addListener:(fn:typeof listener)=>{listener=fn;}}},
-        storage:{local:{get:async(key:string)=>structuredClone({[key]:storage[key]}),set:async(value:RecordValue)=>{Object.assign(storage,structuredClone(value));}}},
+        storage:{local:{get:async(input:string|string[])=>structuredClone(Object.fromEntries((Array.isArray(input)?input:[input]).map(key=>[key,storage[key]]))),set:async(value:RecordValue)=>{Object.assign(storage,structuredClone(value));}}},
         tabs:{get:async()=>({id:7,url:location.href})},
         scripting:{executeScript:async({func,args}:{func:(...args:any[])=>unknown;args:any[]})=>{
-          const result=func(...args);if(dropReply&&func.name==='controlChatComposer')throw new Error('Lost MAIN result');
+          const result=func(...args);if(dropReply&&func.name==='controlChatComposer'&&args[0]?.action==='send')throw new Error('Lost MAIN result');
           if(routeAfterProof&&func.name==='inspectHandoffAcceptance'){location.href=routeAfterProof;routeAfterProof='';}
           return [{result}];
         }}}});
     runInContext(pageCode+'\n'+titleCode+'\n'+readFileSync('extension/goal-policy.js','utf8')+'\n'+
+      ingressCode+'\n'+(observed?readFileSync('extension/handoff-acceptance-proof.js','utf8'):'')+'\n'+
       readFileSync('extension/goal-store.js','utf8')+'\n'+
       'const goalController=ChatGPTGoalStore.create({storage:chrome.storage.local,tabs:chrome.tabs,appendJournal});\n'+
       stateCode+'\n'+listenerCode,context);
@@ -59,6 +68,27 @@ function harness(dropReply=false) {
     return new Promise<RecordValue>(resolve=>listener(value,{tab:{id:7,url:location.href},frameId:0},resolve));
   }
   return {document,storage,location,entries,nativeHeader,editor,journal,restart,message,
+    forgetRequestReceipt:()=>{capturedReceipt=null;},
+    captureSubmittedPost:async()=>{
+      context.postEvent={kind:'request.started',operationId:'handoff',requestId:'accepted-request',eventAt:100000,sourceUrl:'https://chatgpt.com/'};
+      context.postRequest=structuredClone(capturedReceipt);context.postSubmission={userId:'accepted-user-message',userText:payload};
+      await runInContext('observeSubmittedGoalRequest(7,Promise.resolve(postEvent),postRequest,postSubmission)',context);
+    },
+    observedEvidence:(seeded=false)=>{
+      const id='original-goal';Object.assign(storage['chatgpt-handoff:7'],{goalId:id,goalRequired:true,createdAt:99000});
+      if(!seeded)delete storage['chatgpt-handoff:7'].nativeSubmissionSeed;
+      storage['chatgpt-goal:'+sourceUrl]={schema:1,id,url:sourceUrl,goal:'Original objective',rules:'Original criteria',phase:'handoff',
+        startedAt:90000,deadlineAt:200000,maxMinutes:1440,maxContinuations:30,continuations:3,handoffId:'handoff',handoffTabId:7};
+      storage['chatgpt-goal-composer:7']={id,phase:'bound',binding:{url:sourceUrl},config:{rules:'Original criteria'}};
+      const seed=storage['chatgpt-handoff:7'].nativeSubmissionSeed;
+      const rows=[{kind:'handoff.navigating',goalId:id,sourceUrl},{kind:'handoff.sending',sourceUrl,targetUrl:'https://chatgpt.com/'},
+        ...(seed?[{kind:'handoff.native_seed',sourceUrl:seed.sendUrl,text:seed.submittedText,requestedText:seed.requestedText,preparedAt:seed.preparedAt}]:[]),
+        {kind:'send.authorized',sourceUrl:'https://chatgpt.com/',text:payload,recordedAt:100000,...(seed?{nativeText:seed.submittedText}:{})},
+        {kind:'request.started',sourceUrl:'https://chatgpt.com/',requestId:'accepted-request',eventAt:100000}];
+      rows.forEach((row,i)=>{storage['chatgpt-journal:event:'+String(i+1).padStart(12,'0')]={...row,schema:1,sequence:i+1,tabId:7,operationId:'handoff'};});
+      storage['chatgpt-journal:meta']={sequence:rows.length,startedAt:1,active:{7:{kind:'handoff.sending',operationId:'handoff',consumed:true}}};
+      capturedReceipt={tabId:7,operationId:'handoff',requestId:'accepted-request',startedAt:100000,submittedUserId:'accepted-user-message',url:''};
+    },
     navigateAfterProof:(url:string)=>{routeAfterProof=url;},
     send:(extra:RecordValue={})=>message({type:'CHATGPT_COMPOSER_CONTROL',options:{action:'send',url:location.href,text:payload,expectedEffort:'max',expectedModel:'gpt-6-thinking',operationId:'handoff',...extra}}),
     reconcile:()=>message({type:'CHATGPT_HANDOFF_RECONCILE',id:'handoff'}),
@@ -117,6 +147,23 @@ for(const ownEffort of ['medium',null]) {
   assert.equal((await h.send()).ok,false);assert.equal(h.clicks,1);
 }
 console.log('PASS: own-composer Max enforcement, durable exact native click receipt, late permanent-route reconciliation, wrong payload/alias refusal, worker restart, no resend, one draft claim, unknown reply preservation');
+
+for(const durableWitness of [false,true]) {
+  const h=harness(true,true);
+  const result=await h.send();assert.equal(result.unknown,true);assert.equal(h.clicks,1);
+  h.observedEvidence(durableWitness);h.location.href=targetUrl;
+  if(durableWitness){await h.captureSubmittedPost();assert.equal(h.record.requestWitnesses.length,1);h.forgetRequestReceipt();}
+  const recovered=await h.reconcile();assert.equal(recovered.record?.stage,'sent',JSON.stringify(recovered));
+  assert.equal(h.record.sendReceipt,undefined,'observed acceptance never fabricates the lost click receipt');
+  assert.equal(h.record.observedAcceptance.kind,'request-native');
+  assert.equal(h.record.observedAcceptance.submittedUserId,'accepted-user-message');
+  assert.equal(h.storage['chatgpt-goal:'+sourceUrl].phase,'moved');
+  const goal=h.storage['chatgpt-goal:'+targetUrl];assert.equal(goal.id,'original-goal');assert.equal(goal.phase,'waiting');
+  assert.equal(goal.maxContinuations,30);assert.equal(goal.deadlineAt,200000);assert.equal(goal.continuations,3);
+  assert.equal(h.storage['chatgpt-goal-composer:7'].binding.url,targetUrl);
+  h.restart();assert.equal((await h.reconcile()).record.stage,'sent');
+  assert.equal((await h.send()).ok,false);assert.equal(h.clicks,1,'request/native reconciliation never sends the payload again');
+}
 
 {const h=harness();assert.equal((await h.send({expectedEffort:'medium'})).ok,false);assert.equal(h.clicks,0);assert.equal((await h.send({expectedEffort:undefined})).ok,false);assert.equal(h.clicks,0);assert.equal((await h.send()).clicked,true,'only the durably saved effort authorizes the handoff');}
 

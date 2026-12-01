@@ -19,7 +19,7 @@ async function inspectObservedStreamStatus(expectedUrl) {
 }
 
 // Serialized into ChatGPT's MAIN world by chrome.scripting. No closure state,
-// cookies, network requests, or translated-string matching.
+// cookies or network requests. Rendered native action identities take priority.
 function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction = null, expectedUrl = '', expectedPromptKey = '', expectedRecoveryBinding = null, captureRetryHistory = false) {
   const alert = document.querySelectorAll('aside[role="alert"].text-danger, [role="status"]:has(.text-chatgpt-recovery)')[alertIndex];
   const button = alert?.querySelector('button');
@@ -42,8 +42,10 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
   let entries = null;
   let historyReady = null;
   let historyBound = false;
+  let historyNativeState = null;
   let recoveryEntry = null;
-  let inputDeliveryError = false;
+  let inputDeliveryError = false,inputDeliveryEntry=null;
+  const redEntries=new Map();
   const alertContainer=alert.closest('[data-content-search-turn-key],[data-testid^="conversation-turn-"]');
   const alertContainerKey=alertContainer?.getAttribute('data-content-search-turn-key')||alertContainer?.getAttribute('data-testid');
   const errorCopy=alert.cloneNode(true);
@@ -57,6 +59,17 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
     if (captureHistory && Array.isArray(props.entries)) {
       entries = props.entries;
       historyReady = null;
+      // ChatGPT has two observed native contracts. An absent error field is
+      // unknown; only explicit false (legacy) or null (modern) proves no error.
+      // Conflicting contracts must never release a partial history capture.
+      const legacyErrorKnown=Object.hasOwn(props,'hasLoadError');
+      const modernErrorKnown=Object.hasOwn(props,'loadError');
+      const noLoadError=legacyErrorKnown
+        ? props.hasLoadError===false&&(!modernErrorKnown||props.loadError===null)
+        : modernErrorKnown&&props.loadError===null;
+      historyNativeState={fetching:typeof props.isConversationFetching==='boolean'?props.isConversationFetching:null,
+        loading:typeof props.isConversationLoading==='boolean'?props.isConversationLoading:null,
+        loadError:noLoadError?false:props.hasLoadError===true||modernErrorKnown&&props.loadError!=null?true:null};
       const pageId=typeof location==='object'?location.pathname.split('/').at(-1):'';
       const boundHistory=props.conversationId===pageId ||
         /^local-chatgpt:[a-z0-9-]+$/.test(props.conversationId||'') &&
@@ -64,39 +77,72 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
       historyBound=props.isChatConversation===true&&boundHistory;
       if (props.isChatConversation === true && boundHistory &&
           typeof props.isConversationFetching === 'boolean' && typeof props.isConversationLoading === 'boolean') {
-        historyReady = !props.isConversationFetching && !props.isConversationLoading && props.hasLoadError === false;
+        historyReady = !props.isConversationFetching && !props.isConversationLoading && noLoadError;
       }
     }
     const entry=props.entry;
     const candidate=entry?.isMostRecentTurn===true?entry:Array.isArray(props.entries)?props.entries.at(-1):null;
     if(candidate?.isMostRecentTurn===true&&candidate.isReadOnly===false)recoveryEntry=candidate;
+    const redCandidate=entry?.id===alertContainerKey?entry:Array.isArray(props.entries)?props.entries.at(-1):null;
+    if(redCandidate?.id&&redCandidate.id===alertContainerKey) {
+      // React may copy entry props between ancestors. Compare only the compact
+      // native recovery contract; identical copies are not conflicting turns.
+      const items=redCandidate.turn?.items||[];
+      const users=items.filter(item=>item.type==='user-message').map(item=>item.messageId??null);
+      const assistant=items.filter(item=>item.type==='assistant-message'&&typeof item.messageId==='string'&&item.messageId).at(-1)?.messageId||null;
+      const sentAt=redCandidate.timestampTurns?.filter(item=>item.role==='user').at(-1)?.sentAtMs;
+      const signature=JSON.stringify([redCandidate.id,redCandidate.isMostRecentTurn,redCandidate.isReadOnly,
+        redCandidate.turn?.status,users,assistant,Number.isFinite(sentAt)?sentAt:null]);
+      redEntries.set(signature,redCandidate);
+    }
     // Active-turn input delivery errors may omit the retry button altogether.
     // Bind to the native latest writable turn and its exact rendered error;
-    // no language-specific phrase or arbitrary red text authorizes a retry.
+    // Visible wording without this native binding never authorizes recovery.
     if(i<16 && entry?.id&&alertContainerKey===entry.id && entry.isMostRecentTurn===true && entry.isReadOnly===false &&
         entry.showRequestUserInputStatus===true && entry.showPendingLoadingMessage===false &&
         ['in_progress','complete'].includes(entry.turn?.status) && typeof entry.errorMessage==='string' &&
-        entry.errorMessage.replace(/\s+/g,' ').trim()===visibleError && visibleError) inputDeliveryError=true;
+        entry.errorMessage.replace(/\s+/g,' ').trim()===visibleError && visibleError) {inputDeliveryError=true;inputDeliveryEntry=entry;}
   }
-  // Follow the native action identity or a bound input-delivery state, not
-  // translated error wording. An ambiguous action stays unclassified.
+  // Preserve this exact observed terminal server message even when the native
+  // container also offers Retry. Other wording never establishes a length limit.
+  const knownButtonlessLengthError='Вы достигли максимальной длины этого обсуждения, но можете продолжить обсуждение, начав новый чат.';
+  const root=document.querySelector('[data-app-shell-active-page="true"]')||document;
+  const visibleNative=node=>{
+    if(!node?.isConnected||!node.getClientRects?.().length||node.closest('[hidden],[inert],[aria-hidden="true"],[data-app-shell-active-page="false"]'))return false;
+    if(typeof getComputedStyle==='function')for(let current=node;current;current=current.parentElement){
+      const style=getComputedStyle(current);
+      if(style.display==='none'||style.visibility==='hidden'||style.visibility==='collapse')return false;
+    }
+    return true;
+  };
+  const newerUser=Array.from(root.querySelectorAll('[data-chatgpt-search-unit-key$=":user"], [data-message-author-role="user"], [data-turn="user"]'))
+    .some(node=>visibleNative(node)&&(alert.contains(node)||Boolean(alert.compareDocumentPosition(node)&4)));
+  const nativeRedEntry=redEntries.size===1?redEntries.values().next().value:null;
+  const nativeRedSurface=Boolean(alert.matches('aside[role="alert"].text-danger')&&root.contains(alert)&&visibleNative(alert)&&
+    !alert.closest('.markdown,pre,code,[data-markdown-text-style="assistant-message"]')&&!newerUser&&
+    nativeRedEntry?.isMostRecentTurn===true&&nativeRedEntry.isReadOnly===false&&['in_progress','complete'].includes(nativeRedEntry.turn?.status));
+  const knownLengthLimit=(inputDeliveryError||nativeRedSurface)&&visibleError===knownButtonlessLengthError;
   const recoverySurface = alert.matches('[role="status"]:has(.text-chatgpt-recovery)');
   const action = messageIds.has('chatgptConversations.responseError.startNewChat') ? 'new-chat'
-    : messageIds.has('chatgptConversations.responseError.retry') ||
-      recoverySurface || inputDeliveryError ? 'retry' : 'unknown';
+    : knownLengthLimit ? 'new-chat'
+    : messageIds.has('chatgptConversations.responseError.retry') ? 'retry'
+    : recoverySurface || inputDeliveryError || nativeRedSurface ? 'retry' : 'unknown';
+  if(nativeRedSurface)recoveryEntry=nativeRedEntry;
+  const deliveryTimestamp=(nativeRedSurface?nativeRedEntry:inputDeliveryEntry)?.timestampTurns?.filter(item=>item.role==='user').at(-1)?.sentAtMs;
+  const deliveryUserSentAtMs=Number.isFinite(deliveryTimestamp)?deliveryTimestamp:null;
   const nativeUsers=(recoveryEntry?.turn?.items||[]).filter(item=>item.type==='user-message');
   const nativeAssistant=(recoveryEntry?.turn?.items||[]).filter(item=>item.type==='assistant-message'&&typeof item.messageId==='string'&&item.messageId).at(-1);
   const nativeUser=nativeUsers.at(-1);
   const recoveryContainer=alert.closest('[data-content-search-turn-key],[data-testid^="conversation-turn-"]');
   const recoveryContainerKey=recoveryContainer?.getAttribute('data-content-search-turn-key')||recoveryContainer?.getAttribute('data-testid');
-  const recoveryBinding=recoverySurface&&recoveryContainerKey===recoveryEntry?.id&&recoveryEntry?.id&&(nativeUser?.messageId||nativeAssistant)&&(!nativeUser||nativeUser.messageId)?{
+  const recoveryBinding=(recoverySurface||nativeRedSurface)&&recoveryContainerKey===recoveryEntry?.id&&recoveryEntry?.id&&(nativeUser?.messageId||nativeAssistant)&&(!nativeUser||nativeUser.messageId)?{
     kind:nativeUsers.length?'user':'assistant-only',url:location.origin+location.pathname,entryId:recoveryEntry.id,
     assistantId:nativeAssistant?.messageId||null,userId:nativeUser?.messageId||null}:null;
   if (recoveryAction === 'stop-recovery'||recoveryAction==='inspect-recovery') {
     const root = document.querySelector('[data-app-shell-active-page="true"]') || document;
     const chatRoute=value=>{try{const u=new URL(value);return u.origin==='https://chatgpt.com'?u.origin+(u.pathname==='/'?'/':u.pathname.replace(/\/$/,'')):'';}catch{return '';}};
     if (!chatRoute(expectedUrl)||chatRoute(location.href)!==chatRoute(expectedUrl) || !root.contains(alert) || !alert.getClientRects().length ||
-        !recoverySurface) {
+        !(recoverySurface||nativeRedSurface&&action==='retry'&&recoveryBinding&&expectedRecoveryBinding)) {
       return {ok:false,reason:'Статус прерванного соединения не подтверждён'};
     }
     const visibleRecoveryNode=node=>Boolean(node?.isConnected&&node.getClientRects().length&&!node.closest('[inert],[aria-hidden="true"],[data-app-shell-active-page="false"]'));
@@ -155,18 +201,50 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
     return {ok:true,stopped:true};
   }
   if (!captureHistory || action !== 'new-chat'&&!(captureRetryHistory&&action==='retry')) return { action, messages: [], recoveryBinding,
-    deliveryUserSentAtMs:inputDeliveryError?recoveryEntry?.timestampTurns?.filter(item=>item.role==='user').at(-1)?.sentAtMs:null };
-  if (!entries||!historyBound) return { action, messages: [], incomplete: true, recoveryBinding };
+    recoverySurface:nativeRedSurface?'native-error':recoverySurface?'recovery':null,
+    deliveryUserSentAtMs };
+  if (!entries||!historyBound) return { action, messages: [], incomplete: true, recoveryBinding,deliveryUserSentAtMs,
+    historyDiagnostics:{entriesPresent:Boolean(entries),historyBound,historyReady,entryCount:entries?.length||0,...historyNativeState} };
+  let captureTooLarge=false;
   function messageText(item) {
     if (item.type === 'user-message') return typeof item.message === 'string' ? item.message : '';
     const fallbacks = (item.contentReferences || []).map((ref) => ref.model_dil_v2?.fallbackMarkdown).filter((text) => typeof text === 'string' && text.trim());
-    if (fallbacks.length) return fallbacks.join('\n\n');
+    if (fallbacks.length) {
+      if(fallbacks.reduce((size,text)=>size+text.length,2*(fallbacks.length-1))>2000000){captureTooLarge=true;return '';}
+      return fallbacks.join('\n\n');
+    }
     const text = typeof item.content === 'string' ? item.content : '';
     // Never forward a placeholder as if it were the full assistant response.
     return /::chatgpt-content-reference\{/.test(text) ? '' : text;
   }
+  const eligiblePreamble=part=>part.type==='reasoning'&&part.presentation==='preamble'&&part.completed===true&&
+    part.isTransient!==true&&typeof part.content==='string'&&Boolean(part.content.trim());
+  const eligibleAssistant=item=>item.type==='assistant-message'&&(!item.phase||item.phase==='final_answer');
+  function historyCounts(entry) {
+    let users=0,assistants=0;
+    for(const item of entry.turn?.items||[]) {
+      if(item.type==='user-message')users++;
+      else if(eligibleAssistant(item))assistants++;
+      else if(item.type==='chatgpt-reasoning-group'&&Array.isArray(item.items))
+        for(const part of item.items)if(eligiblePreamble(part))assistants++;
+    }
+    return {users,assistants};
+  }
+  // Pick the candidate window before joining native Markdown fragments. A
+  // long conversation's discarded bodies must never become temporary copies.
+  let captureStart=entries.length,usersNeeded=0,assistantTurnsNeeded=0;
+  for(let i=entries.length-1;i>=0;i--) {
+    const count=historyCounts(entries[i]);
+    if(usersNeeded<150&&count.users||assistantTurnsNeeded<150&&count.assistants)captureStart=i;
+    usersNeeded+=count.users;if(count.assistants)assistantTurnsNeeded++;
+    if(usersNeeded>=150&&assistantTurnsNeeded>=150)break;
+  }
+  let historyOffset=0;
+  for(let i=0;i<captureStart;i++){const count=historyCounts(entries[i]);historyOffset+=count.users+count.assistants;}
   const all = [];
-  for (const entry of entries) {
+  for (let entryIndex=captureStart;entryIndex<entries.length;entryIndex++) {
+    const entry=entries[entryIndex];
+    const turnId=`native-turn:${entryIndex}`;
     const userTimes=(entry.timestampTurns||[]).filter(t=>t.role==='user');
     let userIndex=0;
     for (const [itemIndex,item] of (entry.turn?.items || []).entries()) {
@@ -175,31 +253,47 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
       // Never export transient thoughts, tool calls, or internal reasoning.
       if (item.type === 'chatgpt-reasoning-group' && Array.isArray(item.items)) {
         for (const [groupIndex,part] of item.items.entries()) {
-          if (part.type==='reasoning' && part.presentation==='preamble' && part.completed===true &&
-              part.isTransient!==true && typeof part.content==='string' && part.content.trim()) {
-            all.push({role:'assistant',text:part.content,id:`${entry.id}:${itemIndex}:preamble:${groupIndex}`});
+          if (eligiblePreamble(part)) {
+            all.push({role:'assistant',text:part.content,id:`${entry.id}:${itemIndex}:preamble:${groupIndex}`,turnId});
           }
         }
       }
       const role = item.type === 'user-message' ? 'user'
-        : item.type === 'assistant-message' && (!item.phase || item.phase === 'final_answer') ? 'assistant' : null;
+        : eligibleAssistant(item) ? 'assistant' : null;
       if (role) {
         const sentAtMs=role==='user'?userTimes[userIndex++]?.sentAtMs:undefined;
-        all.push({ role, text: messageText(item), id: item.messageId || `${entry.id}:${all.length}`,
+        all.push({ role, text:role==='user'?messageText(item):'',...(role==='assistant'?{nativeAssistant:item}:{}), id: item.messageId || `${entry.id}:${historyOffset+all.length}`,turnId,
           ...(role==='user'?{promptKey:location.pathname+'|'+entry.id+':'+itemIndex+':user'}:{}),
           ...(Number.isFinite(sentAtMs)?{sentAtMs}:{}) });
       }
     }
   }
   const selected = new Set();
-  for (const role of ['user', 'assistant']) {
-    all.map((item, index) => ({ item, index })).filter(({ item }) => item.role === role).slice(-150)
-      .forEach(({ index }) => selected.add(index));
+  all.map((item,index)=>({item,index})).filter(({item})=>item.role==='user').slice(-150)
+    .forEach(({index})=>selected.add(index));
+  const assistantTurns=new Set([...new Set(all.filter(item=>item.role==='assistant').map(item=>item.turnId))].slice(-150));
+  // The 150-turn budget must not cut a long agent response in the middle.
+  // Its progress fragments are grouped as one message by the history filter.
+  for(const [index,item] of all.entries())if(item.role==='assistant'&&assistantTurns.has(item.turnId))selected.add(index);
+  const messages=[];let captureSize=0;
+  for(const [index,candidate] of all.entries()) {
+    if(!selected.has(index))continue;
+    // Native references are temporary and never cross the MAIN-world boundary.
+    const {nativeAssistant,...message}=candidate;
+    const text=nativeAssistant?messageText(nativeAssistant):message.text;
+    captureSize+=text.length;
+    // Fail closed before building more strings; never return a partial history.
+    if(captureTooLarge||captureSize>2000000)return {action,messages:[],incomplete:true,recoveryBinding,deliveryUserSentAtMs,
+      historyDiagnostics:{entriesPresent:true,historyBound,historyReady,entryCount:entries.length,captureTooLarge:true,...historyNativeState}};
+    messages.push({...message,text});
   }
-  const messages = all.filter((_, index) => selected.has(index));
   const shortHistory = messages.filter((item) => item.role === 'user').length < 50 ||
     messages.filter((item) => item.role === 'assistant').length < 50;
-  return { action, messages, recoveryBinding, historyLoaded:historyReady===true, incomplete: historyReady === false || !messages.some((item) => item.role === 'user') ||
+  return { action, messages, recoveryBinding,deliveryUserSentAtMs, historyLoaded:historyReady===true,
+    historyDiagnostics:{entriesPresent:true,historyBound,historyReady,entryCount:entries.length,...historyNativeState,
+      messageCount:messages.length,userCount:messages.filter(item=>item.role==='user').length,
+      emptyCount:messages.filter(item=>!item.text.trim()).length},
+    incomplete: historyReady === false || !messages.some((item) => item.role === 'user') ||
     messages.some((item) => !item.text.trim()) || shortHistory && historyReady !== true };
 
 }
@@ -430,7 +524,14 @@ function controlChatComposer(options) {
     if(!options.fileName)return {...inspection,ok:false};
   }
   if (options.action === 'inspect' && !options.fileName) return inspection;
-  if (options.action !== 'inspect' && !inspectingSeed && !inspectingEmptyHandoff && (options.action !== 'send' || !matches || !ready || (options.requireMax && effort !== 'max') || !modeMatches)) {
+  const inspectingHandoffSeed=options.action==='inspect-handoff-seed';
+  const nativeTextMatches=options.expectedNativeText===undefined||
+    typeof options.expectedNativeText==='string'&&options.expectedNativeText!==''&&prompt===options.expectedNativeText;
+  if (options.action !== 'inspect' && !inspectingSeed && !inspectingEmptyHandoff &&
+      (options.action !== 'send' && !inspectingHandoffSeed || !matches || !ready ||
+        (options.requireMax && effort !== 'max') || !modeMatches ||
+        inspectingHandoffSeed&&(!savedMode||typeof options.text!=='string'||!options.text||!prompt)||
+        options.action==='send'&&!nativeTextMatches)) {
     return {ok:false,reason:'Текст, готовность редактора или уровень рассуждения не подтверждены',matches,ready,effort,model};
   }
   const attachments = composer.querySelector('[data-composer-attachments]');
@@ -439,6 +540,10 @@ function controlChatComposer(options) {
     const files=nativeFiles(attachments);
     if(!files||files.length!==1||files[0].name!==options.fileName||files[0].status!=='ready') return {ok:false,reason:'Вложение истории не подтверждено или есть лишние файлы'};
   }
+  // Native serialization attestation only: this is not a click/acceptance
+  // receipt or permission to reuse the operation. The worker persists it
+  // before granting a send, which checks the same exact native text atomically.
+  if(inspectingHandoffSeed)return {...inspection,submittedText:prompt};
   if (options.action === 'inspect' || inspectingSeed || inspectingEmptyHandoff) return inspection;
   const button = Array.from(composer.querySelectorAll('button[data-testid="send-button"], button#composer-submit-button, [data-composer-body] button[type="submit"]')).find(visible);
   if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return {ok:false,reason:'Кнопка отправки недоступна'};

@@ -7,7 +7,8 @@ let reads=0,release:()=>void=()=>{};const gate=new Promise<void>(resolve=>{relea
 const storage={get:async(k:string)=>{reads++;return {[k]:record}},set:async()=>{}};
 const store=create({storage,tabs:{},appendJournal:async()=>{},ready:()=>gate});
 const pending=store.get(url);await new Promise(resolve=>setImmediate(resolve));assert.equal(reads,0,'Goal access waits for durable recovery');
-release();assert.equal((await pending).id,'goal');assert.equal(reads,1);
+assert.deepEqual(store.diagnostics(),{pending:1,stage:'recovery'},'liveness observation cannot await or bypass the recovery fence');
+release();assert.equal((await pending).id,'goal');assert.equal(reads,1);assert.deepEqual(store.diagnostics(),{pending:0,stage:'idle'});
 const failed=create({storage,tabs:{},appendJournal:async()=>{},ready:async()=>{throw new Error('journal recovery failed')}});
 await assert.rejects(()=>failed.get(url),/journal recovery failed/);assert.equal(reads,1,'failed recovery prevents reads and dispatch');
 console.log('Goal startup barrier: recovery precedes reads and failed recovery prevents access.');

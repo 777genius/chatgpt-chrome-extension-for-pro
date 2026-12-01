@@ -1,9 +1,10 @@
 {
   "manifest_version": 3,
   "name": "ChatGPT Goals, Notifications & Retries",
-  "version": "1.8.164",
+  "version": "1.8.186",
   "description": "ChatGPT completion alerts, guarded error retries, Goal continuations, and context handoffs when a chat reaches its limit.",
   "permissions": [
+    "alarms",
     "notifications",
     "storage",
     "offscreen",
