@@ -278,6 +278,18 @@ for(const scenario of ['no-resume','Stop','Pause','consumed','authorized','draft
  assert.equal(h.events.some(e=>e.kind==='goal.unsent_release'),false,scenario);
 }
 
+// Stop after clearing the old operation, but before the fresh Resume CAS,
+// must win even when the earlier queued Resume had a valid no-grant proof.
+{
+ const h=await fixture();h.goal.phase='blocked';h.goal.resumeRequested=true;
+ h.journal.find(e=>e.kind==='goal.stop_requested')!.kind='other';
+ h.onProbe(async count=>{if(count===4)await h.store.control({action:'stop',url,tabId:7});});
+ await assert.rejects(()=>h.queued(),/Нельзя безопасно/);
+ const g=h.data[key];assert.equal(g.phase,'stopped');assert.equal(g.operation,null);
+ assert.equal(g.resumeRequested,false);assert.equal(g.stoppedReconciliation,null);assert.equal(h.sends.length,0);
+ assert.equal(h.events.some(e=>e.kind==='goal.resumed'),false);
+}
+
 // Clearing a proven unspent reservation must retire the old queued Resume.
 {
  const h=await fixture();h.goal.phase='blocked';h.goal.resumeRequested=true;

@@ -2399,9 +2399,10 @@ function goalRecoveryProof(ingress,url,owners=[]) {
 }
 
 // Observation only: a stopped pre-click intent must not disable Goal forever.
-async function reconcileStoppedGoalPreparation(tabId,url) {
+async function reconcileStoppedGoalPreparation(tabId,url,expectedQueuedGoal=null) {
   const key='chatgpt-goal:'+url,goal=(await chrome.storage.local.get(key))[key],op=goal?.operation;
   const queuedBlocked=goal?.phase==='blocked'&&goal.resumeRequested===true;
+  if(expectedQueuedGoal&&(!queuedBlocked||goal.id!==expectedQueuedGoal.id||op?.id!==expectedQueuedGoal.operation?.id))return;
   if(goal?.phase!=='stopped'&&!queuedBlocked||!Number.isInteger(op?.tabId)||!['intent','reserved'].includes(op.status)||
       goal.stopRequested||goal.pauseRequested||goal.manualPending||(goal.manualPendingQueue||[]).length||goal.manualOverride||!op.baselineKey||
       op.baselineKey!==goal.expectedPromptKey||journalFailure)return;
@@ -2683,11 +2684,14 @@ async function reconcileQueuedGoalResume(tabId,url) {
   if(goal.phase==='blocked'&&goal.operation) {
     if(goal.manualPending||(goal.manualPendingQueue||[]).length)return pending();
     const id=goal.id;
-    await reconcileStoppedGoalPreparation(tabId,url);
+    const cleared=await reconcileStoppedGoalPreparation(tabId,url,goal);
+    // Clearing retires the old Resume flag. Only this successful proof can
+    // carry that authorization forward, using the exact saved record for CAS.
+    // A concurrent Stop changes the record and invalidates this resume.
+    if(cleared?.ok&&cleared.record?.id===id&&cleared.record.stoppedReconciliation?.operationId===goal.operation.id)
+      return resumeReconciledStoppedGoal(tabId,url,cleared.record);
     let current=await goalController.get(url);
     if(current?.id!==id||!current.resumeRequested||current.stopRequested||current.pauseRequested)return null;
-    if(current.phase==='stopped'&&!current.operation&&current.stoppedReconciliation)
-      return resumeReconciledStoppedGoal(tabId,url,current);
     await reconcileNativeGoalAcknowledgement(tabId,url);
     current=await goalController.get(url);
     if(current?.id!==id||current.stopRequested||current.pauseRequested)return null;
