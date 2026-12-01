@@ -5,6 +5,9 @@ import { parseHTML } from 'linkedom';
 const source=readFileSync('extension/memory-maintenance.js','utf8')+'\n'+readFileSync('extension/handoff-title.js','utf8')+'\n'+readFileSync('extension/content-script.js','utf8');
 const probe=readFileSync('extension/page-probe.js','utf8');
 const workerSource=readFileSync('extension/service-worker.js','utf8');
+const journalSource=readFileSync('extension/journal-store.js','utf8');
+const ingressHelpers=journalSource.slice(journalSource.indexOf('const journalIngressByTab ='),journalSource.indexOf('async function hasProvisionalGoalCAS'))+
+ journalSource.slice(journalSource.indexOf('function retryDraftUrl('),journalSource.indexOf('function retryAttemptAtOrAfter('));
 const seedHandler=workerSource.slice(workerSource.indexOf("  if (message?.type === 'CHATGPT_INSPECT_HANDOFF_SEED')"),workerSource.indexOf("  if (message?.type === 'CHATGPT_INSPECT_ATTACHMENT')"));
 const handoffWorker=workerSource.slice(workerSource.indexOf('const handoffWrites ='),workerSource.indexOf('chrome.runtime.onMessage.addListener'));
 function testClock() {
@@ -88,6 +91,21 @@ function probeCheck(){
  fiber.return.memoizedProps.conversationId='source';
  fiber.return.memoizedProps.entries=originalEntries;
 
+ // Selecting the bounded tail must precede expensive fallback-Markdown joins.
+ let ancientReads=0;
+ const ancient={type:'assistant-message',phase:'final_answer',messageId:'ancient-answer',
+  get contentReferences(){ancientReads++;return [{model_dil_v2:{fallbackMarkdown:'Ancient synthetic history'}}];}};
+ fiber.return.memoizedProps.entries=[{id:'ancient',turn:{items:[{type:'user-message',messageId:'ancient-user',message:'Old objective'},ancient]}},
+  ...Array.from({length:160},(_,i)=>({id:'recent-'+i,turn:{items:[
+   {type:'user-message',messageId:'recent-user-'+i,message:'Recent request '+i},
+   {type:'assistant-message',phase:'final_answer',messageId:'recent-answer-'+i,content:'Recent response '+i}
+  ]}}))] as typeof entries;
+ const bounded=JSON.parse(JSON.stringify(runInContext('inspectChatError(0,true)',ctx)));
+ assert.equal(ancientReads,0,'do not join or copy old response bodies that cannot enter the history window');
+ assert.equal(bounded.messages.length,300);assert.equal(bounded.messages[0].id,'recent-user-10');
+ assert.equal(bounded.messages.at(-1).id,'recent-answer-159');
+ fiber.return.memoizedProps.entries=originalEntries;
+
  const unknown=document.createElement('span');unknown.textContent='Unknown error';document.querySelector('aside')!.prepend(unknown);
  assert.equal(runInContext('inspectChatError(0,true).action',ctx),'new-chat','Unknown error follows the explicit native Start new chat action');
  assert.deepEqual(JSON.parse(JSON.stringify(runInContext('inspectChatError(0,true).messages',ctx))),result.messages,'Unknown error reuses the same exact chronological last two user and assistant messages');
@@ -108,6 +126,9 @@ function probeCheck(){
  historyProps.conversationId='source';
  historyProps.isConversationFetching=true;
  assert.equal(runInContext('inspectChatError(0,true).incomplete',ctx),true,'loading history must not transfer early');
+ assert.deepEqual(JSON.parse(JSON.stringify(runInContext('inspectChatError(0,true).historyDiagnostics',ctx))),
+  {entriesPresent:true,historyBound:true,historyReady:false,entryCount:1,fetching:true,loading:false,loadError:false,
+   messageCount:1,userCount:1,emptyCount:0},'diagnostics distinguish loading and error flags without recording message text');
  historyProps.entries=fullEntries;
  assert.equal(runInContext('inspectChatError(0,true).incomplete',ctx),true,'even two pairs do not bypass native history loading');
  historyProps.isConversationFetching=false;
@@ -149,6 +170,46 @@ function probeCheck(){
  assert.notEqual(runInContext('inspectChatError(1,true).action',ctx),'retry','unrelated status must not authorize a retry');
  console.log('PASS: locale-independent recovery action, original message order, full DIL fallback, no reasoning capture');
 }
+function buttonlessLengthProbeCheck() {
+ const terminal='Вы достигли максимальной длины этого обсуждения, но можете продолжить обсуждение, начав новый чат.';
+ const {document}=parseHTML('<main data-app-shell-active-page="true"><article data-content-search-turn-key="latest-terminal"><aside role="alert" class="text-danger"></aside></article></main>');
+ const alert=document.querySelector('aside')! as any;alert.textContent=terminal;
+ const timestamp=120000;
+ const entry:any={id:'latest-terminal',isMostRecentTurn:true,isReadOnly:false,showRequestUserInputStatus:true,showPendingLoadingMessage:false,
+  errorMessage:terminal,timestampTurns:[{role:'user',sentAtMs:timestamp}],turn:{status:'in_progress',items:[
+   {type:'user-message',messageId:'synthetic-user',message:'Synthetic sent objective'},
+   {type:'assistant-message',phase:'final_answer',completed:true,messageId:'synthetic-answer',content:'Synthetic completed response'}]}};
+ const native:any={entry},history:any={entries:[entry],isChatConversation:true,conversationId:'terminal-fixture',isConversationFetching:false,isConversationLoading:false,hasLoadError:false};
+ alert.__reactFiber$test={memoizedProps:native,return:{memoizedProps:history,return:null}};
+ const context=createContext({document,URL,location:{origin:'https://chatgpt.com',pathname:'/c/terminal-fixture'}});runInContext(probe,context);
+ const inspect=(capture=false)=>JSON.parse(JSON.stringify(runInContext(`inspectChatError(0,${capture})`,context)));
+ // The same bound timestamp must survive the actual full-history return,
+ // rather than being present only in the no-history/ordinary retry branch.
+ native.children={props:{id:'chatgptConversations.responseError.startNewChat'}};
+ assert.equal(inspect(true).deliveryUserSentAtMs,timestamp,'native terminal history preserves its exact bound request timestamp');
+ delete native.children;
+ assert.equal(inspect().action,'new-chat','the exact observed native length error works without a CTA');
+ const full=inspect(true);assert.equal(full.action,'new-chat');assert.equal(full.deliveryUserSentAtMs,timestamp);
+ assert.deepEqual(full.messages.map((message:any)=>message.id),['synthetic-user','synthetic-answer']);assert.equal(full.incomplete,false);
+ history.isConversationFetching=true;assert.equal(inspect(true).deliveryUserSentAtMs,timestamp);history.isConversationFetching=false;
+ history.entries=null;const missing=inspect(true);assert.equal(missing.incomplete,true);assert.equal(missing.deliveryUserSentAtMs,timestamp);history.entries=[entry];
+ const assistant=entry.turn.items[1];assistant.contentReferences=[{model_dil_v2:{fallbackMarkdown:'x'.repeat(2000001)}}];
+ const large=inspect(true);assert.equal(large.incomplete,true);assert.equal(large.deliveryUserSentAtMs,timestamp);delete assistant.contentReferences;
+ native.children={props:{id:'chatgptConversations.responseError.retry'}};
+ assert.equal(inspect().action,'new-chat','the exact bound conversation-length error remains terminal even with a native retry action');delete native.children;
+ for(const message of [terminal.slice(0,-1),terminal+' Extra text','«'+terminal+'»','Synthetic ordinary delivery failure','Maximum conversation length reached']) {
+  alert.textContent=entry.errorMessage=message;assert.equal(inspect().action,'retry','other bound buttonless messages retain ordinary retry classification');
+ }
+ alert.textContent=entry.errorMessage=terminal;
+ for(const field of ['isMostRecentTurn','isReadOnly','showRequestUserInputStatus','showPendingLoadingMessage']) {
+  const original=entry[field];entry[field]=!original;assert.equal(inspect().action,'unknown',field+' must retain exact native error-state proof');entry[field]=original;
+ }
+ entry.errorMessage='A different native error';assert.equal(inspect().action,'unknown','visible wording alone never authorizes transfer');entry.errorMessage=terminal;
+ document.querySelector('article')!.setAttribute('data-content-search-turn-key','another-turn');
+ assert.equal(inspect().action,'unknown','a stale or quoted error in another turn cannot authorize transfer');
+ console.log('PASS: exact bound buttonless length limit, explicit native-action precedence, unchanged ordinary retry, and full-history request timestamp');
+}
+
 type HandoffInterference = ''|'reasoning-edit'|'upload-edit'|'whitespace'|'route-before-file'|'source-attachment'|'source-edit'|'destination-attachment'|'destination-attachment-during-upload'|'rich-seed'|'rich-native-mismatch'|'rich-native-edited'|'rich-owner-edit'|'rich-owner-attachment'|'source-mode-change'|'unavailable-effort'|'legacy-effort'|'history-loading'|'legacy-model'|'source-model-change';
 async function transferCheck(long=false,ambiguous=false,hiddenFirstPrompt=false,temporaryTarget=false,lateTarget=false,restoredUnknown=false,interference:HandoffInterference='',effortOptions:{uploadDelayMs?:number;transientMode?:boolean;settleAfterStep?:boolean;delayedModeCommit?:boolean;remountSlider?:boolean;sourceStillGenerating?:boolean;pauseDuringSourceWait?:boolean;errorChangesDuringWait?:boolean;timeoutRecovery?:boolean;escalate?:boolean;source?:string;destination?:string;available?:string[];sourceModel?:string;destinationModel?:string;availableModes?:{effort:string;model:string}[]}={}){
  const {document,window}=parseHTML('<html><head><title>Fixture task</title></head><body><section data-app-shell-active-page="false"><article data-testid="conversation-turn-cached" data-turn="user">Cached history</article><div data-composer-markdown contenteditable="true">Cached draft</div></section><section data-app-shell-active-page="true"><main><article data-testid="conversation-turn-0" data-turn="user">Last request</article></main><form data-composer-body><div data-composer-markdown contenteditable="true">Saved draft\nsecond line</div><button type="submit">Send</button><input type="file"></form></section></body></html>');
@@ -262,7 +323,7 @@ async function transferCheck(long=false,ambiguous=false,hiddenFirstPrompt=false,
      if(!lateTarget)clock.setTimeout(()=>{loc.href='https://chatgpt.com/c/target';loc.pathname='/c/target';},300);
    }else{loc.href='https://chatgpt.com/c/target';loc.pathname='/c/target';}
  });
- runInContext(readFileSync('extension/goal-policy.js','utf8')+'\n'+readFileSync('extension/goal-store.js','utf8')+'\nconst goalController=ChatGPTGoalStore.create({storage:chrome.storage.local,tabs:chrome.tabs,appendJournal});\n'+probe+'\n'+handoffWorker+'\n'+source,context);
+ runInContext(readFileSync('extension/goal-policy.js','utf8')+'\n'+readFileSync('extension/goal-store.js','utf8')+'\nconst goalController=ChatGPTGoalStore.create({storage:chrome.storage.local,tabs:chrome.tabs,appendJournal});\n'+probe+'\n'+ingressHelpers+'\n'+handoffWorker+'\n'+source,context);
  const alert=document.createElement('aside');alert.setAttribute('role','alert');alert.className='text-danger';alert.innerHTML=`<div>${restoredUnknown?'Unknown error':'最大長'}</div><button>新しいチャット</button>`;
  if(restoredUnknown)(alert.querySelector('button')! as any).__reactFiber$test={memoizedProps:{children:{props:{id:'chatgptConversations.responseError.startNewChat'}}},return:{memoizedProps:{isChatConversation:true,conversationId:'source',isConversationFetching:false,isConversationLoading:false,hasLoadError:false,entries:messages.map(m=>({id:m.id,turn:{items:[m.role==='user'?{type:'user-message',messageId:m.id,message:m.text}:{type:'assistant-message',phase:'final_answer',messageId:m.id,content:m.text}]}}))},return:null}};
  if(effortOptions.escalate){
@@ -399,6 +460,7 @@ const richContext=createContext({document:rich.document,Node:rich.window.Node});
 assert.equal(runInContext("rawEditorText(document.querySelector('#e'))",richContext),'URL https://example.com\n\nCode   spacing');
 console.log('PASS: exact draft serialization despite rich URL widgets and paragraph layout');
 probeCheck();
+buttonlessLengthProbeCheck();
 await transferCheck(true,false,false,false,false,false,'',{transientMode:true});await transferCheck();await transferCheck(true);await transferCheck(false,true);await transferCheck(false,false,true);await transferCheck(false,false,false,true);await transferCheck(false,false,false,false,true);await transferCheck(false,false,false,false,false,true);
 await transferCheck(false,false,false,false,false,false,'',{source:'max',destination:'medium',settleAfterStep:true});
 await transferCheck(false,false,false,false,false,false,'',{source:'max',destination:'medium',delayedModeCommit:true});

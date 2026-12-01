@@ -21,7 +21,7 @@ The bridge file must be private and contain its local `port` and `token`. Creden
 Two local `.command` shortcuts can reuse the same existing bridge:
 
 - **Inspect Chrome memory** reads measurements and saves a report. It never collects memory.
-- **Clean available Chrome memory** explicitly collects up to three measurable heaps, including active or generating pages. It also explicitly accepts that unreachable neighboring pages might share a measured heap, so their shared activity cannot be verified.
+- **Clean available Chrome memory** uses strict collection: up to three measurable heaps of at least 512 MiB each. It skips visible/focused pages, generating pages and unknown activity. Unmeasurable neighboring pages veto collection; the shortcut does not pass `--include-active` or `--allow-unmeasured-peers`.
 
 The shortcuts do not close or reload tabs and do not change debugging settings. They need Node.js 26+ and a running bridge; restarting Chrome or the bridge may require reconnecting it. Keep machine-specific launchers and the bridge file private, outside this repository. A help launch only prints options and does not connect or collect.
 
@@ -78,6 +78,50 @@ Garbage collection releases unreachable objects. It cannot remove live applicati
 
 The console summary reports how many unique heaps were collected, how many have comparable after-measurements, and signed changes in used and allocated JS bytes. Negative means less measured JS memory; a zero delta with zero after-measurements means no comparable result, not a measured saving of zero. Full reports include skipped targets and errors. They contain browsing metadata and should stay private.
 
-The tool runs only on demand; it does not install a background cleanup service.
+The tool runs only on demand; it does not install a background cleanup service. Do not schedule the permissive `--include-active --allow-unmeasured-peers` mode. Any future unattended mode must retain strict activity/peer checks, the shared state-directory lock, cooldown and unknown-outcome fences. Establish a working browser connection and measure the result before enabling repeated collection.
 
 Protocol reference: [V8 isolate and heap measurements](https://chromedevtools.github.io/devtools-protocol/tot/Runtime/), [garbage collection](https://chromedevtools.github.io/devtools-protocol/tot/HeapProfiler/).
+
+## Unloaded native peers and GC acknowledgements
+
+Programmatic callers may supply a fresh browser-native tab census to `runMemory`.
+An unloaded page can then be accounted for without pretending it has a V8 isolate.
+The census must account for the exact URL multiplicity of every discovered page;
+loaded duplicate siblings still require measured isolate identities. Missing rows,
+unknown states, visible unloaded rows or changed native state before collection
+continue to block GC. Cached journal data and a Runtime timeout are not a census.
+The default CLI does not invent these proofs or weaken the unknown-peer veto. The local scheduled launcher uses `--native-census` to obtain them through the existing relay. It queries Chrome's native details provider afresh before each collection guard; it does not reuse a saved census or rely on a stale rendered table.
+
+Read-only observation and GC acknowledgement have separate time budgets:
+`--timeout-ms` bounds metadata reads; `--gc-timeout-ms` defaults to 60 seconds.
+A transport/proxy may impose a shorter limit. A lost GC acknowledgement remains
+an unknown outcome even if a later read observes a smaller heap. Preserve that
+ledger entry and do not retry automatically.
+
+The local scheduled connector reuses its existing authenticated bridge. If the
+bridge disappears, it skips instead of requesting another browser permission.
+
+The `--native-census` relay capability creates only its own background diagnostic
+page, temporarily enables internal diagnostic pages if needed, and restores that
+setting and closes its own page afterward. It never loads/discards work tabs or
+reads extension journals. Setup and cleanup remain under the same state lock.
+If this capability or fresh metadata is unavailable, collection stays blocked.
+The relay forwards GC with its separate acknowledgement budget, so the short
+metadata-read deadline no longer discards a slow GC acknowledgement.
+
+Native relay v3 serializes diagnostic setup/read/cleanup and retains the session until its own page is positively closed. Its authenticated `/native/status` exposes only lifecycle counters and an exact diagnostic recovery proof. An explicit `/native/recover` accepts that proof only when no operation is pending or ambiguous; a missing owned target releases a lease only when no shared-setting restoration remains. It never clears GC ledger entries. Each owned-page readiness phase has a 30-second monotonic deadline; only acknowledged not-ready observations are repeated. Unknown commands remain fenced. A strict census read failure stops before probing potentially unloaded working tabs and is retained in the report.
+
+Updating the local relay must retain its existing authorized browser socket.
+Scheduled runs never hot-update/restart the relay or open new browser/Node
+debugger connections. An unavailable authorized relay is a safe skip.
+
+The scheduled launcher processes up to three eligible isolates sequentially per
+15-minute run. It still skips active/generating pages and preserves the 10-minute
+per-isolate cooldown and sticky unknown outcomes. This is garbage collection,
+not conversation-history truncation: no message DOM or React history is removed.
+
+Eligible heaps rotate across scheduled runs: never-collected heaps are considered
+first, followed by the oldest successful collection, with larger heaps breaking
+ties. Every activity, size, identity, cooldown and unknown-outcome fence still
+applies. This prevents the same largest heap monopolizing every run. Console
+memory rankings remain ordered by measured heap size, independently of dispatch.

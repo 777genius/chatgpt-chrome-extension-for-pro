@@ -49,6 +49,11 @@ detached.remove();await tick();assert.equal(detached.getAttribute('rel'),'icon s
 detached.setAttribute('rel','manifest');
 assert.equal(document.querySelectorAll('[data-chatgpt-notifier-status]').length,1);
 indicator.accept(state(null,3));await tick();assert.equal(owned(),null);
+const recovery=document.createElement('div');recovery.setAttribute('role','status');recovery.innerHTML='<span class="text-chatgpt-recovery">Соединение прервано. Ожидание полного ответа</span>';
+const recoveryText=recovery.querySelector('span')!;(recoveryText as any).getClientRects=()=>[{width:100,height:20}];document.body.append(recovery);await tick();
+assert.match(decodeURIComponent(owned()!.getAttribute('href')!),/#f59e0b/,'visible interruption uses a distinct warning even without a stored status');
+recovery.setAttribute('hidden','');await tick();assert.equal(owned(),null,'hidden banner cannot signal an interruption');
+recovery.removeAttribute('hidden');await tick();assert.ok(owned());recovery.remove();await tick();assert.equal(owned(),null,'removing the banner restores the original status');
 assert.equal(indicator.accept(state('error',2)),false,'late status cannot undo manual acknowledgement');
 assert.equal(native.getAttribute('href'),'native.ico');assert.equal(native.getAttribute('rel'),originalRel,'idle restores the exact original rel as a fresh browser candidate');
 assert.equal(replacement.href,'updated-native.ico');assert.equal(replacement.getAttribute('rel'),'shortcut ICON','idle restores the latest external icon declaration');
@@ -61,6 +66,12 @@ assert.equal(indicator.accept(state('error',20,'https://chatgpt.com/c/alpha')),f
 url='https://chatgpt.com/c/alpha';const back=indicator.refresh();pending.shift()!.resolve(state(null,3));await back;assert.equal(owned(),null);
 indicator.accept(state('loading',4));await tick();
 assert.equal(indicator.loadingStartedAt(),4000);
+const transcript=document.createElement('div');transcript.setAttribute('data-rail-chat-transcript','true');transcript.setAttribute('data-chatgpt-conversation-selection-target','alpha');
+const failure=document.createElement('div');failure.className='rounded-xl border';failure.innerHTML='Из-за временного ограничения не удалось загрузить этот чат. Попробуйте ещё раз позже.<button>Попробовать снова</button>';
+(failure as any).getClientRects=()=>[{width:100,height:30}];transcript.append(failure);document.body.append(transcript);await tick();
+assert.equal(owned(),null,'visible matching chat load failure suppresses loading icon');
+assert.equal(indicator.loadingStartedAt(),4000,'visual suppression preserves the underlying request');
+failure.remove();await tick();assert.ok(owned(),'removing the failure restores the retained loading indicator');transcript.remove();
 const firstFrame=owned()!.getAttribute('href');
 assert.equal(indicator.tick({url,frame:1}),true);assert.notEqual(owned()!.getAttribute('href'),firstFrame,'loader really changes favicon frames');
 assert.match(decodeURIComponent(owned()!.getAttribute('href')!),/#2563eb/);

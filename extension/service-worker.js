@@ -19,16 +19,32 @@ importScripts('goal-policy.js');
 importScripts('goal-lineage.js');
 importScripts('goal-store.js');
 importScripts('goal-request-proof.js');
-let journalStartupRecovery=null,journalStartupRecovered=false;
+importScripts('goal-recovery-journal.js');
+importScripts('handoff-acceptance-proof.js');
+let journalStartupRecovery=null,journalStartupRecovered=false,journalStartupStage='not-started';
 function ensureJournalStartupRecovery() {
   if(journalStartupRecovered)return Promise.resolve();
-  if(!journalStartupRecovery)journalStartupRecovery=recoverProvisionalGoalCAS().then(()=>initializeJournal('worker-start')).then(()=>{
-    journalStartupRecovered=true;
-  }).catch(error=>{journalStartupRecovery=null;throw error;});
+  if(!journalStartupRecovery) {
+    journalStartupStage='recovering-saved-state';
+    journalStartupRecovery=recoverProvisionalGoalCAS().then(()=>{
+      journalStartupStage='initializing-journal';return initializeJournal('worker-start');
+    }).then(()=>{journalStartupRecovered=true;journalStartupStage='ready';})
+      .catch(error=>{journalStartupRecovery=null;journalStartupStage='failed';throw error;});
+  }
   return journalStartupRecovery;
 }
+async function ensureGoalCoordinatorRecovery() {
+  await ensureJournalStartupRecovery();
+  // The Goal coordinator serializes its mutations. A clean read must not join
+  // the unrelated journal backlog again after startup recovery has succeeded.
+  // A provisional/invalid receipt still requires the existing fenced recovery;
+  // no timeout, optimistic state, or send authority is introduced here.
+  const keys=[GOAL_CAS_RECEIPT,RETRY_CAS_RECEIPT];
+  const pending=await chrome.storage.local.get(keys);
+  if(keys.some(key=>pending[key]!==null&&pending[key]!==undefined))await recoverProvisionalGoalCAS();
+}
 const goalController=ChatGPTGoalStore.create({storage:chrome.storage.local,tabs:chrome.tabs,
-  ready:()=>ensureJournalStartupRecovery().then(()=>recoverProvisionalGoalCAS()),appendJournal:async(event,tab,options)=>{
+  ready:ensureGoalCoordinatorRecovery,appendJournal:async(event,tab,options)=>{
   const result=await appendJournal(event,tab,options);
   if(event.kind==='goal.marker_pending'&&Number.isInteger(tab?.id))void chrome.tabs.sendMessage(tab.id,{type:'CHATGPT_GOAL_MARKER_PENDING',url:event.sourceUrl}).catch(()=>{});
   return result;
@@ -510,11 +526,49 @@ function scheduleErrorWatchers(){
 chrome.runtime.onInstalled.addListener(scheduleErrorWatchers);
 chrome.runtime.onStartup.addListener(scheduleErrorWatchers);
 if(watcherBootstrap)scheduleErrorWatchers();
+
+// One browser-owned alarm survives worker suspension and does not require
+// opening, focusing, reloading or reinjecting any chat page. It asks the same
+// content-side scanner to observe; all retry grants and budgets stay there.
+const ERROR_RECHECK_ALARM='chatgpt-periodic-error-recheck';
+let errorRecheckRunning=false;
+async function recheckOpenChatErrors() {
+  if(errorRecheckRunning)return;
+  errorRecheckRunning=true;
+  try {
+    const tabs=await chrome.tabs.query({url:'https://chatgpt.com/*'});
+    await Promise.allSettled(tabs.filter(tab=>Number.isInteger(tab.id)&&tab.id>=0&&
+      tab.status==='complete'&&!tab.discarded&&!tab.frozen&&ChatGPTGoalPolicy.canonical(tab.url)).map(tab=>
+      (async()=>{
+        let timer;
+        try {
+          // Observation only: one unresponsive renderer must not hold the
+          // browser-wide scan forever. A late acknowledgement grants no send.
+          await Promise.race([
+            chrome.tabs.sendMessage(tab.id,{type:'CHATGPT_ERROR_RECHECK',url:ChatGPTGoalPolicy.canonical(tab.url)}),
+            new Promise(resolve=>{timer=setTimeout(resolve,3000);})
+          ]);
+        } finally {if(timer!==undefined)clearTimeout(timer);}
+      })()));
+  } finally {errorRecheckRunning=false;}
+}
+function installPeriodicErrorRechecks() {
+  if(!chrome.alarms?.onAlarm?.addListener)return;
+  chrome.alarms.onAlarm.addListener(alarm=>{
+    if(alarm.name===ERROR_RECHECK_ALARM)void recheckOpenChatErrors().catch(()=>{});
+  });
+  void chrome.alarms.get(ERROR_RECHECK_ALARM).then(alarm=>{
+    if(!alarm||alarm.periodInMinutes!==5)return chrome.alarms.create(ERROR_RECHECK_ALARM,{delayInMinutes:5,periodInMinutes:5});
+  }).catch(()=>{});
+}
+installPeriodicErrorRechecks();
+
 chrome.webRequest.onBeforeRequest.addListener((details) => {
   if (!isAnswerStreamRequest(details)) return;
   const receipt=statusReceipt();
   const requestUrl=ChatGPTHandoffTitle.chatUrl(details.documentUrl)||'https://chatgpt.com/';
   const submission=ChatGPTGoalRequestProof.read(details);
+  const handoffSubmission=ChatGPTGoalRequestProof.readHandoff?.(details)||null;
   const request={startedAt:details.timeStamp,requestId:details.requestId||null,receipt,url:ChatGPTHandoffTitle.chatUrl(details.documentUrl),
     ...(submission?.userId?{submittedUserId:submission.userId}:{})};
   manualRequestReceiptsByTab.set(details.tabId,request);
@@ -522,19 +576,8 @@ chrome.webRequest.onBeforeRequest.addListener((details) => {
   void completionCheckpointStart(details.tabId,{startedAt:details.timeStamp,requestId:details.requestId,url:requestUrl}).catch(()=>{});
   // Use the source captured by the serialized journal, never a later tab URL.
   const observedRequest=journalRequest('request.started',details);
+  void observeSubmittedGoalRequest(details.tabId,observedRequest,request,submission,handoffSubmission).catch(()=>{});
   void observedRequest.then(async event=>{
-    if(event.operationId) {
-      request.operationId=event.operationId;
-      await bindRequestOperationReceipt(details.tabId,request.requestId,request.startedAt,event.operationId);
-    } else {
-      const pending=await goalController.composerGet({tabId:details.tabId});
-      if(pending?.phase==='intent'&&pending.request&&pending.request.requestId!==request.requestId)
-        await goalController.composerFollowup({tabId:details.tabId,requestId:request.requestId,startedAt:request.startedAt,url:event.sourceUrl,submission:ChatGPTGoalRequestProof.read(details)});
-      else if(['armed','intent'].includes(pending?.phase))await goalController.composerRequest({tabId:details.tabId,armId:pending.id,
-        requestId:request.requestId,startedAt:request.startedAt,url:event.sourceUrl,submission:ChatGPTGoalRequestProof.read(details)});
-      else if(pending?.phase==='bound'&&typeof goalController.composerObserveBlockedRequest==='function')await goalController.composerObserveBlockedRequest({tabId:details.tabId,
-        requestId:request.requestId,startedAt:request.startedAt,url:event.sourceUrl,submission:ChatGPTGoalRequestProof.read(details)});
-    }
     const url=ChatGPTHandoffTitle.chatUrl(event.sourceUrl);
     if(url)await broadcastChatStatus(await markChatLoading(url,details.timeStamp,receipt));
   }).catch(()=>{});
@@ -580,6 +623,7 @@ async function recoverHandoffReadiness(tabId, expected) {
     if(current?.id!==expected.id||current.stage!=='failed'||
         current.reason!=='Не удалось дождаться готовности нового чата'||current.sendReceipt||
         (current.preparationRecoveries||0)>=3)return current;
+    const ingressAtStart=journalIngressSnapshot(tabId,current.sourceUrl);
     const tab=await chrome.tabs.get(tabId);
     if(tab.url!=='https://chatgpt.com/'||tab.status!=='complete'||(current.targetUrl&&current.targetUrl!==tab.url))return current;
     const journal=await readJournal();
@@ -609,6 +653,25 @@ async function recoverHandoffReadiness(tabId, expected) {
     const record={...current,...(preservedDraft?{draft:preservedDraft}:{}),stage:'navigating',reason:'',preparationRecoveries:(current.preparationRecoveries||0)+1};
     await appendJournal({kind:'handoff.preparation_recovered',operationId:current.id,
       sourceUrl:current.sourceUrl,targetUrl:tab.url,recoveries:record.preparationRecoveries},{id:tabId});
+    // Journal I/O can yield while the user changes tabs, the saved handoff is
+    // replaced, or Goal is paused/stopped. Revalidate every owner after it.
+    const [latestAfterJournal,finalTab,latestGoal]=await Promise.all([
+      chrome.storage.local.get(key).then(value=>value[key]),
+      chrome.tabs.get(tabId).catch(()=>null),
+      goalController.get(current.sourceUrl).catch(()=>null)
+    ]);
+    const activeGoalBound=latestGoal?.phase==='handoff'&&latestGoal.handoffId===current.id&&
+      latestGoal.handoffTabId===tabId&&!latestGoal.operation&&!latestGoal.pauseRequested&&!latestGoal.stopRequested&&
+      !latestGoal.manualPending&&!(latestGoal.manualPendingQueue||[]).length&&!latestGoal.manualOverride&&
+      latestGoal.preHandoffPhase!=='paused';
+    const terminalGoalBound=!!latestGoal&&['completed','stopped','moved'].includes(latestGoal.phase)&&!latestGoal.operation;
+    const goalStillBound=current.goalId
+      ?latestGoal?.id===current.goalId&&(current.goalRequired!==false&&activeGoalBound||
+        current.goalRequired!==true&&terminalGoalBound)
+      :!latestGoal;
+    if(JSON.stringify(latestAfterJournal)!==JSON.stringify(current)||finalTab?.url!==tab.url||finalTab?.status!=='complete'||
+        !goalStillBound||journalIngressChanged(ingressAtStart,tabId,current.sourceUrl,{}))
+      return latestAfterJournal||current;
     await chrome.storage.local.set({[key]:record});
     return record;
   });
@@ -682,7 +745,7 @@ async function recoverHandoffAfterUnsentGoal(tabId,expected) {
     if(!j.ok||j.storageError||j.events.length!==j.meta?.sequence||j.events.some((e,i)=>e.sequence!==i+1))return {ok:false,record:h};
     const own=j.events.filter(e=>e.operationId===op.id&&e.tabId===tabId&&e.sourceUrl===u),intents=own.filter(e=>e.kind==='goal.send_intent'),
       release=own.filter(e=>e.kind==='goal.unsent_release'),active=j.meta.active?.[tabId];
-    if(intents.length!==1||release.length>1||!own.some(e=>e.kind==='goal.blocked')||!own.some(e=>e.kind==='goal.dispatch_failed')||
+    if(intents.length!==1||release.length>1||!own.some(e=>e.kind==='goal.blocked')||
         own.some(e=>['send.authorized','send.dispatched','request.started','goal.clicked','goal.confirmed'].includes(e.kind))||
         release.length===0&&!(active?.kind==='goal.send_intent'&&active.operationId===op.id&&active.goalId===g.id&&active.chatUrl===u&&active.consumed!==true)||
         release.length===1&&active||Object.entries(j.meta.active||{}).some(([owner,a])=>Number(owner)!==tabId&&(a.chatUrl===u||a.sourceUrl===u)))return {ok:false,record:h};
@@ -730,6 +793,21 @@ async function recoverHandoffAfterUnsentGoal(tabId,expected) {
 
 async function handleHandoffMessage(message, tabId) {
   const key = handoffKey(tabId);
+  const readGoal=async record=>{
+    const parsed=new URL(record.sourceUrl),source=parsed.origin+parsed.pathname.replace(/\/$/,''),name='chatgpt-goal:'+source;
+    return (await chrome.storage.local.get(name))[name]||null;
+  };
+  const claimGoal=async record=>{
+    const before=await readGoal(record),expectedGoalId=record.goalId===undefined?(before?.id||null):record.goalId;
+    await goalController.handoffBegin({sourceUrl:record.sourceUrl,handoffId:record.id,tabId,expectedGoalId});
+    const after=await readGoal(record);
+    if((after?.id||null)!==expectedGoalId)throw Error('Goal изменился во время подготовки handoff');
+    const terminal=after&&['completed','stopped','moved'].includes(after.phase)&&!after.operation;
+    if(record.goalRequired===true||after&&!terminal) {
+      if(after?.phase!=='handoff'||after.handoffId!==record.id||after.handoffTabId!==tabId)
+        throw Error('Активный Goal не привязан к этой передаче');
+    }
+  };
   if (message.type === 'CHATGPT_HANDOFF_GET') {
     // A persisted navigating/sending handoff may precede the Goal's phase
     // write if MV3 suspended the worker between durable storage operations.
@@ -738,6 +816,8 @@ async function handleHandoffMessage(message, tabId) {
     const pending=handoffWrites.get(tabId);
     if(pending)await pending.catch(()=>{});
     let saved=(await chrome.storage.local.get(key))[key]||null;
+    if(saved?.id&&saved.goalId!==undefined&&['navigating','preparing','sending','awaiting-confirmation'].includes(saved.stage)&&
+        ((await readGoal(saved))?.id||null)!==saved.goalId)throw Error('Goal этой передачи уже изменился');
     if(saved?.stage==='navigating'&&!saved.navigationRecoveries&&
         ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)===saved.sourceUrl) {
       const recovered=await recoverHandoffAfterUnsentGoal(tabId,saved);
@@ -752,7 +832,7 @@ async function handleHandoffMessage(message, tabId) {
     }
 
     if(saved?.id&&['navigating','preparing','sending','awaiting-confirmation'].includes(saved.stage))
-      await goalController.handoffBegin({sourceUrl:saved.sourceUrl,handoffId:saved.id,tabId});
+      await claimGoal(saved);
     // If MV3 stopped after the atomic Goal/handoff write but before notifying
     // the content script, replay only the navigation readiness notification.
     // The journal's one-use navigation claim remains the click authority.
@@ -774,7 +854,7 @@ async function handleHandoffMessage(message, tabId) {
         await goalController.handoffBegin({sourceUrl:saved.sourceUrl,handoffId:saved.id,tabId});
     }
     if(saved?.stage==='sent'&&saved.targetUrl)
-      await goalController.handoffConfirm({sourceUrl:saved.sourceUrl,targetUrl:saved.targetUrl,handoffId:saved.id,tabId,acceptedUserId:saved.acceptance?.messageId});
+      await goalController.handoffConfirm({deferEarlyCompletion:true,sourceUrl:saved.sourceUrl,targetUrl:saved.targetUrl,handoffId:saved.id,tabId,acceptedUserId:saved.acceptance?.messageId});
     if(saved?.stage==='failed')await goalController.handoffFailed({sourceUrl:saved.sourceUrl,handoffId:saved.id,tabId,reason:saved.reason});
     return {ok:true,record:saved};
   }
@@ -787,20 +867,26 @@ async function handleHandoffMessage(message, tabId) {
       if (!record || typeof record.id !== 'string' || !record.sourceUrl?.startsWith('https://chatgpt.com/c/') || typeof record.text !== 'string' || typeof record.reasoningEffort !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(record.reasoningEffort) || typeof record.reasoningModel !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(record.reasoningModel)) throw new Error('Invalid handoff');
       const marker = `${key}:source:${record.sourceUrl}`;
       if ((await chrome.storage.local.get(marker))[marker]) return { ok: false, error: 'Передача этого чата уже запускалась' };
+      const goalBefore=await readGoal(record);
+      const goalRequired=!!goalBefore&&(!['completed','stopped','moved'].includes(goalBefore.phase)||!!goalBefore.operation);
+      if(record.contextGoalId!==undefined&&(record.contextGoalId!==(goalBefore?.id||null)||
+          record.contextGoalRequired!==goalRequired))throw Error('Контекст Goal изменился до подготовки handoff');
+      if(goalBefore)await goalController.handoffBegin({sourceUrl:record.sourceUrl,handoffId:record.id,tabId,
+        preflight:true,expectedGoalId:goalBefore.id});
       const lineageKey=`chatgpt-handoff-title:${ChatGPTHandoffTitle.chatUrl(record.sourceUrl)}`;
       const lineage=(await chrome.storage.local.get(lineageKey))[lineageKey];
       const naming=ChatGPTHandoffTitle.planNext({sourceUrl:record.sourceUrl,sourceTitle:record.sourceTitle,lineage});
-      record={...record,naming};
+      record={...record,naming,goalId:goalBefore?.id||null,goalRequired};
       // Persist the full handoff and its idempotent marker before moving the
       // Goal into the handoff phase. A failed journal/storage write must not
       // strand the Goal waiting on a transfer that never started.
-      await appendJournal({kind:'handoff.navigating', operationId:record.id, sourceUrl:record.sourceUrl,
+      await appendJournal({kind:'handoff.navigating', operationId:record.id, sourceUrl:record.sourceUrl,goalId:record.goalId,
         text:record.text, prompt:record.prompt, asFile:record.asFile, fileName:record.fileName,
         draftChars:record.draft?.length || 0,sourceTitle:record.sourceTitle,reasoningEffort:record.reasoningEffort,reasoningModel:record.reasoningModel,naming}, {id:tabId});
       // Save the full text BEFORE navigating away from the source page.
       await chrome.storage.local.set({ [key]: { ...record, stage: 'navigating' }, [marker]: record.id });
       try {
-        await goalController.handoffBegin({sourceUrl:record.sourceUrl,handoffId:record.id,tabId});
+        await claimGoal(record);
       } catch(error) {
         // No native navigation has been issued yet. Mark the saved handoff
         // failed and keep the user-facing recovery copy instead of a phantom
@@ -826,6 +912,32 @@ async function handleHandoffMessage(message, tabId) {
       return { ok: true, record: { ...record, stage: 'navigating' } };
     }
     if (!current || current.id !== message.id) throw new Error('Handoff changed');
+    if(message.type==='HANDOFF_NATIVE_SEED') {
+      const seed=message.seed,meta=(await chrome.storage.local.get(JOURNAL_META))[JOURNAL_META],active=meta?.active?.[tabId];
+      if(current.stage!=='sending'||!seed||seed.operationId!==current.id||seed.requestedText!==current.prompt||
+          typeof seed.submittedText!=='string'||!seed.submittedText||seed.submittedText.length>48000||
+          !Number.isFinite(seed.preparedAt)||active?.kind!=='handoff.sending'||active.operationId!==current.id||active.consumed===true)
+        throw Error('Handoff native serialization seed refused');
+      if(current.nativeSubmissionSeed) {
+        if(JSON.stringify(current.nativeSubmissionSeed)!==JSON.stringify(seed))throw Error('Handoff native seed changed');
+        return {ok:true};
+      }
+      await appendJournal({kind:'handoff.native_seed',operationId:current.id,sourceUrl:seed.sendUrl,
+        text:seed.submittedText,requestedText:seed.requestedText,preparedAt:seed.preparedAt},{id:tabId});
+      await chrome.storage.local.set({[key]:{...current,nativeSubmissionSeed:seed}});return {ok:true};
+    }
+    if(message.type==='HANDOFF_REQUEST_WITNESS') {
+      const witness=message.witness;
+      if(!['sending','awaiting-confirmation'].includes(current.stage)||!witness||witness.operationId!==current.id||
+          witness.tabId!==tabId||typeof witness.requestId!=='string'||!witness.requestId||
+          !Number.isFinite(witness.startedAt)||typeof witness.submittedUserId!=='string'||!witness.submittedUserId||
+          message.submittedText!==(current.nativeSubmissionSeed?.submittedText||current.prompt)||
+          witness.submittedText!==message.submittedText||witness.exactPrompt!==true)return {ok:false};
+      const previous=current.requestWitnesses||[],same=previous.find(row=>row.requestId===witness.requestId);
+      if(same)return {ok:JSON.stringify(same)===JSON.stringify(witness)};
+      const record=previous.length>=2?{...current,requestWitnessOverflow:true}:{...current,requestWitnesses:[...previous,witness]};
+      await chrome.storage.local.set({[key]:record});return {ok:previous.length<2};
+    }
     if(message.type==='HANDOFF_CLICK_RECEIPT') {
       if(!['sending','awaiting-confirmation'].includes(current.stage)||current.sendReceipt)throw new Error('Handoff click receipt refused');
       const record={...current,sendReceipt:message.receipt};
@@ -840,10 +952,10 @@ async function handleHandoffMessage(message, tabId) {
       await chrome.storage.local.set({[key]:record});
       return {ok:true,claimed:true,record};
     }
-    let acceptance=null;
+    let acceptance=null,observedAcceptance=null,observedCommit=null;
     if(message.type==='CHATGPT_HANDOFF_RECONCILE'||message.stage==='sent') {
       if(current.stage==='sent'){
-        await goalController.handoffConfirm({sourceUrl:current.sourceUrl,targetUrl:current.targetUrl,handoffId:current.id,tabId,acceptedUserId:current.acceptance?.messageId});
+        await goalController.handoffConfirm({deferEarlyCompletion:true,sourceUrl:current.sourceUrl,targetUrl:current.targetUrl,handoffId:current.id,tabId,acceptedUserId:current.acceptance?.messageId});
         return {ok:true,record:current,confirmed:true};
       }
       if(!['sending','awaiting-confirmation'].includes(current.stage))return {ok:true,record:current,confirmed:false};
@@ -854,6 +966,27 @@ async function handleHandoffMessage(message, tabId) {
         const proof=results[0]?.result;
         if(proof?.accepted&&ChatGPTHandoffTitle.chatUrl(proof.targetUrl)&&ChatGPTHandoffTitle.chatUrl(proof.targetUrl)!==ChatGPTHandoffTitle.chatUrl(current.sourceUrl)&&proof.messageId&&
             ChatGPTHandoffTitle.chatUrl((await chrome.tabs.get(tabId)).url)===ChatGPTHandoffTitle.chatUrl(proof.targetUrl))acceptance=proof;
+      }
+      if(!acceptance&&!receipt&&typeof ChatGPTHandoffAcceptanceProof!=='undefined') {
+        const goal=await readGoal(current),targetUrl=ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url);
+        const sourceProof=goalRecoveryProof([journalIngressSnapshot(tabId,current.sourceUrl)],current.sourceUrl);
+        const targetProof=goalRecoveryProof([journalIngressSnapshot(tabId,targetUrl)],targetUrl);
+        const proofStillCurrent=()=>sourceProof()&&targetProof();
+        const observed=await ChatGPTHandoffAcceptanceProof.observe({storage:chrome.storage.local,handoff:current,goal,tabId,targetUrl,
+          readReceipt:async selection=>{
+            const witness=!current.requestWitnessOverflow&&current.requestWitnesses?.find(row=>row.exactPrompt===true&&
+              row.requestId===selection.requestId&&row.startedAt===selection.startedAt);
+            if(current.nativeSubmissionSeed)return witness||null;
+            const cached=await readRequestReceipt(tabId,selection);return cached?.submittedUserId?cached:witness||null;
+          },proofStillCurrent,
+          probe:async selection=>(await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,
+            args:[targetUrl,true,null,selection.startedAt,null,selection.submittedText]}))[0]?.result,
+          getCurrent:async()=>({handoff:(await chrome.storage.local.get(key))[key],goal:await readGoal(current),
+            targetUrl:ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)})});
+        if(observed?.acceptance&&proofStillCurrent()) {
+          acceptance=observed.acceptance;observedAcceptance=observed.observedAcceptance;
+          observedCommit={expected:current,goal,meta:observed.journal.meta,proofStillCurrent};
+        }
       }
       if(!acceptance) {
         if(message.type==='CHATGPT_HANDOFF_RECONCILE')return {ok:true,record:current,confirmed:false};
@@ -872,14 +1005,25 @@ async function handleHandoffMessage(message, tabId) {
       ...(['editor','upload','reasoning'].includes(message.preparationPhase)?{preparationPhase:message.preparationPhase}:{}),
       ...(message.stage==='awaiting-confirmation'?{awaitingNotifiedAt:current.awaitingNotifiedAt||Date.now()}:{}),
       ...(acceptance?{acceptance:{messageId:acceptance.messageId,entryId:acceptance.entryId,targetUrl:acceptance.targetUrl,confirmedAt:Date.now()}}:{}),
+      ...(observedAcceptance?{observedAcceptance}:{}),
       ...(message.stage==='sent'?{sentAt:Date.now()}: {}) };
-    await appendJournal({kind:`handoff.${message.stage}`,operationId:record.id,sourceUrl:record.sourceUrl,
-      targetUrl:record.targetUrl,reason:record.reason,...(record.preparationPhase?{preparationPhase:record.preparationPhase}:{})}, {id:tabId});
-    const lineageUrl=message.stage==='sent'&&record.naming?ChatGPTHandoffTitle.chatUrl(record.targetUrl):'';
-    await chrome.storage.local.set({ [key]: record,
-      ...(lineageUrl?{[`chatgpt-handoff-title:${lineageUrl}`]:{...record.naming,targetUrl:lineageUrl,transferred:true,confirmed:false}}:{}) });
+    const terminalEvent={kind:`handoff.${message.stage}`,operationId:record.id,sourceUrl:record.sourceUrl,
+      targetUrl:record.targetUrl,reason:record.reason,...(record.preparationPhase?{preparationPhase:record.preparationPhase}:{})};
+    if(observedCommit) {
+      try {await appendJournal(terminalEvent,{id:tabId},{handoffAcceptanceCAS:{...observedCommit,next:record}});}
+      catch(error) {
+        if(error?.code==='HANDOFF_ACCEPTANCE_CHANGED'&&message.type==='CHATGPT_HANDOFF_RECONCILE')
+          return {ok:true,record:current,confirmed:false};
+        throw error;
+      }
+    } else {
+      await appendJournal(terminalEvent,{id:tabId});
+      const lineageUrl=message.stage==='sent'&&record.naming?ChatGPTHandoffTitle.chatUrl(record.targetUrl):'';
+      await chrome.storage.local.set({ [key]: record,
+        ...(lineageUrl?{[`chatgpt-handoff-title:${lineageUrl}`]:{...record.naming,targetUrl:lineageUrl,transferred:true,confirmed:false}}:{}) });
+    }
     if(message.stage==='sent')
-      await goalController.handoffConfirm({sourceUrl:record.sourceUrl,targetUrl:record.targetUrl,handoffId:record.id,tabId,acceptedUserId:record.acceptance?.messageId});
+      await goalController.handoffConfirm({deferEarlyCompletion:true,sourceUrl:record.sourceUrl,targetUrl:record.targetUrl,handoffId:record.id,tabId,acceptedUserId:record.acceptance?.messageId});
     if(message.stage==='failed')await goalController.handoffFailed({sourceUrl:record.sourceUrl,handoffId:record.id,tabId,reason:record.reason});
     return { ok: true, record, notifyAwaiting:message.stage==='awaiting-confirmation'&&!current.awaitingNotifiedAt };
   });
@@ -959,6 +1103,7 @@ async function recoverNativeComposerGoal(tabId,url,pending) {
 // request body plus the native server message ID can provide automatic consent.
 async function restoreMissingComposerGoal(tabId,url,armId,userConfirmed=false) {
   const pending=await goalController.composerGet({tabId}),wait=()=>({ok:true,pending:true,url,composer:pending});
+  if(userConfirmed&&pending?.id===armId&&pending.phase==='armed')return restoreArmedComposerGoal(tabId,url,armId);
   if(pending?.id!==armId||pending.phase!=='intent'||pending.url!=='https://chatgpt.com/'||
       pending.intent?.baselineKey!==''||!pending.request||!ChatGPTGoalPolicy.canonical(url))return wait();
   const witness=pending.request.submission;
@@ -1102,7 +1247,10 @@ async function supersedeHandoffBySuccessor(tabId,url,lineage,last,anchor,events,
     await chrome.storage.local.set({[key]:record,...(!archived?{[archiveKey]:h}:{})});
     await chrome.tabs.sendMessage(tabId,{type:'CHATGPT_HANDOFF_SUPERSEDED',id:h.id,url}).catch(()=>{});
     if(movingGoal) {
-      await goalController.handoffConfirm({sourceUrl:h.sourceUrl,targetUrl:url,handoffId:h.id,tabId,acceptedUserId:last.userId});
+      // The verified successor may recover a pre-owner-binding Goal record.
+      // Fill only its exact existing handoff; a different owner still refuses.
+      await goalController.handoffBegin({sourceUrl:h.sourceUrl,handoffId:h.id,tabId,expectedGoalId:sourceGoal.id});
+      await goalController.handoffConfirm({deferEarlyCompletion:true,sourceUrl:h.sourceUrl,targetUrl:url,handoffId:h.id,tabId,acceptedUserId:last.userId});
       const carried=await goalController.get(url);
       if(carried?.id!==sourceGoal.id)return false;
       const manuals=acceptedManuals||[successor];
@@ -1225,6 +1373,35 @@ async function reconcileBlockedManualHandoff(tabId,url) {
   return result;
 }
 
+async function restoreArmedComposerGoal(tabId,currentUrl,armId) {
+  const pending=await goalController.composerGet({tabId}),url=ChatGPTGoalPolicy.canonical(currentUrl);
+  const wait=()=>({ok:true,pending:true,url:currentUrl,composer:pending});
+  const candidate=pending?.requestCandidate;
+  if(!url||pending?.id!==armId||pending.phase!=='armed'||pending.url!=='https://chatgpt.com/'||
+      pending.requestCandidateAmbiguous||!candidate||candidate.url!==pending.url||!candidate.submission)return wait();
+  const receiptMatches=value=>!value||value.requestId===candidate.requestId&&value.startedAt===candidate.startedAt;
+  if(!receiptMatches(await latestRequestReceipt(tabId)))return wait();
+  const probe=async()=>(await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args:[url,true]}))[0]?.result;
+  const matches=value=>value?.ok&&value.url===url&&value.isLatest===true&&value.isReadOnly===false&&value.firstTurn===true&&
+    value.userId===candidate.submission.userId&&value.userText===candidate.submission.userText&&
+    Number.isFinite(value.userSentAtMs)&&Math.abs(value.userSentAtMs-candidate.startedAt)<=10000&&
+    typeof value.promptKey==='string'&&value.promptKey.startsWith(new URL(url).pathname+'|');
+  const native=await probe();if(!matches(native))return wait();
+  const fresh=await probe();
+  if(!matches(fresh)||fresh.promptKey!==native.promptKey||fresh.userSentAtMs!==native.userSentAtMs||
+      ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url||
+      !receiptMatches(await latestRequestReceipt(tabId)))return wait();
+  const result=await goalController.composerBind({tabId,armId,url,requestId:candidate.requestId,startedAt:candidate.startedAt,
+    promptKey:fresh.promptKey,userId:fresh.userId,userText:fresh.userText,userVisibleText:fresh.userVisibleText,
+    userSentAtMs:fresh.userSentAtMs,firstTurn:true,nativeVerified:true,
+    restoreArmed:true,userConfirmed:true,expectedComposer:pending});
+  if(result.ok&&fresh.turnStatus==='complete'&&fresh.generating===false&&!fresh.hasError&&fresh.assistantCompleted===true&&
+      fresh.assistantPhase==='final_answer'&&fresh.assistantKey)
+    await goalController.completion({url,tabId,completionKey:fresh.promptKey+'|'+fresh.assistantKey,promptKey:fresh.promptKey,
+      userId:fresh.userId,response:fresh.goalResponse||'',rawExact:fresh.goalRawExact===true,
+      nativeMarkerPending:fresh.goalMarkerPending===true,nativeVerified:true});
+  return {ok:result.ok,url,tabId,composer:result.record,record:await goalController.get(url)};
+}
 async function bindNativeComposerGoal(tabId,currentUrl,armId) {
   const pending=await goalController.composerGet({tabId});
   const canonical=ChatGPTGoalPolicy.canonical(currentUrl);
@@ -1250,8 +1427,11 @@ async function bindNativeComposerGoal(tabId,currentUrl,armId) {
     return recoverNativeComposerGoal(tabId,canonical,pending);
   if(!native?.ok||native.isLatest!==true||native.isReadOnly!==false||!native.userId||
       typeof native.userText!=='string'||!native.promptKey||!Number.isFinite(native.userSentAtMs))return waiting();
-  if(pending.url==='https://chatgpt.com/'&&(Math.abs(native.userSentAtMs-request.startedAt)>10000||
-      !ChatGPTGoalPolicy.submittedTextMatches(pending.intent.text,native.userText,native.userVisibleText,pending.intent.linkTargets)))
+  // An existing chat can advance to another user turn while its volatile
+  // receipt still names the original request. Recover the saved intent from
+  // the ordered native timeline instead of passing a different turn to bind.
+  if(Math.abs(native.userSentAtMs-request.startedAt)>10000||native.promptKey===pending.intent.baselineKey||
+      !ChatGPTGoalPolicy.submittedTextMatches(pending.intent.text,native.userText,native.userVisibleText,pending.intent.linkTargets))
     return typeof recoverNativeComposerGoal==='function'?recoverNativeComposerGoal(tabId,canonical,pending):waiting();
   const live=ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url),
     fresh=await latestRequestReceipt(tabId)||(await goalController.composerGet({tabId}))?.request;
@@ -2207,11 +2387,181 @@ async function proveCompletedGoalSuccessor(tabId,url,goal,request,native,journal
     previousRequestId:previous.requestId,previousUserId,currentUserId:native.userId};
 }
 
+// Long-lived reservation guards retain only ingress counters and owner IDs,
+// never native text or the scoped journal retained during reconciliation.
+function goalRecoveryProof(ingress,url,owners=[]) {
+  return ()=>{
+    if(journalFailure||ingress.some(snapshot=>journalIngressChanged(snapshot,snapshot.tabId,url)))return false;
+    if(!ingress.length)return true;
+    const fresh=journalIngressSnapshot(ingress[0].tabId,url);
+    return [...owners].every(id=>(ingress[0].tabs.get(id)||0)===(fresh.tabs.get(id)||0));
+  };
+}
+
+// Observation only: a stopped pre-click intent must not disable Goal forever.
+async function reconcileStoppedGoalPreparation(tabId,url,expectedQueuedGoal=null) {
+  const key='chatgpt-goal:'+url,goal=(await chrome.storage.local.get(key))[key],op=goal?.operation;
+  const queuedBlocked=goal?.phase==='blocked'&&goal.resumeRequested===true;
+  if(expectedQueuedGoal&&(!queuedBlocked||goal.id!==expectedQueuedGoal.id||op?.id!==expectedQueuedGoal.operation?.id))return;
+  if(goal?.phase!=='stopped'&&!queuedBlocked||!Number.isInteger(op?.tabId)||!['intent','reserved'].includes(op.status)||
+      goal.stopRequested||goal.pauseRequested||goal.manualPending||(goal.manualPendingQueue||[]).length||goal.manualOverride||!op.baselineKey||
+      op.baselineKey!==goal.expectedPromptKey||journalFailure)return;
+  const owner=op.tabId,ownerClosed=owner!==tabId;
+  if(ownerClosed){const open=await chrome.tabs.query({});if(!Array.isArray(open)||open.some(t=>t.id===owner))return;}
+  const selected=goal.manualSupplementBinding?.promptKey===op.baselineKey?goal.manualSupplementBinding:
+    goal.manualStart?.promptKey===op.baselineKey?goal.manualStart:null;
+  const manual=selected?{...selected,sourceUrl:selected.sourceUrl||url}:null;
+  const baselineOperationId=manual?null:goal.lastConfirmedOperation?.id;
+  // A transferred first turn is a handoff send, not a manual Goal or a
+  // Goal continuation. Recover only its exact persisted native acceptance.
+  const handoffKeyName=!manual&&!baselineOperationId?handoffKey(owner):null;
+  const candidate=!manual&&!baselineOperationId?(await chrome.storage.local.get(handoffKeyName))[handoffKeyName]:null;
+  const handoff=candidate?.stage==='sent'&&candidate.id===goal.handoffId&&candidate.targetUrl===url&&
+    candidate.acceptance?.messageId===goal.handoffAcceptedUserId&&goal.handoffAcceptedUserId&&
+    (candidate.sendReceipt?.operationId===candidate.id&&typeof candidate.sendReceipt.submittedText==='string'&&
+      candidate.sendReceipt.submittedText&&Number.isFinite(candidate.sendReceipt.clickedAt)||
+      !candidate.sendReceipt&&candidate.observedAcceptance?.kind==='request-native'&&
+      candidate.observedAcceptance.operationId===candidate.id&&candidate.observedAcceptance.submittedUserId===goal.handoffAcceptedUserId&&
+      typeof candidate.observedAcceptance.submittedText==='string'&&candidate.observedAcceptance.submittedText&&
+      typeof candidate.observedAcceptance.requestId==='string'&&candidate.observedAcceptance.requestId&&Number.isFinite(candidate.observedAcceptance.startedAt))&&
+    ChatGPTGoalPolicy.canonical(candidate.sourceUrl)&&candidate.sourceUrl!==url?candidate:null;
+  if(!manual&&!baselineOperationId&&!handoff)return;
+  const owners=[...new Set([owner,tabId,manual?.tabId,goal.lastConfirmedOperation?.tabId].filter(Number.isInteger))];
+  const ingress=owners.map(id=>journalIngressSnapshot(id,url));
+  const proofStillCurrent=goalRecoveryProof(ingress,url),ingressChanged=()=>!proofStillCurrent();
+  const scope={url,goalId:goal.id,operationId:op.id,tabIds:owners,
+    ...(manual?{manualStart:manual}:handoff?{baselineHandoff:{id:handoff.id,sourceUrl:handoff.sourceUrl}}:{baselineOperationId})};
+  const proof=j=>{
+    if(journalFailure||!j?.ok||j.storageError||j.verification?.kind!=='goal-operation-suffix'||j.verification.contiguous!==true)return null;
+    const own=j.events.filter(e=>e.operationId===op.id),active=j.meta.active?.[owner];
+    const intents=own.filter(e=>e.kind==='goal.send_intent'),releases=own.filter(e=>e.kind==='goal.unsent_release');
+    const ownGrant=a=>a?.kind==='goal.send_intent'&&a.operationId===op.id&&a.goalId===goal.id&&a.chatUrl===url&&a.consumed!==true;
+    if(own.some(e=>e.tabId!==owner||e.sourceUrl!==url||e.goalId&&e.goalId!==goal.id)||
+        !own.some(e=>e.kind==='goal.blocked')||
+        !queuedBlocked&&!own.some(e=>['goal.stopped','goal.stop_requested'].includes(e.kind))||
+        own.some(e=>['send.authorized','send.dispatched','request.started','goal.clicked','goal.confirmed'].includes(e.kind))||
+        intents.length>1||releases.length>1||releases.length&&(!intents.length||releases[0].sequence<=intents[0].sequence)||
+        ownGrant(active)&&intents.length!==1||active&&!ownGrant(active)||
+        Object.entries(j.meta.active||{}).some(([owner,a])=>Number(owner)!==op.tabId&&(a.operationId===op.id||a.chatUrl===url||a.sourceUrl===url)))return null;
+    return {own,release:ownGrant(active)};
+  };
+  const writer=journalQueue;await writer.catch(()=>{});
+  if(journalFailure||ingressChanged())return;
+  let journal;try{journal=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,scope);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:goal,errorCode:error?.code});return;}
+  const p=proof(journal);if(!p||ingressChanged())return;
+  const probe=async args=>(await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args}))[0]?.result;
+  const requests=journal.events.filter(e=>e.kind==='request.started');
+  const anchors=requests.filter(e=>e.requestId&&Number.isFinite(e.eventAt)&&(manual?
+    e.sourceUrl===manual.sourceUrl&&e.tabId===manual.tabId&&e.requestId===manual.requestId&&e.eventAt===manual.startedAt:
+    handoff?e.tabId===owner&&e.operationId===handoff.id:
+    e.sourceUrl===url&&e.tabId===goal.lastConfirmedOperation?.tabId&&e.operationId===baselineOperationId));
+  if(anchors.length!==1)return;
+  const request=anchors[0],receipt=manual?null:await readRequestReceipt(request.tabId,{requestId:request.requestId,startedAt:request.eventAt});
+  const bodies=journal.events.filter(e=>e.kind==='send.dispatched'&&e.operationId===request.operationId&&
+    e.tabId===request.tabId&&e.sourceUrl===(handoff?request.sourceUrl:url)&&typeof e.text==='string');
+  const text=manual?.userText||(handoff?(handoff.sendReceipt||handoff.observedAcceptance).submittedText:bodies.length===1?bodies[0].text:null),userId=manual?.userId||(handoff?handoff.acceptance.messageId:receipt?.submittedUserId);
+  let selection=request.eventAt;
+  if(!text||manual&&!userId)return;
+  if(handoff) {
+    const sent=journal.events.filter(e=>e.kind==='handoff.sent'&&e.operationId===handoff.id&&e.tabId===owner&&
+      e.sourceUrl===handoff.sourceUrl&&e.targetUrl===url);
+    const grants=journal.events.filter(e=>e.kind==='send.authorized'&&e.operationId===handoff.id&&e.tabId===owner&&e.sourceUrl===request.sourceUrl);
+    if(handoff.observedAcceptance&&!handoff.sendReceipt) {
+      const accepted=handoff.observedAcceptance,seed=handoff.nativeSubmissionSeed;
+      const seeds=journal.events.filter(e=>e.kind==='handoff.native_seed'&&e.operationId===handoff.id);
+      if(sent.length!==1||grants.length!==1||bodies.length>1||bodies.some(e=>e.text!==text||e.sequence<=grants[0].sequence||e.sequence>=sent[0].sequence)||
+          accepted.requestId!==request.requestId||accepted.startedAt!==request.eventAt||
+          !['https://chatgpt.com/',url].includes(ChatGPTGoalPolicy.pageUrl(request.sourceUrl))||
+          grants[0].text!==handoff.prompt||!Number.isFinite(grants[0].recordedAt)||
+          request.eventAt<grants[0].recordedAt||request.eventAt-grants[0].recordedAt>15000||
+          grants[0].sequence>=request.sequence||request.sequence>=sent[0].sequence||
+          sent[0].sequence>=Math.min(...p.own.map(e=>e.sequence)))return;
+      if(seed!==undefined) {
+        const audit=seeds[0];
+        if(!seed||seed.operationId!==handoff.id||seed.requestedText!==handoff.prompt||seed.submittedText!==text||
+            ChatGPTGoalPolicy.pageUrl(seed.sendUrl)!==ChatGPTGoalPolicy.pageUrl(request.sourceUrl)||
+            !Number.isFinite(seed.preparedAt)||seed.preparedAt<=0||seed.preparedAt>grants[0].recordedAt||
+            seeds.length!==1||audit.tabId!==owner||audit.sourceUrl!==request.sourceUrl||audit.text!==text||
+            audit.requestedText!==handoff.prompt||audit.preparedAt!==seed.preparedAt||audit.sequence>=grants[0].sequence||grants[0].nativeText!==text)return;
+      } else if(text!==handoff.prompt||seeds.length||grants[0].nativeText!==undefined&&grants[0].nativeText!==text)return;
+    } else {
+    if(sent.length!==1||grants.length!==1||bodies.length!==1||bodies[0].text!==text||
+        ChatGPTGoalPolicy.pageUrl(handoff.sendReceipt.sendUrl)!==ChatGPTGoalPolicy.pageUrl(request.sourceUrl)||
+        !['https://chatgpt.com/',url].includes(ChatGPTGoalPolicy.pageUrl(request.sourceUrl))||
+        !Number.isFinite(grants[0].recordedAt)||!Number.isFinite(bodies[0].recordedAt)||
+        grants[0].recordedAt>handoff.sendReceipt.clickedAt||bodies[0].recordedAt<handoff.sendReceipt.clickedAt||
+        grants[0].sequence>=request.sequence||grants[0].sequence>=bodies[0].sequence||
+        request.sequence>=sent[0].sequence||bodies[0].sequence>=sent[0].sequence||
+        sent[0].sequence>=Math.min(...p.own.map(e=>e.sequence)))return;
+    selection={notBefore:grants[0].recordedAt,notAfter:bodies[0].recordedAt,userText:text,submittedText:text};
+    }
+  }
+  if(!manual&&!handoff&&receipt&&(receipt.requestId!==request.requestId||receipt.startedAt!==request.eventAt||
+      receipt.operationId!==request.operationId||ChatGPTGoalPolicy.canonical(receipt.url)!==url||!userId))return;
+  if(!manual&&!handoff&&!receipt) {
+    // Tab closure, extension reload or eviction can remove cached receipts. An already
+    // confirmed baseline still needs its unique durable grant/dispatch window.
+    const grants=journal.events.filter(e=>e.kind==='send.authorized'&&e.operationId===request.operationId&&e.tabId===request.tabId&&e.sourceUrl===url);
+    const confirmed=journal.events.filter(e=>e.kind==='goal.confirmed'&&e.operationId===request.operationId&&e.tabId===request.tabId&&
+      e.sourceUrl===url&&e.goalId===goal.id&&e.promptKey===op.baselineKey);
+    if(grants.length!==1||confirmed.length!==1||bodies.length!==1||
+        !Number.isFinite(grants[0].recordedAt)||!Number.isFinite(bodies[0].recordedAt)||
+        bodies[0].recordedAt<grants[0].recordedAt||confirmed[0].sequence<=request.sequence)return;
+    selection={notBefore:grants[0].recordedAt,notAfter:bodies[0].recordedAt,userText:text,submittedText:bodies[0].requestedText};
+  }
+  const baseline=await probe([url,true,null,selection,null,text]),timeline=baseline?.recoveryTimeline;
+  if(!baseline?.ok||baseline.url!==url||baseline.isReadOnly!==false||baseline.historicalUserBound!==true||
+      baseline.promptKey!==op.baselineKey||userId&&baseline.userId!==userId||typeof baseline.userText!=='string'||![text,bodies[0]?.requestedText].includes(baseline.userText)||
+      Math.abs(baseline.userSentAtMs-request.eventAt)>10000||!Array.isArray(timeline))return;
+  const at=timeline.findIndex(x=>x.userId===baseline.userId);if(at<0)return;
+  const later=requests.filter(e=>e.sequence>request.sequence),suffix=timeline.slice(at+1),supplements=[];
+  if(later.length!==suffix.length||new Set(later.map(e=>e.requestId)).size!==later.length)return;
+  for(let i=0;i<suffix.length;i++) {
+    const u=suffix[i],r=later[i];
+    if(r.sourceUrl!==url||r.operationId||!r.requestId||!Number.isFinite(r.eventAt)||Math.abs(r.eventAt-u.userSentAtMs)>10000||
+        i&&r.eventAt<=later[i-1].eventAt||typeof u.userText!=='string'||!u.userText.trim())return;
+    supplements.push({...u,requestId:r.requestId,startedAt:r.eventAt,tabId:r.tabId});
+  }
+  const latest=await probe([url,true]),last=timeline.at(-1);
+  if(!latest?.ok||latest.url!==url||latest.isLatest!==true||latest.isReadOnly!==false||latest.userId!==last?.userId||
+      latest.promptKey!==last.promptKey||latest.userText!==last.userText||latest.userSentAtMs!==last.userSentAtMs)return;
+  const fresh=await probe([url,true]);
+  let final;try{final=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,journal);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:goal,errorCode:error?.code});return;}
+  const q=proof(final),relevant=x=>x.events.filter(e=>e.operationId===op.id||handoff&&e.operationId===handoff.id||e.kind==='request.started');
+  if(!q||q.release!==p.release||JSON.stringify(relevant(final))!==JSON.stringify(relevant(journal))||
+      !fresh?.ok||fresh.isLatest!==true||fresh.isReadOnly!==false||fresh.userId!==latest.userId||fresh.userText!==latest.userText||
+      fresh.promptKey!==latest.promptKey||fresh.userSentAtMs!==latest.userSentAtMs||
+      JSON.stringify((await chrome.storage.local.get(key))[key])!==JSON.stringify(goal)||
+      handoff&&JSON.stringify((await chrome.storage.local.get(handoffKeyName))[handoffKeyName])!==JSON.stringify(handoff)||
+      ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url||journalFailure||ingressChanged())return;
+  if(q.release)await appendJournal({kind:'goal.unsent_release',sourceUrl:url,goalId:goal.id,operationId:op.id},{id:owner,url});
+  // A request may already be enqueued while the immutable scan/release awaits.
+  // It cannot clear Stop or authorize a replacement operation.
+  if(journalFailure||ingressChanged())return;
+  return goalController.clearStoppedPreparation({url,tabId,expectedRecord:goal,operationId:op.id,supplements,
+    latest:{userId:latest.userId,promptKey:latest.promptKey,userText:latest.userText,userSentAtMs:latest.userSentAtMs},nativeVerified:true,noGrantVerified:true,ownerClosedVerified:ownerClosed,proofStillCurrent});
+}
+async function resumeReconciledStoppedGoal(tabId,url,record) {
+  const [checked]=await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args:[url,true]});
+  const n=checked?.result,b=record.stoppedReconciliation;
+  if(!n?.ok||n.url!==url||n.isLatest!==true||n.isReadOnly!==false||n.hasError!==false||
+      n.userId!==b?.userId||n.promptKey!==b.promptKey||n.userText!==b.userText||n.userSentAtMs!==b.userSentAtMs||ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url)
+    return {ok:false,error:'Current turn changed. Goal and its saved history were kept.'};
+  const result=await goalController.control({action:'resume',url,tabId,id:record.id,verifiedResumeRecord:record});
+  if(result.ok&&n.turnStatus==='complete'&&n.generating===false&&n.assistantCompleted===true&&n.assistantPhase==='final_answer'&&n.assistantKey)
+    await goalController.completion({url,tabId,completionKey:n.promptKey+'|'+n.assistantKey,promptKey:n.promptKey,userId:n.userId,
+      response:n.goalResponse||'',rawExact:n.goalRawExact===true,nativeMarkerPending:n.goalMarkerPending===true,nativeVerified:true});
+  return {...result,tabId,url,record:await goalController.get(url)};
+}
+
 const goalAckProofs=new Map();
-async function readGoalAckProof(tabId,url,op) {
+async function readGoalAckProof(tabId,url,op,suppliedJournal=null) {
   const cached=goalAckProofs.get(op.id);
-  if(cached&&cached.tabId===tabId&&cached.url===url&&cached.text===op.text&&cached.createdAt===op.createdAt)return cached;
-  const journal=await readJournal();
+  if(!suppliedJournal&&cached&&cached.tabId===tabId&&cached.url===url&&cached.text===op.text&&cached.createdAt===op.createdAt)return cached;
+  if(suppliedJournal&&(journalFailure||!suppliedJournal.ok||suppliedJournal.storageError||
+      suppliedJournal.verification?.kind!=='goal-operation-suffix'||suppliedJournal.verification.contiguous!==true||
+      suppliedJournal.scope?.operationId!==op.id||suppliedJournal.scope.url!==url))return null;
+  const journal=suppliedJournal||await readJournal();
   const own=e=>e.operationId===op.id&&e.tabId===tabId&&e.sourceUrl===url;
   const sends=journal.events.filter(e=>own(e)&&e.kind==='send.dispatched'&&e.requestedText===op.text&&typeof e.text==='string'&&e.text);
   const requests=journal.events.filter(e=>own(e)&&e.kind==='request.started'&&typeof e.requestId==='string'&&
@@ -2222,17 +2572,20 @@ async function readGoalAckProof(tabId,url,op) {
   const sendWindow=Number.isFinite(grantAt)&&Number.isFinite(dispatchAt)&&grantAt>=op.createdAt&&
     dispatchAt>=grantAt?{notBefore:grantAt,notAfter:dispatchAt}:null;
   const proof={tabId,url,text:op.text,createdAt:op.createdAt,submittedText:sends[0].text,sendWindow,
-    request:{requestId:requests[0].requestId,startedAt:requests[0].eventAt,url,operationId:op.id}};
+    request:{requestId:requests[0].requestId,startedAt:requests[0].eventAt,url,operationId:op.id,sequence:requests[0].sequence}};
   goalAckProofs.set(op.id,proof);
   if(goalAckProofs.size>16)goalAckProofs.delete(goalAckProofs.keys().next().value);
   return proof;
 }
-async function reconcileNativeGoalAcknowledgement(tabId,url) {
+async function reconcileNativeGoalAcknowledgement(tabId,url,allowStopped=false) {
   const key='chatgpt-goal:'+url,record=(await chrome.storage.local.get(key))[key],op=record?.operation;
-  if(!['sending','clicked','blocked'].includes(record?.phase)||!op||!['intent','clicked'].includes(op.status)||
+  if(!['sending','clicked','blocked','stopped'].includes(record?.phase)||!op||!['intent','clicked'].includes(op.status)||
       record.pauseRequested||record.stopRequested||record.manualOverride||record.manualPending)return;
+  const stopped=record.phase==='stopped',parked=stopped||record.phase==='blocked';
+  if(stopped&&!allowStopped)return;
+  if(stopped&&typeof reconcileStoppedGoalPreparation==='function') {const cleared=await reconcileStoppedGoalPreparation(tabId,url);if(cleared?.ok)return cleared;}
   let currentChecked=false;
-  if(op.tabId===tabId) {
+  if(!stopped&&op.tabId===tabId) {
     const request=await latestRequestReceipt(tabId);
     if(request?.operationId===op.id&&request.requestId&&Number.isFinite(request.startedAt)) {
       currentChecked=true;
@@ -2242,9 +2595,20 @@ async function reconcileNativeGoalAcknowledgement(tabId,url) {
       if(record.phase!=='blocked')return;
     }
   }
-  const proof=await readGoalAckProof(op.tabId,url,op);
+  let stoppedJournal=null,stoppedIngress=[],stoppedProof=null;
+  const stoppedIngressChanged=()=>stoppedIngress.some(snapshot=>journalIngressChanged(snapshot,snapshot.tabId,url));
+  if(parked) {
+    if(journalFailure)return;
+    stoppedIngress=[...new Set([op.tabId,tabId])].map(id=>journalIngressSnapshot(id,url));
+    stoppedProof=goalRecoveryProof(stoppedIngress,url);
+    const writer=journalQueue;await writer.catch(()=>{});
+    if(journalFailure||stoppedIngressChanged())return;
+    try{stoppedJournal=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,{url,goalId:record.id,operationId:op.id,tabIds:[op.tabId,tabId]});}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:record,errorCode:error?.code});return;}
+    if(journalFailure||stoppedIngressChanged())return;
+  }
+  const proof=await readGoalAckProof(op.tabId,url,op,stoppedJournal);
   if(!proof)return;
-  if(op.tabId===tabId&&!currentChecked) {
+  if(!stopped&&op.tabId===tabId&&!currentChecked) {
     const result=await confirmNativeGoalSend({url,tabId,id:record.id,operationId:op.id,
       requestId:proof.request.requestId,startedAt:proof.request.startedAt});
     if(result?.ok)return result;
@@ -2252,14 +2616,15 @@ async function reconcileNativeGoalAcknowledgement(tabId,url) {
   // Historical recovery is only needed once an uncertain operation is parked.
   // While a send is in flight, use the normal exact-request/native-turn ACK
   // above as soon as it is observable instead of waiting for the timeout.
-  if(record.phase!=='blocked')return;
+  if(!['blocked','stopped'].includes(record.phase))return;
   if(!proof.sendWindow)return;
   // A later manual send or a reopened tab does not erase a server-accepted
   // operation. Prove the historical turn and every later sent message first.
   const probe=async args=>(await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args}))[0]?.result;
   const historical=await probe([url,true,null,{...proof.sendWindow,userText:op.text,submittedText:proof.submittedText}]);
   const timeline=historical?.recoveryTimeline;
-  if(!historical?.ok||historical.url!==url||historical.nativeConversationId!==new URL(url).pathname.split('/').at(-1)||historical.isReadOnly!==false||
+  if(!historical?.ok||historical.url!==url||!(historical.nativeConversationId===new URL(url).pathname.split('/').at(-1)||
+        /^local-chatgpt:[a-z0-9-]+$/.test(historical.nativeConversationId||'')&&historical.historicalUserBound===true)||historical.isReadOnly!==false||
       !historical.userId||historical.promptKey===op.baselineKey||
       ![op.text,proof.submittedText].includes(historical.userText)||!Array.isArray(timeline))return;
   const index=timeline.findIndex(u=>u.userId===historical.userId);
@@ -2267,12 +2632,15 @@ async function reconcileNativeGoalAcknowledgement(tabId,url) {
   const latest=await probe([url,true]);
   if(!latest?.ok||latest.url!==url||latest.nativeConversationId!==historical.nativeConversationId||latest.isLatest!==true||latest.isReadOnly!==false||
       timeline.at(-1)?.userId!==latest.userId||timeline.at(-1)?.promptKey!==latest.promptKey)return;
-  const journal=await readJournal();
-  const later=journal.events.filter(e=>e.kind==='request.started'&&e.sourceUrl===url&&e.eventAt>proof.request.startedAt);
+  let journal;
+  if(parked){try{journal=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,stoppedJournal);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:record,errorCode:error?.code});return;}}
+  else journal=await readJournal();
+  const later=journal.events.filter(e=>e.kind==='request.started'&&(parked?
+    e.sequence>proof.request.sequence:e.sourceUrl===url&&e.eventAt>proof.request.startedAt));
   const suffix=timeline.slice(index+1),supplements=[];
   if(later.length!==suffix.length)return;
   for(let i=0;i<suffix.length;i++) {
-    const u=suffix[i],matches=later.filter(e=>!e.operationId&&typeof e.requestId==='string'&&e.requestId&&
+    const u=suffix[i],matches=later.filter(e=>(!parked||e.sourceUrl===url)&&!e.operationId&&typeof e.requestId==='string'&&e.requestId&&
       Number.isFinite(e.eventAt)&&Number.isFinite(u.userSentAtMs)&&Math.abs(e.eventAt-u.userSentAtMs)<=10000);
     if(matches.length!==1||later.filter(e=>e.requestId===matches[0].requestId).length!==1)return;
     const request=matches[0];
@@ -2282,8 +2650,17 @@ async function reconcileNativeGoalAcknowledgement(tabId,url) {
   const fresh=await probe([url,true]);
   if(!fresh?.ok||fresh.userId!==latest.userId||fresh.promptKey!==latest.promptKey||fresh.userText!==latest.userText||
       fresh.userSentAtMs!==latest.userSentAtMs||ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url)return;
+  if(parked) {
+    let final;try{final=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,journal);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:record,errorCode:error?.code});return;}
+    const relevant=value=>value.events.filter(e=>e.operationId===op.id||e.kind==='request.started');
+    if(JSON.stringify(relevant(final))!==JSON.stringify(relevant(journal))||
+        JSON.stringify(await readGoalAckProof(op.tabId,url,op,final))!==JSON.stringify(proof)||
+        journalFailure||stoppedIngressChanged())return;
+  }
   const result=await goalController.recoverAcknowledgement({url,tabId,expectedRecord:record,operationId:op.id,
-    promptKey:historical.promptKey,userId:historical.userId,supplements,nativeVerified:true});
+    promptKey:historical.promptKey,userId:historical.userId,supplements,nativeVerified:true,
+    latest:{userId:fresh.userId,promptKey:fresh.promptKey,userText:fresh.userText,userSentAtMs:fresh.userSentAtMs},
+    ...(parked?{proofStillCurrent:stoppedProof}: {})});
   if(result?.ok&&fresh.turnStatus==='complete'&&fresh.generating===false&&!fresh.hasError&&fresh.assistantCompleted===true&&
       fresh.assistantPhase==='final_answer'&&fresh.assistantKey)
     await goalController.completion({url,tabId,completionKey:fresh.promptKey+'|'+fresh.assistantKey,promptKey:fresh.promptKey,
@@ -2297,7 +2674,32 @@ async function reconcileNativeGoalAcknowledgement(tabId,url) {
 async function reconcileQueuedGoalResume(tabId,url) {
   const pending=()=>({ok:true,pending:true,canRetry:true});
   let goal=await goalController.get(url);
-  if(!goal?.resumeRequested||goal.phase!=='blocked'||goal.operation||goal.stopRequested||goal.pauseRequested||goal.manualOverride)return null;
+  if(!goal?.resumeRequested||goal.stopRequested||goal.pauseRequested||goal.manualOverride)return null;
+  if(Date.now()>=goal.deadlineAt||goal.continuations>=goal.maxContinuations) {
+    if(goal.phase==='blocked'&&Date.now()>=goal.deadlineAt)await goalController.expireQueuedResume({url,tabId});
+    return {ok:true,pending:false,canRetry:false};
+  }
+  // Explicit Resume is observation authority only. Resolve the saved operation
+  // through the same no-grant/native-ACK proofs before considering a new send.
+  if(goal.phase==='blocked'&&goal.operation) {
+    if(goal.manualPending||(goal.manualPendingQueue||[]).length)return pending();
+    const id=goal.id;
+    const cleared=await reconcileStoppedGoalPreparation(tabId,url,goal);
+    // Clearing retires the old Resume flag. Only this successful proof can
+    // carry that authorization forward, using the exact saved record for CAS.
+    // A concurrent Stop changes the record and invalidates this resume.
+    if(cleared?.ok&&cleared.record?.id===id&&cleared.record.stoppedReconciliation?.operationId===goal.operation.id)
+      return resumeReconciledStoppedGoal(tabId,url,cleared.record);
+    let current=await goalController.get(url);
+    if(current?.id!==id||!current.resumeRequested||current.stopRequested||current.pauseRequested)return null;
+    await reconcileNativeGoalAcknowledgement(tabId,url);
+    current=await goalController.get(url);
+    if(current?.id!==id||current.stopRequested||current.pauseRequested)return null;
+    return !current.resumeRequested||current.phase==='waiting'&&!current.operation?{ok:true,pending:false}:pending();
+  }
+  if(goal.phase==='stopped'&&!goal.operation&&goal.stoppedReconciliation)
+    return resumeReconciledStoppedGoal(tabId,url,goal);
+  if(goal.phase!=='blocked'||goal.operation)return null;
   if(goal.manualPending) {
     await bindNativeManualSupplement(tabId,url).catch(()=>({ok:false,pending:true}));
     goal=await goalController.get(url);
@@ -2409,14 +2811,95 @@ async function reconcileQueuedGoalResume(tabId,url) {
     response:n.goalResponse||'',rawExact:n.goalRawExact===true,nativeMarkerPending:n.goalMarkerPending===true,nativeVerified:true,verifiedQueuedResumeFence:queuedResumeFence});
   return completed.pendingMarker?pending():completed;
 }
+// Resume only the existing durable handoff state machine. This never replays
+// navigation or sends a payload; a late native acknowledgement may still bind
+// the original Goal after the content script stopped observing the transfer.
+async function reconcileHandoffGoalTransfer(tabId,url) {
+  const current=(await chrome.storage.local.get(handoffKey(tabId)))[handoffKey(tabId)];
+  if(!current?.id||!['sending','awaiting-confirmation','sent'].includes(current.stage)||
+      current.sourceUrl===url||!ChatGPTGoalPolicy.canonical(url))return null;
+  const known=ChatGPTGoalPolicy.canonical(current.targetUrl);
+  if(known&&known!==url)return null;
+  const loaded=await handleHandoffMessage({type:'CHATGPT_HANDOFF_GET'},tabId);
+  if(loaded?.record?.id!==current.id)return null;
+  if(['sending','awaiting-confirmation'].includes(loaded.record.stage))
+    await handleHandoffMessage({type:'CHATGPT_HANDOFF_RECONCILE',id:current.id},tabId);
+  return goalController.get(url);
+}
+
+async function reconcileHandoffManuals(tabId,url,goal,handoff) {
+  if(typeof ChatGPTHandoffAcceptanceProof==='undefined'||goal.phase!=='waiting'||!goal.handoffPending||
+      goal.operation||goal.manualPending||(goal.manualPendingQueue||[]).length||goal.manualOverride||
+      goal.pauseRequested||goal.stopRequested||Date.now()>=goal.deadlineAt)return null;
+  const text=handoff.sendReceipt?.submittedText||handoff.observedAcceptance?.submittedText;
+  if(!text||handoff.stage!=='sent'||handoff.id!==goal.handoffId||handoff.targetUrl!==url||
+      handoff.acceptance?.messageId!==goal.handoffAcceptedUserId)return null;
+  const proofStillCurrent=goalRecoveryProof([journalIngressSnapshot(tabId,url)],url);
+  if(!proofStillCurrent())return null;
+  const journal=await ChatGPTHandoffAcceptanceProof.readOperation(chrome.storage.local,handoff,tabId);
+  if(!journal||!proofStillCurrent())return null;
+  const requests=journal.events.filter(e=>e.kind==='request.started');
+  const accepted=handoff.observedAcceptance;
+  const first=requests.filter(e=>e.tabId===tabId&&e.operationId===handoff.id&&e.requestId&&Number.isFinite(e.eventAt)&&
+    (accepted?.kind==='request-native'?e.requestId===accepted.requestId&&e.eventAt===accepted.startedAt:
+      Number.isFinite(handoff.sendReceipt?.clickedAt)&&Math.abs(e.eventAt-handoff.sendReceipt.clickedAt)<=10000));
+  if(first.length!==1)return null;
+  const probe=async selection=>(await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,
+    args:selection?[url,true,null,selection,null,text]:[url,true]}))[0]?.result;
+  const baseline=await probe(first[0].eventAt),timeline=baseline?.recoveryTimeline;
+  if(!baseline?.ok||baseline.url!==url||baseline.isReadOnly!==false||baseline.historicalUserBound!==true||
+      baseline.userId!==goal.handoffAcceptedUserId||baseline.userText!==text||
+      Math.abs(baseline.userSentAtMs-first[0].eventAt)>10000||
+      !baseline.firstTurnMessageIds?.includes(baseline.userId)||!Array.isArray(timeline))return null;
+  const at=timeline.findIndex(u=>u.userId===baseline.userId),suffix=at>=0?timeline.slice(at+1):[];
+  const later=requests.filter(e=>e.sequence>first[0].sequence);
+  if(!suffix.length||suffix.length>100||later.length!==suffix.length||
+      timeline.filter(u=>u.userId===baseline.userId).length!==1||new Set(suffix.map(u=>u.userId)).size!==suffix.length||
+      new Set(later.map(e=>e.requestId)).size!==later.length)return null;
+  const supplements=[];
+  for(let i=0;i<suffix.length;i++) {
+    const user=suffix[i],request=later[i];
+    if(request.tabId!==tabId||request.sourceUrl!==url||request.operationId||!request.requestId||
+        !Number.isFinite(request.eventAt)||Math.abs(request.eventAt-user.userSentAtMs)>10000||
+        i&&request.eventAt<=later[i-1].eventAt||typeof user.userText!=='string'||!user.userText.trim())return null;
+    supplements.push({...user,tabId,requestId:request.requestId,startedAt:request.eventAt,text:user.userText});
+  }
+  const latest=await probe(),last=supplements.at(-1),request=later.at(-1),receipt=await readRequestReceipt(tabId,{requestId:request.requestId,startedAt:request.eventAt});
+  const matches=n=>n?.ok===true&&n.url===url&&n.isLatest===true&&n.isReadOnly===false&&
+    n.userId===last.userId&&n.promptKey===last.promptKey&&n.userText===last.userText&&n.userSentAtMs===last.userSentAtMs;
+  const currentReceipt=await latestRequestReceipt(tabId);
+  if(!matches(latest)||receipt?.submittedUserId!==latest.userId||receipt.operationId||
+      currentReceipt?.requestId!==request.requestId||currentReceipt.startedAt!==request.eventAt)return null;
+  const fresh=await probe(),values=await chrome.storage.local.get(['chatgpt-goal:'+url,handoffKey(tabId)]);
+  const tail=await ChatGPTHandoffAcceptanceProof.readOperation(chrome.storage.local,handoff,tabId);
+  if(!matches(fresh)||!ChatGPTHandoffAcceptanceProof.sameOperation(journal,tail)||
+      JSON.stringify(values['chatgpt-goal:'+url])!==JSON.stringify(goal)||
+      JSON.stringify(values[handoffKey(tabId)])!==JSON.stringify(handoff)||
+      JSON.stringify(await readRequestReceipt(tabId,{requestId:request.requestId,startedAt:request.eventAt}))!==JSON.stringify(receipt)||
+      JSON.stringify(await latestRequestReceipt(tabId))!==JSON.stringify(currentReceipt)||
+      ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url||!proofStillCurrent())return null;
+  const result=await goalController.adoptObservedManuals({url,tabId,expectedRecord:goal,supplements,
+    latest:{userId:last.userId,promptKey:last.promptKey,userText:last.userText,userSentAtMs:last.userSentAtMs},
+    handoffBinding:{id:handoff.id,acceptedUserId:goal.handoffAcceptedUserId},nativeVerified:true,proofStillCurrent,
+    queuedResumeFence:{requestId:request.requestId,startedAt:request.eventAt,userId:last.userId,requestSequence:request.sequence}});
+  if(result?.ok)return reconcileWaitingGoalAnswer(tabId,url);
+  return result;
+}
+
 async function reconcileAcceptedHandoffGoal(tabId,url) {
   const key='chatgpt-goal:'+url,values=await chrome.storage.local.get([key,handoffKey(tabId)]);
   const goal=values[key],handoff=values[handoffKey(tabId)];
-  if(goal?.phase!=='waiting'||goal.operation||goal.handoffPending!==true||handoff?.stage!=='sent'||
+  const proofStillCurrent=goalRecoveryProof([journalIngressSnapshot(tabId,url)],url);
+  if(!['waiting','paused'].includes(goal?.phase)||goal.operation||goal.handoffPending!==true||handoff?.stage!=='sent'||
       goal.handoffId!==handoff.id||handoff.targetUrl!==url||!goal.handoffAcceptedUserId||
-      handoff.acceptance?.messageId!==goal.handoffAcceptedUserId||!handoff.sendReceipt?.submittedText)return;
+      handoff.acceptance?.messageId!==goal.handoffAcceptedUserId||!(handoff.sendReceipt?.submittedText||handoff.observedAcceptance?.submittedText))return;
   const [checked]=await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args:[url,true]});
   const native=checked?.result;
+  if(native?.ok&&native.url===url&&native.isLatest===true&&native.isReadOnly===false&&
+      native.userId&&native.userId!==goal.handoffAcceptedUserId) {
+    const followed=await reconcileHandoffManuals(tabId,url,goal,handoff);
+    if(followed?.ok)return followed;
+  }
   if(!native?.ok||native.url!==url||native.isLatest!==true||native.isReadOnly!==false||native.generating!==false||
       native.turnStatus!=='complete'||native.hasError||native.assistantCompleted!==true||native.assistantPhase!=='final_answer'||
       !native.assistantKey||!native.userId)return;
@@ -2459,12 +2942,15 @@ async function reconcileAcceptedHandoffGoal(tabId,url) {
     if(!bound?.ok)return;
     return reconcileWaitingGoalAnswer(tabId,url);
   }
-  if(native.userText!==handoff.sendReceipt.submittedText)return;
+  if(native.userText!==(handoff.sendReceipt?.submittedText||handoff.observedAcceptance?.submittedText))return;
+  const [again]=await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args:[url,true]});
   const current=await chrome.storage.local.get([key,handoffKey(tabId)]);
-  if(JSON.stringify(current[key])!==JSON.stringify(goal)||JSON.stringify(current[handoffKey(tabId)])!==JSON.stringify(handoff)||
-      ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url)return;
+  if(JSON.stringify(again?.result)!==JSON.stringify(native)||!proofStillCurrent()||
+      JSON.stringify(current[key])!==JSON.stringify(goal)||JSON.stringify(current[handoffKey(tabId)])!==JSON.stringify(handoff)||
+      ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url||!proofStillCurrent())return;
   return goalController.completion({url,tabId,completionKey:native.promptKey+'|'+native.assistantKey,
     promptKey:native.promptKey,userId:native.userId,response:native.goalResponse||'',
+    handoffBinding:{id:handoff.id,acceptedUserId:goal.handoffAcceptedUserId},proofStillCurrent,
     rawExact:native.goalRawExact===true,nativeMarkerPending:native.goalMarkerPending===true,nativeVerified:true});
 }
 async function reconcileWaitingGoalAnswer(tabId,url) {
@@ -2497,7 +2983,9 @@ async function reconcileWaitingGoalAnswer(tabId,url) {
           const row=values[keys[i]],sequence=start+i;
           if(!row||row.sequence!==sequence||row.previousWriteError)return null;
           if(sequence===fence.requestSequence) {
-            if(row.kind!=='request.started'||row.tabId!==tabId||row.sourceUrl!==url||
+            const source=ChatGPTGoalPolicy.canonical(row.sourceUrl),observed=ChatGPTGoalPolicy.canonical(row.observedTabUrl);
+            const boundSource=source===url||!source&&(!row.sourceUrl||row.sourceUrl==='https://chatgpt.com/')&&observed===url;
+            if(row.kind!=='request.started'||row.tabId!==tabId||!boundSource||
                 row.requestId!==fence.requestId||row.eventAt!==fence.startedAt)return null;
           } else if(row.kind==='request.started') {
             const source=ChatGPTGoalPolicy.canonical(row.sourceUrl),observed=ChatGPTGoalPolicy.canonical(row.observedTabUrl);
@@ -2580,22 +3068,35 @@ async function reconcileCompletedSourceHandoff(tabId,url) {
 
 async function reconcileGoalPreparation(tabId,url) {
   const key='chatgpt-goal:'+url,goal=(await chrome.storage.local.get(key))[key],op=goal?.operation;
-  if(goal?.phase!=='blocked'||!['reserved','intent'].includes(op?.status)||op.tabId!==tabId||goal.pauseRequested||goal.stopRequested)return;
-  const meta=(await chrome.storage.local.get(JOURNAL_META))[JOURNAL_META];
+  if(goal?.phase!=='blocked'||!['reserved','intent'].includes(op?.status)||op.tabId!==tabId||goal.pauseRequested||goal.stopRequested||journalFailure)return;
+  const ingress=journalIngressSnapshot(tabId,url);
+  const proofStillCurrent=goalRecoveryProof([ingress],url),ingressChanged=()=>!proofStillCurrent();
+  const scope={url,goalId:goal.id,operationId:op.id,tabIds:[tabId]};
   const ownGrant=entry=>entry?.kind==='goal.send_intent'&&entry.operationId===op.id&&
     entry.goalId===goal.id&&entry.chatUrl===url&&entry.consumed!==true;
   const foreignGrant=m=>Object.entries(m.active||{}).some(([owner,a])=>
     (a.operationId===op.id||a.chatUrl===url)&&!(Number(owner)===tabId&&ownGrant(a)));
-  if(!meta||meta.active?.[tabId]&&!ownGrant(meta.active[tabId])||foreignGrant(meta))return;
-  // intent is persisted before journal admission. A positively failed
-  // pre-admission write is recoverable only with a complete, gap-free journal.
-  const noGrant=async()=>{
-    const j=await readJournal();
-    if(!j.ok||j.storageError||j.events.length!==j.meta?.sequence||
-        j.events.some((e,i)=>e.sequence!==i+1))return false;
-    const own=j.events.filter(e=>e.operationId===op.id);
-    const intents=own.filter(e=>e.kind==='goal.send_intent');
-    let restartBeforeGrant=false;
+  let restartBeforeGrant=false;
+  // Only the verified operation suffix is retained; a missing best-effort
+  // dispatch-failure audit cannot substitute for the no-grant proof.
+  const proof=j=>{
+    if(journalFailure||!j?.ok||j.storageError||j.verification?.kind!=='goal-operation-suffix'||j.verification.contiguous!==true||
+        j.meta.active?.[tabId]&&!ownGrant(j.meta.active[tabId])||foreignGrant(j.meta))return false;
+    const own=j.events.filter(e=>e.operationId===op.id),intents=own.filter(e=>e.kind==='goal.send_intent');
+    const releases=own.filter(e=>e.kind==='goal.unsent_release');
+    const released=intents.length===1&&releases.length===1&&!j.meta.active?.[tabId]&&
+      releases[0].goalId===goal.id&&releases[0].tabId===tabId&&releases[0].sourceUrl===url&&
+      releases[0].sequence>intents[0].sequence&&!foreignGrant(j.meta);
+    const releaseSafe=!intents.length&&!releases.length||intents.length===1&&!releases.length&&ownGrant(j.meta.active?.[tabId])&&
+      (restartBeforeGrant||own.some(e=>e.kind==='draft.not_clicked'&&e.sequence>intents[0].sequence))||released;
+    return releaseSafe&&own.some(e=>e.kind==='goal.blocked')&&
+      !own.some(e=>['send.authorized','send.dispatched','request.started'].includes(e.kind))&&
+      !j.events.some(e=>e.kind==='request.started'&&(e.tabId===tabId||e.sourceUrl===url||e.observedTabUrl===url||
+        !ChatGPTGoalPolicy.canonical(e.sourceUrl)&&!ChatGPTGoalPolicy.canonical(e.observedTabUrl)));
+  };
+  const noGrant=async j=>{
+    const own=j.events.filter(e=>e.operationId===op.id),intents=own.filter(e=>e.kind==='goal.send_intent');
+    restartBeforeGrant=false;
     if(intents.length===1&&ownGrant(j.meta.active?.[tabId])&&op.status==='intent'&&
         goal.reason==='Неподтверждённая отправка пережила перезапуск; автоматический повтор запрещён'&&
         op.baselineKey&&op.baselineKey===goal.expectedPromptKey&&
@@ -2612,28 +3113,25 @@ async function reconcileGoalPreparation(tabId,url) {
         !!n.userId&&n.turnStatus==='complete'&&n.generating===false&&n.hasError===false&&
         n.assistantCompleted===true&&n.assistantPhase==='final_answer'&&editor[0]?.result?.ok===true;
     }
-    const releases=own.filter(e=>e.kind==='goal.unsent_release');
-    const released=intents.length===1&&releases.length===1&&!j.meta.active?.[tabId]&&
-      releases[0].goalId===goal.id&&releases[0].tabId===tabId&&releases[0].sourceUrl===url&&
-      releases[0].sequence>intents[0].sequence&&!foreignGrant(j.meta);
-    const releaseSafe=!intents.length&&!releases.length||intents.length===1&&!releases.length&&ownGrant(j.meta.active?.[tabId])&&
-      (restartBeforeGrant||own.some(e=>e.kind==='draft.not_clicked'&&e.sequence>intents[0].sequence))||released;
-    return releaseSafe&&own.some(e=>e.kind==='goal.blocked')&&(restartBeforeGrant||released||own.some(e=>e.kind==='goal.dispatch_failed'))&&
-      !own.some(e=>['send.authorized','send.dispatched','request.started'].includes(e.kind))&&
-      !j.events.some(e=>e.kind==='request.started'&&e.sourceUrl===url&&e.eventAt>=op.createdAt);
+    return proof(j);
   };
-  if(!await noGrant())return;
+  const writer=journalQueue;await writer.catch(()=>{});
+  if(journalFailure||ingressChanged())return;
+  let journal;try{journal=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,scope);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:goal,errorCode:error?.code});return;}
+  if(!await noGrant(journal)||ingressChanged())return;
   const ready=await chrome.tabs.sendMessage(tabId,{type:'CHATGPT_GOAL_READINESS',url});
   if(!ready?.ok||ready.idle!==true||ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url)return;
-  const current=(await chrome.storage.local.get(key))[key];
-  const freshMeta=(await chrome.storage.local.get(JOURNAL_META))[JOURNAL_META];
-  if(JSON.stringify(current)!==JSON.stringify(goal)||!freshMeta||
-      freshMeta.active?.[tabId]&&!ownGrant(freshMeta.active[tabId])||foreignGrant(freshMeta))return;
-  if(!await noGrant())return;
-  if(ownGrant(freshMeta.active?.[tabId])) {
+  let refreshed;try{refreshed=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,journal);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:goal,errorCode:error?.code});return;}
+  if(!await noGrant(refreshed))return;
+  let final;try{final=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,refreshed);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:goal,errorCode:error?.code});return;}
+  if(!proof(final)||JSON.stringify((await chrome.storage.local.get(key))[key])!==JSON.stringify(goal)||
+      ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url||journalFailure||ingressChanged())return;
+  if(ownGrant(final.meta.active?.[tabId])) {
     await appendJournal({kind:'goal.unsent_release',sourceUrl:url,goalId:goal.id,operationId:op.id}, {id:tabId,url});
   }
-  return goalController.retryPreparation({url,tabId,id:goal.id,operationId:op.id,noGrantVerified:op.status==='intent'});
+  if(journalFailure||ingressChanged())return;
+  return goalController.retryPreparation({url,tabId,id:goal.id,operationId:op.id,noGrantVerified:op.status==='intent',
+    proofStillCurrent});
 }
 async function confirmNativeGoalSend({url,tabId,id,operationId,requestId,startedAt}) {
   const key='chatgpt-goal:'+url,record=(await chrome.storage.local.get(key))[key],op=record?.operation;
@@ -2683,6 +3181,176 @@ async function confirmNativeGoalSend({url,tabId,id,operationId,requestId,started
     await goalController.completion({url,tabId,completionKey:native.promptKey+'|'+native.assistantKey,
       promptKey:native.promptKey,userId:native.userId,response:native.goalResponse||'',
       rawExact:native.goalRawExact===true,nativeMarkerPending:native.goalMarkerPending===true,nativeVerified:true});
+  return result;
+}
+
+// Process native submissions in ingress order so a slow first observation
+// cannot lose an earlier clarification to a newer volatile request receipt.
+const goalRequestObservations=new Map();
+function observeSubmittedGoalRequest(tabId,observedRequest,request,submission,handoffSubmission) {
+  const previous=goalRequestObservations.get(tabId)||Promise.resolve();
+  const work=previous.catch(()=>{}).then(async()=>{
+    const event=await observedRequest;
+    if(event.operationId) {
+      request.operationId=event.operationId;
+      await bindRequestOperationReceipt(tabId,request.requestId,request.startedAt,event.operationId);
+      const transfer=(await chrome.storage.local.get(handoffKey(tabId)))[handoffKey(tabId)];
+      const posted=handoffSubmission===undefined?submission:handoffSubmission;
+      if(transfer?.id===event.operationId&&posted?.userId&&
+          posted.userText===(transfer.nativeSubmissionSeed?.submittedText||transfer.prompt)&&
+          request.requestId===event.requestId&&request.startedAt===event.eventAt)
+        await handleHandoffMessage({type:'HANDOFF_REQUEST_WITNESS',id:transfer.id,submittedText:posted.userText,
+          witness:{tabId,operationId:transfer.id,requestId:request.requestId,startedAt:request.startedAt,
+            submittedUserId:posted.userId,submittedText:posted.userText,url:event.sourceUrl,exactPrompt:true}},tabId);
+    } else {
+      const pending=await goalController.composerGet({tabId:tabId});
+      if(pending?.phase==='intent'&&pending.request&&pending.request.requestId!==request.requestId)
+        await goalController.composerFollowup({tabId:tabId,requestId:request.requestId,startedAt:request.startedAt,url:event.sourceUrl,submission:submission});
+      else if(['armed','intent'].includes(pending?.phase))await goalController.composerRequest({tabId:tabId,armId:pending.id,
+        requestId:request.requestId,startedAt:request.startedAt,url:event.sourceUrl,submission:submission});
+      else if(pending?.phase==='bound'&&typeof goalController.composerObserveBlockedRequest==='function')await goalController.composerObserveBlockedRequest({tabId:tabId,
+        requestId:request.requestId,startedAt:request.startedAt,url:event.sourceUrl,submission:submission});
+    }
+    if(!event.operationId)await stageObservedGoalFollowup(tabId,event,request,submission);
+  });
+  goalRequestObservations.set(tabId,work);
+  return work.finally(()=>{if(goalRequestObservations.get(tabId)===work)goalRequestObservations.delete(tabId);});
+}
+
+// Submitted-body evidence survives a missed UI click. It can stage an update
+// to an existing Goal only; the normal native binding still gates completion.
+async function reconcileUnstagedGoalFollowups(tabId,url) {
+  const observed=await goalController.get(url),key='chatgpt-goal:'+url;
+  const goal=(await chrome.storage.local.get(key))[key],op=goal?.operation,baseline=goal?.lastConfirmedOperation;
+  if(!observed||observed.id!==goal?.id)return;
+  const blocked=goal?.phase==='blocked'&&op?.status==='reserved'&&op.tabId===tabId;
+  if(!goal||!(goal.phase==='waiting'&&!op||blocked)||goal.manualPending||goal.manualOverride||
+      goal.stopRequested||goal.pauseRequested||goal.handoffPending||!goal.expectedPromptKey||
+      !baseline?.id||!Number.isInteger(baseline.tabId)||Date.now()>=goal.deadlineAt||journalFailure)return;
+  const receipt=await latestRequestReceipt(tabId),receiptSignature=JSON.stringify(receipt);
+  if(!receipt?.requestId||receipt.operationId||!receipt.submittedUserId||!Number.isFinite(receipt.startedAt)||
+      receipt.url&&ChatGPTGoalPolicy.canonical(receipt.url)!==url)return;
+  const owners=new Set([tabId,baseline.tabId,...(blocked?[op.tabId]:[])]);
+  const ingress=journalIngressSnapshot(tabId,url);
+  const proofStillCurrent=goalRecoveryProof([ingress],url,owners);
+  const writer=journalQueue;await writer.catch(()=>{});
+  if(!proofStillCurrent())return;
+  const scope={url,goalId:goal.id,operationId:blocked?op.id:baseline.id,
+    ...(blocked?{baselineOperationId:baseline.id}:{}),tabIds:[...owners]};
+  let journal;try{journal=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,scope);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:goal,errorCode:error?.code});return;}
+  const noGrant=j=>{
+    if(Object.entries(j.meta.active||{}).some(([owner,a])=>owners.has(Number(owner))||
+        a.operationId===baseline.id||blocked&&a.operationId===op.id||a.chatUrl===url||a.sourceUrl===url))return false;
+    if(!blocked)return true;
+    const own=j.events.filter(e=>e.operationId===op.id);
+    return own.some(e=>e.kind==='goal.blocked')&&
+      !own.some(e=>e.tabId!==op.tabId||e.sourceUrl!==url||e.goalId&&e.goalId!==goal.id||
+        ['goal.send_intent','send.authorized','send.dispatched','request.started','goal.clicked','goal.confirmed'].includes(e.kind))&&
+      !Object.entries(j.meta.active||{}).some(([owner,a])=>Number(owner)===tabId||
+        a.operationId===op.id||a.chatUrl===url||a.sourceUrl===url);
+  };
+  if(!noGrant(journal)||!proofStillCurrent())return;
+  const own=journal.events.filter(e=>e.operationId===baseline.id&&e.tabId===baseline.tabId&&e.sourceUrl===url);
+  const grants=own.filter(e=>e.kind==='send.authorized'),sends=own.filter(e=>e.kind==='send.dispatched'),
+    requests=own.filter(e=>e.kind==='request.started'),confirmed=own.filter(e=>e.kind==='goal.confirmed'&&e.goalId===goal.id);
+  if(grants.length!==1||sends.length!==1||requests.length!==1||confirmed.length!==1||
+      typeof sends[0].text!=='string'||!sends[0].text||!requests[0].requestId||!Number.isFinite(requests[0].eventAt)||
+      !Number.isFinite(grants[0].recordedAt)||!Number.isFinite(sends[0].recordedAt)||sends[0].recordedAt<grants[0].recordedAt||
+      !(grants[0].sequence<sends[0].sequence&&grants[0].sequence<requests[0].sequence&&
+        sends[0].sequence<confirmed[0].sequence&&requests[0].sequence<confirmed[0].sequence)||
+      !(confirmed[0].promptKey===goal.expectedPromptKey||goal.confirmedPromptBinding?.operationId===baseline.id||
+        goal.manualSupplementBinding?.promptKey===goal.expectedPromptKey))return;
+  const probe=async args=>(await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args}))[0]?.result;
+  const baselineReceipt=await readRequestReceipt(baseline.tabId,{requestId:requests[0].requestId,startedAt:requests[0].eventAt});
+  if(baselineReceipt&&(baselineReceipt.requestId!==requests[0].requestId||baselineReceipt.startedAt!==requests[0].eventAt||
+      baselineReceipt.operationId!==baseline.id||!baselineReceipt.submittedUserId||
+      baselineReceipt.url&&ChatGPTGoalPolicy.canonical(baselineReceipt.url)!==url))return;
+  let historical=baselineReceipt?await probe([url,true,null,baselineReceipt.startedAt,null,sends[0].text]):null;
+  if(!historical?.ok)historical=await probe([url,true,null,{notBefore:grants[0].recordedAt,notAfter:sends[0].recordedAt,
+    userText:sends[0].text,submittedText:sends[0].requestedText},null,sends[0].text]);
+  if(!historical?.ok&&['historical-user-not-rendered','historical-user-ambiguous'].includes(historical?.reason)) {
+    // This operation is already durably confirmed, never an unknown send ACK.
+    // Bind the mounted current user before reading a virtualized prior baseline.
+    const current=await probe([url,true]);
+    if(!current?.ok||current.url!==url||current.isLatest!==true||current.isReadOnly!==false||
+        current.userId!==receipt.submittedUserId||typeof current.userText!=='string'||!current.userText.trim()||
+        !Number.isFinite(current.userSentAtMs)||Math.abs(current.userSentAtMs-receipt.startedAt)>10000)return;
+    const bound=await probe([url,true,null,receipt.startedAt,null,current.userText]);
+    if(!bound?.ok||bound.url!==url||bound.isLatest!==true||bound.isReadOnly!==false||bound.historicalUserBound!==true||
+        bound.nativeConversationId!==current.nativeConversationId||bound.userId!==current.userId||
+        bound.promptKey!==current.promptKey||bound.userText!==current.userText||bound.userSentAtMs!==current.userSentAtMs||
+        !Array.isArray(bound.recoveryTimeline))return;
+    const candidates=bound.recoveryTimeline.filter(user=>[sends[0].text,sends[0].requestedText].includes(user.userText)&&
+      Number.isFinite(user.userSentAtMs)&&Math.abs(user.userSentAtMs-requests[0].eventAt)<=10000&&
+      (!baselineReceipt||user.userId===baselineReceipt.submittedUserId));
+    if(candidates.length!==1)return;
+    historical={...bound,...candidates[0]};
+  }
+  const timeline=historical?.recoveryTimeline;
+  if(!historical?.ok||historical.url!==url||historical.historicalUserBound!==true||historical.isReadOnly!==false||
+      !(historical.nativeConversationId===new URL(url).pathname.split('/').at(-1)||
+        /^local-chatgpt:[a-z0-9-]+$/.test(historical.nativeConversationId||''))||
+      !historical.userId||baselineReceipt&&historical.userId!==baselineReceipt.submittedUserId||
+      ![sends[0].text,sends[0].requestedText].includes(historical.userText)||!Array.isArray(timeline))return;
+  const index=timeline.findIndex(item=>item.userId===historical.userId);
+  if(index<0||timeline.filter(item=>item.userId===historical.userId).length!==1)return;
+  const tail=timeline.slice(index+1),later=journal.events.filter(e=>e.kind==='request.started'&&e.sequence>requests[0].sequence);
+  if(!tail.length||tail.length!==later.length||tail.length>100||new Set(later.map(e=>e.requestId)).size!==later.length)return;
+  const supplements=[];
+  for(let i=0;i<tail.length;i++) {
+    const user=tail[i],request=later[i],source=ChatGPTGoalPolicy.canonical(request.sourceUrl),observed=ChatGPTGoalPolicy.canonical(request.observedTabUrl);
+    const knownSource=source===url||!source&&(!request.sourceUrl||request.sourceUrl==='https://chatgpt.com/')&&observed===url;
+    if(!knownSource||request.operationId||!Number.isInteger(request.tabId)||!request.requestId||!Number.isFinite(request.eventAt)||
+        request.eventAt<=(i?later[i-1].eventAt:requests[0].eventAt)||!user.userId||typeof user.userText!=='string'||
+        !user.userText.trim()||user.userText.length>10000||!Number.isFinite(user.userSentAtMs)||
+        Math.abs(user.userSentAtMs-request.eventAt)>10000||typeof user.promptKey!=='string'||
+        !user.promptKey.startsWith(new URL(url).pathname+'|')||tail.filter(item=>item.userId===user.userId).length!==1)return;
+    owners.add(request.tabId);
+    const known=(goal.supplements||[]).find(item=>item.userId===user.userId||item.requestId===request.requestId);
+    if(known) {
+      if(known.userId!==user.userId||known.requestId!==request.requestId||known.startedAt!==request.eventAt||
+          known.userSentAtMs!==user.userSentAtMs||(known.userText||known.text)!==user.userText)return;
+    } else supplements.push({...user,text:user.userText,tabId:request.tabId,requestId:request.requestId,
+      startedAt:request.eventAt,eventAt:request.eventAt});
+  }
+  if(!supplements.length||!proofStillCurrent())return;
+  const latest=await probe([url,true]),last=tail.at(-1),lastRequest=later.at(-1);
+  const sameLatest=n=>n?.ok===true&&n.url===url&&n.isLatest===true&&n.isReadOnly===false&&
+    typeof n.hasError==='boolean'&&
+    n.userId===last.userId&&n.promptKey===last.promptKey&&n.userText===last.userText&&n.userSentAtMs===last.userSentAtMs;
+  if(!sameLatest(latest)||receipt.requestId!==lastRequest.requestId||receipt.startedAt!==lastRequest.eventAt||
+      receipt.submittedUserId!==latest.userId||Math.abs(receipt.startedAt-latest.userSentAtMs)>10000)return;
+  // Adopting already-sent work never touches the editor. Even an errored
+  // final answer can release a positively unspent reservation for recovery.
+  if(blocked&&(latest.generating!==false||latest.turnStatus!=='complete'||
+      latest.assistantCompleted!==true||latest.assistantPhase!=='final_answer'))return;
+  const fresh=await probe([url,true]);
+  let final;try{final=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,journal);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:goal,errorCode:error?.code});return;}
+  const relevant=value=>value.events.filter(e=>e.operationId===baseline.id||blocked&&e.operationId===op.id||e.kind==='request.started');
+  if(!sameLatest(fresh)||!noGrant(final)||JSON.stringify(relevant(final))!==JSON.stringify(relevant(journal))||
+      JSON.stringify(await latestRequestReceipt(tabId))!==receiptSignature||JSON.stringify((await chrome.storage.local.get(key))[key])!==JSON.stringify(goal)||
+      ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url||!proofStillCurrent())return;
+  return goalController.adoptObservedManuals({url,tabId,expectedRecord:goal,supplements,
+    latest:{userId:fresh.userId,promptKey:fresh.promptKey,userText:fresh.userText,userSentAtMs:fresh.userSentAtMs},
+    queuedResumeFence:{requestSequence:lastRequest.sequence,requestId:lastRequest.requestId,startedAt:lastRequest.eventAt,userId:last.userId},
+    nativeVerified:true,noGrantVerified:blocked,proofStillCurrent});
+}
+
+async function stageObservedGoalFollowup(tabId,event,request,submission) {
+  const url=ChatGPTGoalPolicy.canonical(event?.sourceUrl);
+  if(!url||event.kind!=='request.started'||event.tabId!==tabId||event.requestId!==request.requestId||
+      event.eventAt!==request.startedAt||!Number.isSafeInteger(event.sequence)||event.sequence<1||
+      event.operationId||request.submittedUserId!==submission?.userId||!submission?.userId||typeof submission.userText!=='string'||
+      !submission.userText.trim()||submission.userText.length>10000)return {ok:false};
+  const goal=await goalController.get(url);
+  if(!goal||!['waiting','paused','recovering'].includes(goal.phase)||goal.operation||goal.manualOverride||
+      goal.stopRequested||goal.pauseRequested||goal.handoffPending||Date.now()>=goal.deadlineAt)return {ok:false};
+  const known=[goal.manualStart,goal.manualSupplementBinding,goal.manualPending,...(goal.manualPendingQueue||[])];
+  if(known.some(item=>item?.requestId===request.requestId&&item.startedAt===request.startedAt))return {ok:true,alreadyObserved:true};
+  const result=await goalController.manual({url,tabId,requestId:request.requestId,startedAt:request.startedAt,
+    eventAt:request.startedAt,text:submission.userText,baselineKey:goal.expectedPromptKey||'',
+    submittedUserId:submission.userId,observedRecord:goal});
+  if(result?.ok)void bindNativeManualSupplement(tabId,url).catch(()=>{});
   return result;
 }
 
@@ -2737,6 +3405,15 @@ async function bindNextNativeManualSupplement(tabId,url) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if(message?.type==='CHATGPT_GOAL_DIAGNOSTICS') {
+    const source=ChatGPTGoalPolicy.pageUrl(sender.tab?.url);
+    if(sender.frameId>0||!source||source!==ChatGPTGoalPolicy.pageUrl(message.url))return false;
+    const storage=globalThis.ChatGPTStorage?.status?.();
+    sendResponse({ok:true,version:chrome.runtime.getManifest().version,startupRecovered:journalStartupRecovered,startupStage:journalStartupStage,
+      queue:goalController.diagnostics(),storage:{degraded:storage?.degraded===true,unknown:storage?.unknown===true}});
+    return false; // Liveness only: no journal reads, stored records or send authority.
+  }
+
   if(message?.type==='CHATGPT_HANDOFF_SUCCESSOR') {
     const url=messageChatUrl(message,sender);
     if(!url){sendResponse?.({ok:false});return false;}
@@ -2748,6 +3425,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     bindNativeManualSupplement(sender.tab.id,url).then(sendResponse).catch(()=>sendResponse?.({ok:false,pending:true}));return true;
   }
   if(message?.type==='CHATGPT_GOAL_INLINE') {
+    const receivedAt=Date.now();
     const tabId=sender.tab?.id,source=ChatGPTGoalPolicy.pageUrl(sender.tab?.url);
     const requested=ChatGPTGoalPolicy.pageUrl(message.url);
     const actions=['get','arm','disarm','intent','bind','restore','start','pause','resume','stop'];
@@ -2769,6 +3447,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         throw Error('Вкладка Goal закрыта');
       }
       const liveUrl=liveTab.url,live=ChatGPTGoalPolicy.pageUrl(liveUrl);
+      // The unsaved root has no durable chat Goal. Its panel only observes
+      // one persisted composer key; unrelated Goal journal writes must not
+      // keep this read in the global mutation queue. This is never a send grant.
+      if(message.action==='get'&&requested==='https://chatgpt.com/') {
+        if(source!==requested||live!==requested)throw Error('Чат изменился');
+        const composer=await goalController.composerObserve({tabId});
+        const current=await chrome.tabs.get(tabId);
+        if(ChatGPTGoalPolicy.pageUrl(current.url)!==requested)throw Error('Чат изменился');
+        return {ok:true,tabId,url:live,record:null,composer};
+      }
       const pending=await goalController.composerGet({tabId});
       const temporaryLive=ChatGPTGoalPolicy.temporaryPageUrl(liveUrl);
       const temporaryIntent=message.action==='intent'&&requested==='https://chatgpt.com/'&&pending?.url===requested&&
@@ -2787,15 +3475,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         maxContinuations:message.maxContinuations,maxMinutes:message.maxMinutes,armActionAt:message.armActionAt});
       else if(message.action==='disarm')result=await goalController.composerDisarm({tabId,armId:message.armId});
       else if(message.action==='intent')result=await goalController.composerIntent({tabId,url:requested,
-        armId:message.armId,eventAt:message.eventAt,text:message.text,baselineKey:message.baselineKey,linkTargets:message.linkTargets});
+        armId:message.armId,eventAt:message.eventAt,receivedAt,text:message.text,baselineKey:message.baselineKey,linkTargets:message.linkTargets});
       else if(message.action==='start') {
         if(!ChatGPTGoalPolicy.canonical(live))throw Error('Используйте Goal рядом с полем нового сообщения');
         return {...await goalController.start({url:live,tabId,goal:message.goal,rules:message.rules,
           maxContinuations:message.maxContinuations,maxMinutes:message.maxMinutes}),tabId,url:live};
       } else if(message.action!=='get') {
         if(!ChatGPTGoalPolicy.canonical(live))throw Error('Goal ещё ожидает первое сообщение');
+        if(message.action==='resume') {
+          let current=await goalController.get(live);
+          if(message.goalId&&message.goalId!==current?.id)throw Error('Цель уже изменилась');
+          if(current?.phase==='stopped'&&current.operation) {
+            const id=current.id;
+            if(current.operation.status==='reserved')await reconcileStoppedGoalPreparation(tabId,live);
+            else await reconcileNativeGoalAcknowledgement(tabId,live,true);
+            current=await goalController.get(live);
+            if(current?.id!==id)throw Error('Цель уже изменилась');
+            if(current.operation)throw Error('Previous send is still unconfirmed. Goal and history were kept.');
+          }
+          if(current?.phase==='stopped'&&current.stoppedReconciliation&&!current.operation)return resumeReconciledStoppedGoal(tabId,live,current);
+        }
         const controlled=await goalController.control({action:message.action,url:live,tabId,
-          ...(message.action==='stop'&&typeof message.goalId==='string'&&message.goalId?{id:message.goalId}:{})});
+          ...(['stop','resume'].includes(message.action)&&typeof message.goalId==='string'&&message.goalId?{id:message.goalId}:{})});
         if(controlled.record?.resumeRequested)void chrome.tabs.sendMessage(tabId,{type:'CHATGPT_HANDOFF_ROUTE_CHANGED'}).catch(()=>{});
         return {...controlled,tabId,url:live};
       }
@@ -2808,6 +3509,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         setTimeout(async()=>{
           try {
             if(pending?.phase==='intent')await bindNativeComposerGoal(tabId,url,pending.id);
+            if(typeof reconcileHandoffGoalTransfer==='function')await reconcileHandoffGoalTransfer(tabId,url);
             if(typeof reconcileBlockedManualHandoff==='function')await reconcileBlockedManualHandoff(tabId,url);
             if(typeof reconcileCompletedSourceHandoff==='function')await reconcileCompletedSourceHandoff(tabId,url);
             if(typeof reconcileNativeGoalAcknowledgement==='function')await reconcileNativeGoalAcknowledgement(tabId,url);
@@ -2847,15 +3549,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse?.({ok:false,error:'Goal chat binding mismatch'});
       return false;
     }
-    const observeWaitingGoal=async()=>{
+    const observeWaitingGoal=async(allowManualPending=false)=>{
       if(ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url)return false;
       const waiting=await goalController.get(url);
-      return waiting?.phase==='waiting'&&!waiting.operation&&!waiting.manualPending&&!waiting.manualOverride&&
+      return waiting?.phase==='waiting'&&!waiting.operation&&!waiting.manualOverride&&
+        (!waiting.manualPending||allowManualPending&&waiting.manualPending.tabId===tabId)&&
         !waiting.pauseRequested&&!waiting.stopRequested&&Date.now()<waiting.deadlineAt;
     };
     (async()=>{
       if(ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url)return {ok:false};
       if(message.type==='CHATGPT_GOAL_RECOVER'){
+        if(typeof reconcileHandoffGoalTransfer==='function')await reconcileHandoffGoalTransfer(tabId,url);
         const pending=await goalController.composerGet({tabId});
         if(pending?.phase==='intent') {
           if(ChatGPTGoalPolicy.canonical(url)){try{await bindNativeComposerGoal(tabId,url,pending.id);}catch{/* Keep a readable exact-body intent observable; never replay its original send. */}}
@@ -2876,14 +3580,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return {ok:true,pending:false,canRetry:false};
         }
         if(marker)return marker;
+        // Accepted transfers have no expected prompt until their first answer
+        // is consumed. Reuse their exact acceptance proof on every poll.
+        const handoffAnswer=typeof reconcileAcceptedHandoffGoal==='function'?await reconcileAcceptedHandoffGoal(tabId,url):null;
+        if(handoffAnswer?.pendingMarker)return {...handoffAnswer,pending:true,canRetry:true};
+        if(handoffAnswer?.ok)return handoffAnswer;
+        if(typeof reconcileUnstagedGoalFollowups==='function')await reconcileUnstagedGoalFollowups(tabId,url);
         const answer=await reconcileWaitingGoalAnswer(tabId,url);
         if(answer?.pendingMarker)return {...answer,pending:true,canRetry:true};
         if(answer?.ok)return answer;
         const goal=await goalController.get(url);
-        const recoverableReservation=goal?.operation?.status==='reserved'&&
-            ['Отправка отменена: Чат занят или другой механизм восстановления активен',
-              'Отправка отменена: Поле сообщения недоступно',
-              'Отправка отменена: Черновик или вложение пользователя имеют приоритет; Goal остановлен без изменения ввода'].includes(goal.reason);
+        const recoverableReservation=goal?.operation?.status==='reserved';
         const recoverableRestartIntent=goal?.operation?.status==='intent'&&
           goal.reason==='Неподтверждённая отправка пережила перезапуск; автоматический повтор запрещён';
         if(goal?.phase==='blocked'&&(recoverableReservation||recoverableRestartIntent)&&
@@ -2894,7 +3601,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         // Unavailable native probes must not hide a persisted Goal. The
         // coordinator still enforces pending and unknown-send fences.
-        await bindNativeManualSupplement(tabId,url).catch(()=>({ok:false,pending:true}));
+        const supplement=await bindNativeManualSupplement(tabId,url).catch(()=>({ok:false,pending:true}));
+        // Retain observation of this tab's already-sent clarification. Pending
+        // binding is never permission to release its send or manual fences.
+        if(supplement?.pending===true&&await observeWaitingGoal(true))
+          return {ok:true,pending:true,canRetry:true};
         await reconcileGoalPromptBinding(tabId,url).catch(()=>({ok:false}));
         const boundAnswer=await reconcileWaitingGoalAnswer(tabId,url);
         if(boundAnswer?.pendingMarker)return {...boundAnswer,pending:true,canRetry:true};
@@ -2908,7 +3619,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return {ok:true,pending:true,canRetry:true};
         return recovered;
       }
-      if(message.type==='CHATGPT_GOAL_CONTEXT'){await bindNativeManualSupplement(tabId,url);return {ok:true,text:await goalController.context(url)};}
+      if(message.type==='CHATGPT_GOAL_CONTEXT'){
+        await bindNativeManualSupplement(tabId,url);
+        // Handoff may precede the next Goal poll. Observe already-sent manual
+        // requests before copying its context; this path never dispatches.
+        await reconcileUnstagedGoalFollowups(tabId,url);
+        return {ok:true,...await goalController.contextSnapshot(url)};
+      }
       if(message.type==='CHATGPT_GOAL_CHECK')return goalController.check({
         url,tabId,id:message.goalId,operationId:message.operationId});
       if(message.type==='CHATGPT_GOAL_INTENT')return goalController.intent({
@@ -3024,7 +3741,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     let pageDispatchStarted=false;
     let retryBinding=null;
     (async () => {
-      const options = message.options;
+      const options = {...message.options};
+      delete options.expectedNativeText;
+      let nativeSeedText=null;
       if (!['inspect','inspect-mode','send'].includes(options?.action)) throw new Error('Неизвестное действие редактора');
       if (options.action === 'send') {
         const meta = (await chrome.storage.local.get(JOURNAL_META))[JOURNAL_META];
@@ -3046,8 +3765,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const record = (await chrome.storage.local.get(key))[key];
           if (!record || record.stage !== 'sending' || record.id !== options.operationId || record.prompt !== options.text || typeof record.reasoningEffort !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(record.reasoningEffort) || options.expectedEffort !== record.reasoningEffort || typeof record.reasoningModel !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(record.reasoningModel) || options.expectedModel !== record.reasoningModel || options.requireMax ||
               (options.fileName || null) !== (record.asFile ? record.fileName : null)) throw new Error('Текст не совпадает с сохранённой передачей');
+          let seed=record.nativeSubmissionSeed;
+          if(!seed) {
+            const [prepared]=await chrome.scripting.executeScript({target:{tabId:sender.tab.id},world:'MAIN',func:controlChatComposer,
+              args:[{...options,action:'inspect-handoff-seed'}]});
+            if(prepared?.result?.ok!==true||typeof prepared.result.submittedText!=='string'||!prepared.result.submittedText)
+              throw Error('Нативная сериализация истории не подтверждена до отправки');
+            seed={operationId:record.id,requestedText:record.prompt,submittedText:prepared.result.submittedText,
+              sendUrl:options.url,preparedAt:Date.now()};
+            await handleHandoffMessage({type:'HANDOFF_NATIVE_SEED',id:record.id,seed},sender.tab.id);
+          }
+          if(seed.operationId!==record.id||seed.requestedText!==record.prompt||seed.sendUrl!==options.url||typeof seed.submittedText!=='string')
+            throw Error('Сохранённая сериализация истории изменилась');
+          const freshMeta=(await chrome.storage.local.get(JOURNAL_META))[JOURNAL_META],freshActive=freshMeta?.active?.[sender.tab.id];
+          if(freshActive?.kind!=='handoff.sending'||freshActive.operationId!==record.id||freshActive.consumed===true||
+              Date.now()-freshActive.at>15000)throw Error('Разрешение передачи изменилось до отправки');
+          if(record.goalRequired===true) {
+            const g=await goalController.get(record.sourceUrl);
+            if(g?.id!==record.goalId||g.phase!=='handoff'||g.handoffId!==record.id||g.stopRequested||g.pauseRequested||
+                g.operation||g.manualPending||(g.manualPendingQueue||[]).length||Date.now()>=g.deadlineAt)
+              throw Error('Goal изменился перед отправкой истории');
+          }
+          options.expectedNativeText=seed.submittedText;nativeSeedText=seed.submittedText;
         } else throw new Error('Отправка пользовательского черновика запрещена');
-        await appendJournal({kind:'send.authorized',operationId:options.operationId,text:options.text,sourceUrl:options.url},sender.tab);
+        await appendJournal({kind:'send.authorized',operationId:options.operationId,text:options.text,sourceUrl:options.url,
+          ...(nativeSeedText!==null?{nativeText:nativeSeedText}:{})},sender.tab);
         if(active.kind==='retry.send_intent'){
           const currentGoal=await goalController.get(options.url);
           if(currentGoal&&(currentGoal.stopRequested||currentGoal.pauseRequested||['stopped','paused'].includes(currentGoal.phase)))
@@ -3117,11 +3859,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return untrusted; // Missing proof cannot weaken any existing claim.
       const journal=await readJournal(),events=journal?.events;
       const matches=Array.isArray(events)?events.filter(e=>e.kind==='request.started'&&e.tabId===sender.tab.id&&
-        e.sourceUrl===url&&e.requestId===receipt.requestId&&e.eventAt===receipt.startedAt&&!e.operationId):[];
-      const legacyRetryProof=journal?.ok&&!journal.storageError&&matches.length===1&&Number.isSafeInteger(matches[0].sequence)&&
+        e.sourceUrl===url&&e.requestId===receipt.requestId&&e.eventAt===receipt.startedAt):[];
+      let legacyRetryProof=journal?.ok&&!journal.storageError&&matches.length===1&&!matches[0].operationId&&Number.isSafeInteger(matches[0].sequence)&&
         JSON.stringify(await latestRequestReceipt(sender.tab.id))===JSON.stringify(receipt)&&
         ChatGPTHandoffTitle.chatUrl((await chrome.tabs.get(sender.tab.id)).url)===url
         ?{requestId:receipt.requestId,startedAt:receipt.startedAt,userId:native.userId,requestSequence:matches[0].sequence}:null;
+      // A confirmed automatic retry creates a new user turn too. For legacy
+      // claims without a user ID, bind that turn to its own exact request and
+      // the previous confirmed operation; the journal writer rechecks the
+      // entire interval before granting a new send.
+      if(!legacyRetryProof&&journal?.ok&&!journal.storageError&&matches.length===1&&matches[0].operationId) {
+        const request=matches[0],op=request.operationId;
+        const own=events.filter(e=>e.operationId===op&&e.tabId===sender.tab.id&&e.sourceUrl===url);
+        const plans=own.filter(e=>e.kind==='retry.planned'),confirmed=own.filter(e=>e.kind==='retry.confirmed'&&
+          e.confirmation==='native-user-and-request'&&e.newPromptKey===native.promptKey);
+        if(plans.length===1&&confirmed.length===1&&plans[0].promptKey!==native.promptKey&&
+            Number.isSafeInteger(plans[0].sequence)&&Number.isSafeInteger(request.sequence)&&
+            (!receipt.operationId||receipt.operationId===op)&&
+            JSON.stringify(await latestRequestReceipt(sender.tab.id))===JSON.stringify(receipt)&&
+            ChatGPTHandoffTitle.chatUrl((await chrome.tabs.get(sender.tab.id)).url)===url)
+          legacyRetryProof={kind:'confirmed-retry',priorOperationId:op,planSequence:plans[0].sequence,
+            requestId:receipt.requestId,startedAt:receipt.startedAt,userId:native.userId,requestSequence:request.sequence};
+      }
       return {...untrusted,retryUserId:native.userId,...(legacyRetryProof?{legacyRetryProof}:{})};
     };
     prepareEvent().catch(()=>{
@@ -3136,7 +3895,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           promptKey:event.newPromptKey,attemptId:confirmedAttempt,goalHandoff:event.goalHandoff===true});
       }
       sendResponse(result);
-    }).catch(error=>sendResponse({ok:false,...(error.code==='RETRY_DUPLICATE'?{duplicate:true}:{}),error:String(error.message || error)}));
+    }).catch(error=>sendResponse({ok:false,...(error.code==='RETRY_DUPLICATE'?{duplicate:true}:{}),
+      ...(error.code==='GOAL_PREPARATION_BUSY'?{errorCode:'GOAL_PREPARATION_BUSY',
+        goalId:error.goalId,goalOperationId:error.goalOperationId,goalDeadlineAt:error.goalDeadlineAt}:{}),error:String(error.message || error)}));
     return true;
   }
   if (message?.type === 'CHATGPT_INSPECT_HANDOFF_SEED') {
@@ -3172,20 +3933,52 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'CHATGPT_INSPECT_ERROR') {
     if (!sender.tab?.url?.startsWith('https://chatgpt.com/') || sender.frameId > 0) return;
     (async()=>{
+      const bindRequest=Object.hasOwn(message,'expectedRequestId')||Object.hasOwn(message,'expectedStartedAt');
+      let receipt,receiptSignature,bindingUrl;
+      if(bindRequest) {
+        bindingUrl=ChatGPTHandoffTitle.chatUrl(sender.tab.url);
+        if(!bindingUrl||typeof message.expectedRequestId!=='string'||!message.expectedRequestId||!Number.isFinite(message.expectedStartedAt))
+          return {ok:false,action:'unknown'};
+        receipt=await latestRequestReceipt(sender.tab.id);receiptSignature=JSON.stringify(receipt);
+        if(receipt?.requestId!==message.expectedRequestId||receipt.startedAt!==message.expectedStartedAt||
+            typeof receipt.submittedUserId!=='string'||!receipt.submittedUserId||receipt.tabId!==undefined&&receipt.tabId!==sender.tab.id||
+            receipt.url&&ChatGPTHandoffTitle.chatUrl(receipt.url)!==bindingUrl||
+            ChatGPTHandoffTitle.chatUrl((await chrome.tabs.get(sender.tab.id)).url)!==bindingUrl)return {ok:false,action:'unknown'};
+      }
       const results=await chrome.scripting.executeScript({
         target: { tabId: sender.tab.id }, world: 'MAIN', func: inspectChatError,
         args: [message.alertIndex, Boolean(message.captureHistory),null,'','',null,Boolean(message.captureRetryHistory)]
       });
-      const result=results[0]?.result;
-      if(!message.captureHistory||!Array.isArray(result?.messages)||!result.messages.length)return {ok:true,...result};
+      let result=results[0]?.result;
+      if(bindRequest) {
+        const [checked]=await chrome.scripting.executeScript({target:{tabId:sender.tab.id},world:'MAIN',
+          func:inspectCompletedTurn,args:[bindingUrl,true]});
+        const native=checked?.result;
+        if(!native?.ok||native.url!==bindingUrl||native.isLatest!==true||native.isReadOnly!==false||
+            native.hasError!==true||native.generating!==false||native.userId!==receipt.submittedUserId||
+            !Number.isFinite(native.userSentAtMs)||Math.abs(native.userSentAtMs-receipt.startedAt)>10000||
+            result?.deliveryUserSentAtMs!==native.userSentAtMs||!['retry','new-chat'].includes(result?.action)||
+            JSON.stringify(await latestRequestReceipt(sender.tab.id))!==receiptSignature||
+            ChatGPTHandoffTitle.chatUrl((await chrome.tabs.get(sender.tab.id)).url)!==bindingUrl)return {ok:false,action:'unknown'};
+        result={...result,deliveryRequestVerified:true};
+      }
+      const {historyCandidates,...visibleResult}=result||{};
+      const boundedFallback=message.captureHistory&&result?.historyDiagnostics?.captureTooLarge===true&&Array.isArray(historyCandidates);
+      const candidates=boundedFallback?historyCandidates:result?.messages;
+      if(!message.captureHistory||!Array.isArray(candidates)||!candidates.length)return {ok:true,...visibleResult};
       const url=ChatGPTHandoffTitle.chatUrl(sender.tab.url),journal=await readJournal();
-      if(!url||!journal.ok||journal.storageError||journal.events.length!==journal.meta?.sequence||
-          journal.events.some((e,i)=>e.sequence!==i+1)||ChatGPTHandoffTitle.chatUrl((await chrome.tabs.get(sender.tab.id)).url)!==url)
+      if(!url||!journal.ok||journal.storageError||
+          !ChatGPTHandoffHistory.canFilter(candidates,journal.events,journal.meta)||
+          ChatGPTHandoffTitle.chatUrl((await chrome.tabs.get(sender.tab.id)).url)!==url)
         return {ok:false,action:'unknown'};
-      const lastNativeUserText=result.messages.filter(item=>item.role==='user').at(-1)?.text||'';
-      const messages=ChatGPTHandoffHistory.select(result.messages,journal.events,url);
+      const lastNativeUserText=candidates.filter(item=>item.role==='user').at(-1)?.text||'';
+      const messages=ChatGPTHandoffHistory.select(candidates,journal.events,url);
+      const requiredIncomplete=messages.some(item=>item.bodyOmitted===true||!item.text.trim())||
+        messages.reduce((size,item)=>size+item.text.length,0)>2000000;
+      if(requiredIncomplete||boundedFallback&&(!result.historyLoaded||!lastNativeUserText.trim()))
+        return {ok:true,...visibleResult,messages:[],incomplete:true};
       const short=messages.filter(item=>item.role==='user').length<50||messages.filter(item=>item.role==='assistant').length<50;
-      return {ok:true,...result,messages,lastNativeUserText,incomplete:result.incomplete||!messages.some(item=>item.role==='user')||short&&!result.historyLoaded};
+      return {ok:true,...visibleResult,messages,lastNativeUserText,incomplete:(!boundedFallback&&result.incomplete)||!messages.some(item=>item.role==='user')||short&&!result.historyLoaded};
     })().then(sendResponse)
       .catch(() => sendResponse({ ok: false, action: 'unknown' }));
     return true;
@@ -3193,7 +3986,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (['CHATGPT_HANDOFF_GET', 'CHATGPT_HANDOFF_BEGIN', 'CHATGPT_HANDOFF_UPDATE','CHATGPT_HANDOFF_RECONCILE','CHATGPT_HANDOFF_DRAFT_CLAIM'].includes(message?.type)) {
     if (!sender.tab?.url?.startsWith('https://chatgpt.com/') || sender.frameId > 0) return;
     handleHandoffMessage(message, sender.tab.id).then(sendResponse)
-      .catch((error) => sendResponse({ ok: false, error: String(error.message || error) }));
+      .catch((error) => sendResponse({ ok: false,error: String(error.message || error),
+        ...(error.code==='HANDOFF_GOAL_PENDING'?{errorCode:'HANDOFF_GOAL_PENDING',goalId:error.goalId,goalDeadlineAt:error.goalDeadlineAt}:{}) }));
     return true;
   }
   if (message?.type === 'CHATGPT_HANDOFF_DOWNLOAD') {
@@ -3478,7 +4272,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             ChatGPTGoalPolicy.canonical(sourceUrl)) {
           await goalController.stageHandoffCompletion({sourceUrl:handoff.sourceUrl,
             targetUrl:sourceUrl,handoffId:handoff.id,...goalAnswer});
-          if(handoff.stage==='sent')await goalController.handoffConfirm({sourceUrl:handoff.sourceUrl,
+          if(handoff.stage==='sent')await goalController.handoffConfirm({deferEarlyCompletion:true,sourceUrl:handoff.sourceUrl,
             targetUrl:sourceUrl,handoffId:handoff.id,tabId,acceptedUserId:handoff.acceptance?.messageId});
         }
         const goalResult=await goalController.completion(goalAnswer);
@@ -3498,7 +4292,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         acceptedGoalMarker=true;
         goalBlocked=currentGoal.phase==='blocked'&&ChatGPTGoalPolicy.exactBlockedMarker(goalAnswer.response,goalAnswer.rawExact,goalAnswer.nativeVerified);
       }
-      suppressGoalNotice=Boolean((goalAnswerIncomplete||currentGoal&&!['completed','stopped'].includes(currentGoal.phase))&&!acceptedGoalMarker);
+      // Silence an intermediate answer only when this Goal actually consumed
+      // that exact completion. A stale/unbound Goal must not hide a ready answer
+      // while its continuation is stranded or reconciliation has failed.
+      suppressGoalNotice=Boolean(currentGoal&&(goalAnswerIncomplete||!['completed','stopped'].includes(currentGoal.phase)&&
+        currentGoal.lastCompletionKey===rawCompletionKey&&currentGoal.expectedPromptKey===goalAnswer.promptKey)&&!acceptedGoalMarker);
       if(suppressGoalNotice)journalInBackground({kind:'goal.notification_suppressed',sourceUrl,goalId:currentGoal.id,reason:'goal-incomplete'},sender.tab);
     }
     journalInBackground({kind:isWarning?'operation.warning':isError?'notification.requested':'response.complete', response:message.response,

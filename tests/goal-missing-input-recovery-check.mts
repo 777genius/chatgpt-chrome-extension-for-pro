@@ -221,6 +221,16 @@ for(const scenario of ['valid','send-evidence','wrong-handoff','route-changed'])
 {const f=await fixture(true);transfer(f,'sent');assert.equal((await f.recover()).pending,true,'request body plus arbitrary first URL is not native origin proof');}
 
 {
+ const f=await fixture(),source=transfer(f),sourceKey='chatgpt-goal:'+source;
+ f.data[sourceKey]={schema:1,id:'old-goal',url:source,phase:'handoff',handoffId:'handoff-id',goal:'Original',operation:null};
+ const newer={schema:1,id:'new-goal',url:source,phase:'waiting',goal:'New owner objective',operation:null};let probes=0;
+ f.after(()=>{if(++probes===3)f.data[sourceKey]=structuredClone(newer);});
+ await assert.rejects(()=>f.successor(true),/Goal изменился/,'a replacement Goal cannot be enrolled by legacy owner-binding repair');
+ assert.deepEqual(f.data[sourceKey],newer);assert.equal(f.data['chatgpt-goal:'+url],undefined);
+ assert.equal(f.dispatched.length,0);
+}
+
+{
  const f=await fixture(),source=transfer(f);const old={schema:1,id:'carried-goal',url:source,originUrl:source,phase:'handoff',handoffId:'handoff-id',preHandoffPhase:'waiting',goal:'Carried original objective',rules:'Original rules',startedAt:1000,manualStartedAt:1100,deadlineAt:86401000,maxContinuations:7,maxMinutes:1440,continuations:3,operation:null,supplements:[{userId:'prior-source',requestId:'prior-request',text:'Keep prior source clarification'}]};
  f.data['chatgpt-goal:'+source]=structuredClone(old);
  assert.equal((await f.successor()).ok,false,'content cannot self-authorize an uncertain predecessor');

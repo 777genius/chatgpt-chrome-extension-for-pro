@@ -11,13 +11,24 @@ let journalFailure = '';
 // Observe ingress synchronously, scoped both to the exact tab and canonical
 // conversation. An unidentifiable source may belong to any conversation.
 const journalIngressByTab = new Map(), journalIngressByChat = new Map(), journalIngressRoutes = new Map();
+const JOURNAL_INGRESS_MAX_ROUTES = 2048;
 let journalUnknownIngress = 0, journalIngressSerial = 0;
+function compactJournalIngress() {
+  // Old snapshots must fail closed after compaction; new snapshots start from
+  // a clean bounded index and only need to observe ingress after their barrier.
+  journalUnknownIngress++;
+  journalIngressRoutes.clear();
+  journalIngressByTab.clear();
+  journalIngressByChat.clear();
+}
 function recordJournalIngress(event,tab) {
   const tabId=tab?.id??event?.tabId,source=retryDraftUrl(event?.sourceUrl||event?.url||''),
     observed=retryDraftUrl(tab?.url||''),chat=source||observed;
   // A network request can name chat B while the durable tab snapshot still
   // observes chat A. Retain both identities until protected writes finish.
   const route=JSON.stringify([Number.isInteger(tabId)?tabId:null,source,observed]);
+  if(!journalIngressRoutes.has(route)&&journalIngressRoutes.size>=JOURNAL_INGRESS_MAX_ROUTES)
+    compactJournalIngress();
   journalIngressRoutes.set(route,++journalIngressSerial);
   if(Number.isInteger(tabId)&&tabId>=0)journalIngressByTab.set(tabId,(journalIngressByTab.get(tabId)||0)+1);
   else journalUnknownIngress++;
@@ -356,13 +367,18 @@ function appendJournal(event, tab = {}, options = {}) {
         savedMeta=(await chrome.storage.local.get(JOURNAL_META))[JOURNAL_META];
       }
     }
-    const goalCAS=options?.goalCAS;
+    const goalCAS=options?.goalCAS, handoffCAS=options?.handoffAcceptanceCAS;
     const existingGoalCAS=goalCAS?(await chrome.storage.local.get(GOAL_CAS_RECEIPT))[GOAL_CAS_RECEIPT]:null;
     const goalFenceChanged=()=>Object.assign(new Error('Goal или журнал изменились до подтверждения ответа'),{journalPolicy:true,code:'GOAL_FENCE_CHANGED'});
     // A CAS refusal must not even write a legacy metadata migration. The
     // caller can retry after normal journal initialization has completed.
     if(goalCAS&&(!savedMeta||savedMeta.retrySchema!==1||savedMeta.handoffSourceClaimSchema!==1||
         savedMeta.retrySendClaimSchema!==2||journalFailure||existingGoalCAS!==null&&existingGoalCAS!==undefined))throw goalFenceChanged();
+    // Only the internal receiptless acceptance path supplies this proof. It
+    // acknowledges a historical send, never authorizes a new click.
+    const handoffRace=()=>Object.assign(new Error('Handoff acceptance changed before commit'),{journalPolicy:true,code:'HANDOFF_ACCEPTANCE_CHANGED'});
+    if(handoffCAS&&(goalCAS||event.kind!=='handoff.sent'||journalFailure||
+        JSON.stringify(savedMeta)!==JSON.stringify(handoffCAS.meta)))throw handoffRace();
     const meta = retryDraftMetadata(await retryMetadata(savedMeta || { sequence: 0, startedAt: Date.now() }));
     // Save a legacy replay even if the requested operation is then refused.
     // This checkpoint changes metadata only, under the same serialized writer.
@@ -388,7 +404,9 @@ function appendJournal(event, tab = {}, options = {}) {
           const entry=values[keys[i]],number=first+i;
           if(!entry||entry.sequence!==number||number>fence.requestSequence&&entry.previousWriteError)return false;
           if(number===fence.requestSequence) {
-            if(entry.kind!=='request.started'||entry.tabId!==anchorTabId||retryDraftUrl(entry.sourceUrl)!==canonical||
+            const source=retryDraftUrl(entry.sourceUrl),observed=retryDraftUrl(entry.observedTabUrl);
+            const boundSource=source===canonical||!source&&(!entry.sourceUrl||entry.sourceUrl==='https://chatgpt.com/')&&observed===canonical;
+            if(entry.kind!=='request.started'||entry.tabId!==anchorTabId||!boundSource||
                 entry.requestId!==fence.requestId||entry.eventAt!==fence.startedAt)return false;
           } else if(entry.kind==='request.started') {
             const source=retryDraftUrl(entry.sourceUrl),observed=retryDraftUrl(entry.observedTabUrl);
@@ -437,6 +455,39 @@ function appendJournal(event, tab = {}, options = {}) {
           proof.requestId!==binding.requestId||!Number.isFinite(proof.startedAt)||String(proof.startedAt)!==String(binding.attemptId)||
           !Number.isFinite(prior.at)||proof.startedAt<=prior.at||!Number.isSafeInteger(proof.requestSequence)||
           proof.requestSequence<1||proof.requestSequence>meta.sequence)return false;
+      if(proof.kind==='confirmed-retry') {
+        if(proof.priorOperationId!==prior.operationId||!Number.isSafeInteger(proof.planSequence)||
+            proof.planSequence<1||proof.planSequence>=proof.requestSequence||
+            typeof binding.promptKey!=='string'||!binding.promptKey||binding.promptKey===prior.promptKey)return false;
+        const own=[];let requestCount=0;
+        for(let first=proof.planSequence;first<=meta.sequence;first+=RETRY_MIGRATION_BATCH_SIZE) {
+          const keys=Array.from({length:Math.min(RETRY_MIGRATION_BATCH_SIZE,meta.sequence-first+1)},(_,i)=>
+            `${JOURNAL_PREFIX}${String(first+i).padStart(12,'0')}`);
+          const batch=await chrome.storage.local.get(keys);
+          for(let i=0;i<keys.length;i++) {
+            const row=batch[keys[i]],seq=first+i;
+            if(!row||row.sequence!==seq||seq>proof.planSequence&&row.previousWriteError)return false;
+            const source=retryDraftUrl(row.sourceUrl),observed=retryDraftUrl(row.observedTabUrl);
+            if(row.kind==='request.started'&&(row.tabId===tabId||source===retrySource||observed===retrySource||!source&&!observed)) {
+              if(seq!==proof.requestSequence||row.tabId!==tabId||source!==retrySource||row.operationId!==prior.operationId||
+                  row.requestId!==proof.requestId||row.eventAt!==proof.startedAt)return false;
+              requestCount++;
+            }
+            if(row.operationId===prior.operationId&&row.tabId===tabId&&source===retrySource)own.push(row);
+          }
+        }
+        const one=kind=>{const items=own.filter(row=>row.kind===kind);return items.length===1?items[0]:null;};
+        const plan=one('retry.planned'),intent=one('retry.send_intent'),grant=one('send.authorized'),
+          sent=one('send.dispatched'),clicked=one('retry.clicked'),confirmed=one('retry.confirmed'),finished=one('retry.finished');
+        return Boolean(requestCount===1&&plan&&intent&&grant&&sent&&clicked&&confirmed&&finished&&
+          plan.sequence===proof.planSequence&&plan.promptKey===prior.promptKey&&
+          plan.sequence<intent.sequence&&intent.sequence<grant.sequence&&grant.sequence<proof.requestSequence&&
+          grant.sequence<sent.sequence&&sent.sequence<clicked.sequence&&clicked.sequence<confirmed.sequence&&
+          proof.requestSequence<confirmed.sequence&&confirmed.sequence<finished.sequence&&
+          typeof grant.text==='string'&&grant.text&&grant.text===(sent.requestedText===undefined?sent.text:sent.requestedText)&&
+          confirmed.confirmation==='native-user-and-request'&&confirmed.newPromptKey===binding.promptKey&&
+          finished.clicked===true&&finished.confirmed===true);
+      }
       let seenSuperseded=0;
       for(let first=proof.requestSequence;first<=meta.sequence;first+=RETRY_MIGRATION_BATCH_SIZE) {
         const keys=[];
@@ -579,8 +630,27 @@ function appendJournal(event, tab = {}, options = {}) {
       // The Goal's persisted reservation wins over legacy retry planning.
       // Refuse before reserving a retry or touching the user's draft.
       const goal=(await chrome.storage.local.get('chatgpt-goal:'+retrySource))['chatgpt-goal:'+retrySource];
-      if(goal?.operation&&['preparing','sending','clicked','blocked','stopped'].includes(goal.phase))
+      if(goal?.operation&&['preparing','sending','clicked','blocked','stopped'].includes(goal.phase)) {
+        const unadmitted=event.kind==='retry.planned'&&goal.operation.status==='reserved'&&
+          ['preparing','blocked'].includes(goal.phase)&&typeof goal.id==='string'&&goal.id&&
+          typeof goal.operation.id==='string'&&goal.operation.id&&typeof operationId==='string'&&operationId&&
+          typeof event.promptKey==='string'&&event.promptKey&&!goal.pauseRequested&&!goal.stopRequested&&
+          !goal.manualOverride&&!goal.manualPending&&!goal.handoffPending&&Number.isFinite(goal.deadlineAt)&&goal.deadlineAt>Date.now()&&
+          !journalFailure&&!retryPreparingByChat[retrySource]&&!Object.hasOwn(retryConsumedOperations,operationId)&&
+          !Object.hasOwn(retryReleasedOperations,operationId)&&!meta.retryDraftClaims?.[operationId]&&
+          !Object.values(retrySendClaims).some(claim=>claim.operationId===operationId)&&
+          !Object.entries(active).some(([owner,entry])=>entry&&(Number(owner)===tabId||entry.operationId===operationId||
+            entry.chatUrl===retrySource||entry.sourceUrl===retrySource||
+            !entry.chatUrl&&!entry.sourceUrl&&retryDraftUrl(meta.tabs?.[owner]?.url)===retrySource));
+        if(unadmitted) {
+          // Validate all existing retry/failed-turn fences against local copies.
+          // This throw commits neither the tentative plan nor a click grant.
+          await reserveRetry();
+          throw Object.assign(new Error('Goal ещё подготавливает отправку; повтор не принят'),
+            {journalPolicy:true,code:'GOAL_PREPARATION_BUSY',goalId:goal.id,goalOperationId:goal.operation.id,goalDeadlineAt:goal.deadlineAt});
+        }
         throw duplicate();
+      }
     }
     if(event.kind==='retry.planned'||event.kind==='retry.send_intent')await reserveRetry();
     const unknownPreparation=retryPreparingByChat[retrySource],unknownOwner=unknownPreparation?.tabId;
@@ -601,10 +671,44 @@ function appendJournal(event, tab = {}, options = {}) {
     if(event.kind==='draft.restore_intent'&&!claimedDraft)throw Object.assign(new Error('Не найдена точная сохранённая копия черновика'),{journalPolicy:true});
     if (event.kind === 'tab.updated') operationId ||= active[tabId]?.operationId || null;
     if (event.kind === 'request.started') {
-      operationId ||= Date.now() - (active[tabId]?.at || 0) < 120000 ? active[tabId]?.operationId || null : null;
+      const send=active[tabId],binding=send?.requestBinding;
+      const bound=send?.requestBindingSchema===1&&binding&&typeof binding.requestId==='string'&&binding.requestId&&
+        Number.isFinite(binding.eventAt)&&typeof binding.sourceUrl==='string'&&binding.sourceUrl&&
+        Number.isSafeInteger(binding.sequence)&&binding.sequence>0&&binding.sequence<=meta.sequence;
+      if(send?.kind==='handoff.sending'&&send.requestBindingSchema===1&&
+          (!operationId||operationId===send.operationId)&&(binding===null||bound)) {
+        // A fresh handoff grant owns one observed POST, not every request in
+        // its timeout window. Keep its consumed fence after binding/restart.
+        if(bound) {
+          if(binding.requestId===event.requestId) {
+            if(binding.eventAt===event.eventAt&&binding.sourceUrl===sourceUrl)
+              return {ok:true,duplicate:true,sequence:binding.sequence,sourceUrl:binding.sourceUrl,operationId:send.operationId};
+            // Reused IDs with conflicting metadata cannot prove a manual send.
+            operationId=send.operationId;
+          } else operationId=null;
+        } else if(send.consumed===true&&Date.now()-send.at<120000) {
+          operationId=send.operationId;
+          if(typeof event.requestId==='string'&&event.requestId&&Number.isFinite(event.eventAt)&&
+              typeof sourceUrl==='string'&&sourceUrl)
+            active[tabId]={...send,requestBinding:{requestId:event.requestId,eventAt:event.eventAt,sourceUrl,sequence}};
+        } else operationId=null;
+      } else {
+        // Legacy or malformed entries lack a durable first-request proof.
+        operationId ||= Date.now()-(send?.at||0)<120000?send?.operationId||null:null;
+      }
       requests[event.requestId] = {operationId,sourceUrl};
     }
-    if (['request.completed','request.failed'].includes(event.kind)) operationId ||= requests[event.requestId]?.operationId || null;
+    let boundRequestSource;
+    if (['request.completed','request.failed'].includes(event.kind)) {
+      const send=active[tabId],binding=send?.requestBinding;
+      operationId ||= requests[event.requestId]?.operationId || null;
+      if(send?.kind==='handoff.sending'&&send.requestBindingSchema===1&&binding&&
+          binding.requestId===event.requestId&&Number.isFinite(binding.eventAt)&&
+          typeof binding.sourceUrl==='string'&&Number.isSafeInteger(binding.sequence)&&binding.sequence>0&&binding.sequence<=meta.sequence) {
+        operationId ||= send.operationId;
+        boundRequestSource=binding.sourceUrl;
+      } else if(send?.kind==='handoff.sending'&&send.requestBindingSchema===1&&binding&&operationId===send.operationId)operationId=null;
+    }
     if (['retry.send_intent','handoff.sending','goal.send_intent'].includes(event.kind)) {
       const chatUrl=retryDraftUrl(event.kind==='handoff.sending'?event.targetUrl||tab.url:sourceUrl);
       // The Goal's intent state is saved BEFORE its journal grant. A crash
@@ -633,6 +737,7 @@ function appendJournal(event, tab = {}, options = {}) {
           (entry.chatUrl||retryDraftUrl(meta.tabs?.[owner]?.url))===chatUrl))
         throw Object.assign(new Error('В чате уже имеется незавершённая автоматическая отправка'),{journalPolicy:true});
       active[tabId]={operationId,kind:event.kind,goalId:event.goalId||null,chatUrl,at:Date.now(),
+        ...(event.kind==='handoff.sending'?{requestBindingSchema:1,requestBinding:null}:{}),
         ...(event.kind==='retry.send_intent'?{sourceUrl:retryDraftUrl(sourceUrl),promptKey:event.promptKey,retryText:event.text,attemptId:event.attemptId||''}:{}),
         ...(event.kind==='goal.send_intent'&&event.queuedResumeFence?{queuedResumeFence:event.queuedResumeFence,anchorTabId:await fenceAnchorTab(event.queuedResumeFence)}:{})};
     }
@@ -690,7 +795,7 @@ function appendJournal(event, tab = {}, options = {}) {
           }))throw duplicate();
         }
         if(prepared.legacyRetryProof) {
-          const bound={requestId:prepared.legacyRetryProof.requestId,attemptId:prepared.attemptId};
+          const bound={requestId:prepared.legacyRetryProof.requestId,attemptId:prepared.attemptId,promptKey:intent.promptKey};
           for(const prior of Object.values(retrySendClaims)) {
             if(prior.phase==='consumed'&&prior.sourceUrl===intent.sourceUrl&&!prior.retryUserId&&
                 !await proveManualAfterLegacyRoute(prior,prepared.legacyRetryProof,prepared.retryUserId,bound))throw duplicate();
@@ -766,7 +871,7 @@ function appendJournal(event, tab = {}, options = {}) {
     // Preserve unresolved Goal locks for other tabs opening the same chat.
     if((event.kind==='tab.closed'&&currentSend?.kind!=='goal.send_intent')||
         clearsGoal||clearsRetry||clearsHandoff)delete active[tabId];
-    const requestSource = requests[event.requestId]?.sourceUrl;
+    const requestSource = boundRequestSource || requests[event.requestId]?.sourceUrl;
     if (['request.completed','request.failed'].includes(event.kind)) delete requests[event.requestId];
     const entry = { ...event, schema: 1, sequence, recordedAt: Date.now(),
       ...(journalFailure ? {previousWriteError:journalFailure,note:'После ошибки записи возможен пропуск событий; автоматические отправки при ошибке записи блокируются'} : {}),
@@ -795,10 +900,32 @@ function appendJournal(event, tab = {}, options = {}) {
       if(!retryCAS.expected?.blocked||retryCAS.next?.blocked!==false)throw Object.assign(
         new Error('Автоповтор изменился до восстановления'),{journalPolicy:true,code:'RETRY_LEGACY_RACE'});
     }
+    let handoffChanges={};
+    if(handoffCAS) {
+      const {expected,next,goal,proofStillCurrent}=handoffCAS;
+      const source=retryDraftUrl(event.sourceUrl),target=retryDraftUrl(event.targetUrl),key='chatgpt-handoff:'+tabId;
+      if(!source||!target||source===target||!Number.isInteger(tabId)||tabId<0||
+          !expected||!next||!goal||expected.id!==operationId||next.id!==operationId||
+          !['sending','awaiting-confirmation'].includes(expected.stage)||expected.sendReceipt||expected.acceptance||
+          next.stage!=='sent'||next.sourceUrl!==expected.sourceUrl||retryDraftUrl(expected.sourceUrl)!==source||
+          retryDraftUrl(next.targetUrl)!==target||next.acceptance?.targetUrl!==target||
+          next.observedAcceptance?.operationId!==operationId||next.observedAcceptance?.kind!=='request-native'||
+          !next.acceptance?.messageId||next.acceptance.messageId!==next.observedAcceptance.submittedUserId||
+          goal.id!==expected.goalId||goal.handoffId!==operationId||goal.handoffTabId!==tabId||goal.phase!=='handoff'||
+          typeof proofStillCurrent!=='function'||!proofStillCurrent())throw handoffRace();
+      const goalKey='chatgpt-goal:'+source,stored=await chrome.storage.local.get([key,goalKey]);
+      if(JSON.stringify(stored[key])!==JSON.stringify(expected)||JSON.stringify(stored[goalKey])!==JSON.stringify(goal)||
+          retryDraftUrl((await chrome.tabs.get(tabId)).url)!==target||journalFailure||!proofStillCurrent())throw handoffRace();
+      // The terminal audit, release of the consumed grant, accepted record and
+      // title lineage are persisted in one storage write. A lost worker reply
+      // can replay the existing sent state without creating a second event.
+      handoffChanges={[key]:next,...(next.naming?{['chatgpt-handoff-title:'+target]:{
+        ...next.naming,targetUrl:target,transferred:true,confirmed:false}}:{})};
+    }
     const provisional=goalCAS?{schema:1,url:goalCAS.url,tabId,sequence,kind:event.kind,expected:goalCAS.expected,next:goalCAS.next}:null;
     await chrome.storage.local.set({ [`${JOURNAL_PREFIX}${String(sequence).padStart(12, '0')}`]: entry,
       [JOURNAL_META]: updatedMeta,...(goalCASKey?{[goalCASKey]:goalCAS.next,[GOAL_CAS_RECEIPT]:provisional}:{}),
-      ...(retryCAS?{[RETRY_CAS_RECEIPT]:{schema:1,...retryCAS}}:{}) });
+      ...(retryCAS?{[RETRY_CAS_RECEIPT]:{schema:1,...retryCAS}}:{}),...handoffChanges });
     if(retryCAS&&protectedIngressChanged()) {
       await recoverProvisionalRetryCASLocked();
       throw Object.assign(new Error('Запрос изменился до восстановления автоповтора'),{journalPolicy:true,code:'RETRY_LEGACY_RACE'});
@@ -874,16 +1001,49 @@ async function readRetryState(url) {
 function journalInBackground(event, tab) { void appendJournal(event, tab).catch(() => {}); }
 function journalRequest(kind, details) {
   // Queue immediately, preserving request order; documentUrl is the URL at send time.
-  return appendJournal({kind, tabId:details.tabId, requestId:details.requestId, attemptId:String(details.timeStamp),
-    eventAt:details.timeStamp, sourceUrl:details.documentUrl || details.initiator || '',
+  const requestId=details.requestId,eventAt=details.timeStamp;
+  const write=appendJournal({kind, tabId:details.tabId, requestId, attemptId:String(eventAt),
+    eventAt, sourceUrl:details.documentUrl || details.initiator || '',
     statusCode:details.statusCode, error:details.error});
+  return kind==='request.started'?write.then(result=>({...result,kind,tabId:details.tabId,requestId,eventAt})):write;
 }
-async function readJournal() {
-  await journalQueue.catch(() => {});
-  const values = await chrome.storage.local.get(null);
-  return { ok: true, schema: 1, exportedAt: Date.now(), meta: values[JOURNAL_META] || null,
+let journalReadInFlight=null;
+function readJournal() {
+  const barrier=journalQueue;
+  if(journalReadInFlight?.barrier===barrier)return journalReadInFlight.promise;
+  // Recovery consumers treat snapshots as read-only. Share only concurrent
+  // reads behind the identical writer barrier; never retain a settled snapshot
+  // or let a later write reuse older evidence for a send decision.
+  const reading={barrier,promise:null};
+  reading.promise=collectJournalSnapshot(barrier).finally(()=>{
+    if(journalReadInFlight===reading)journalReadInFlight=null;
+  });
+  journalReadInFlight=reading;
+  return reading.promise;
+}
+async function collectJournalSnapshot(barrier) {
+  await barrier.catch(() => {});
+  const meta=(await chrome.storage.local.get(JOURNAL_META))[JOURNAL_META] || null;
+  if(meta && (!Number.isSafeInteger(meta.sequence)||meta.sequence<0))throw Error('Invalid journal sequence');
+  const events=[];
+  async function readKeys(keys) {
+    try { return await chrome.storage.local.get(keys); }
+    catch(error) {
+      // Chrome limits the size of one storage response. Split only reads;
+      // an unreadable individual event is surfaced, never skipped.
+      if(keys.length<=1)throw error;
+      const middle=Math.floor(keys.length/2);
+      return {...await readKeys(keys.slice(0,middle)),...await readKeys(keys.slice(middle))};
+    }
+  }
+  for(let first=1;first<=(meta?.sequence||0);first+=50) {
+    const keys=Array.from({length:Math.min(50,meta.sequence-first+1)},(_,i)=>`${JOURNAL_PREFIX}${String(first+i).padStart(12,'0')}`);
+    const values=await readKeys(keys);
+    for(const key of keys)if(values[key]!==undefined)events.push(values[key]);
+  }
+  return { ok: true, schema: 1, exportedAt: Date.now(), meta,
     storageError: journalFailure, storage: globalThis.ChatGPTStorage?.status() || null,
-    events: Object.entries(values).filter(([key]) => key.startsWith(JOURNAL_PREFIX)).map(([, value]) => value).sort((a,b) => a.sequence - b.sequence) };
+    events: events.sort((a,b) => a.sequence - b.sequence) };
 }
 let journalInitialization=null;
 function initializeJournal(reason) {

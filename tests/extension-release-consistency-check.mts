@@ -15,10 +15,10 @@ assert.equal(/const SCRIPT_VERSION = '([^']+)'/.exec(script)?.[1],manifest.versi
   'a bumped extension must replace its old injected content script');
 assert.ok(readme.includes('Version **'+manifest.version+'**'),'README release version must agree');
 assert.deepEqual([...manifest.permissions].sort(),
-  ['notifications','offscreen','scripting','storage','unlimitedStorage','webRequest'].sort(),
+  ['alarms','notifications','offscreen','scripting','storage','unlimitedStorage','webRequest'].sort(),
   'keep the reviewed minimal Chrome Web Store permissions');
 assert.deepEqual(manifest.host_permissions,['https://chatgpt.com/*']);
-for(const dependency of ['goal-lineage.js','goal-request-proof.js','reply-probe.js']) {
+for(const dependency of ['goal-lineage.js','goal-request-proof.js','goal-recovery-journal.js','handoff-acceptance-proof.js','reply-probe.js']) {
   assert.ok(packager.includes("'"+dependency+"'"),'Store ZIP must include '+dependency);
   assert.ok(read('extension/service-worker.js').includes("importScripts('"+dependency+"')"));
 }

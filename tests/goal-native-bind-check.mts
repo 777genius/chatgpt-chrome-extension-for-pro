@@ -105,10 +105,12 @@ for(const race of ['route','request','startedAt']) {
 {
  const h=await fixture();h.missingNative();assert.equal((await h.bind()).pending,true);assert.equal(h.binds.length,0);
 }
-{
- const h=await fixture();h.patchNative({userText:'Different sent objective'});
- await assert.rejects(()=>h.bind(),/точным запросом и текстом/);
- assert.equal(h.data['chatgpt-goal:'+chat],undefined);assert.equal(h.completions.length,0);
+for(const patch of [{userText:'Different sent objective'},{userSentAtMs:200001},{promptKey:'/c/native-goal-fixture|old-user'}]) {
+ const h=await fixture();h.patchNative(patch);
+ assert.equal((await h.bind()).pending,true,'mismatched native turn waits for historical proof');
+ assert.equal(h.binds.length,0,'a different turn cannot reach the durable bind');
+ assert.equal(h.data['chatgpt-goal-composer:7'].phase,'intent','retain original consent while waiting');
+ assert.equal(h.data['chatgpt-goal:'+chat],undefined);assert.equal(h.completions.length,0);assert.equal(h.messages.length,0);
 }
 {
  const h=await fixture();h.afterProbe(async()=>{await h.store.composerDisarm({tabId:7});});

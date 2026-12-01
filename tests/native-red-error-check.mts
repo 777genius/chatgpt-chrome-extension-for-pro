@@ -1,0 +1,57 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {createContext,runInContext} from 'node:vm';
+import {parseHTML} from 'linkedom';
+const probe=readFileSync('extension/page-probe.js','utf8');
+const terminal='Вы достигли максимальной длины этого обсуждения, но можете продолжить обсуждение, начав новый чат.';
+const {document,window}=parseHTML('<main data-app-shell-active-page="true"><article data-content-search-turn-key="latest"><div data-message-author-role="user" data-testid="user">Sent objective</div><aside role="alert" class="text-danger">Delivery timed out<button>Retry</button></aside></article><form data-composer-body><button data-testid="stop-button"></button></form></main>');
+Object.defineProperty(window.HTMLElement.prototype,'getClientRects',{value(){return [{width:200,height:20}];},configurable:true,writable:true});
+const alert=document.querySelector('aside')! as any,button=alert.querySelector('button')! as any;
+// Linkedom reverses sibling order across different-depth ancestors.
+alert.compareDocumentPosition=(node:Element)=>{
+ const nodes=Array.from(document.querySelectorAll('*'));
+ return nodes.indexOf(node)>nodes.indexOf(alert)?4:2;
+};
+const entry:any={id:'latest',isMostRecentTurn:true,isReadOnly:false,timestampTurns:[{role:'user',sentAtMs:100000}],turn:{status:'in_progress',items:[{type:'user-message',messageId:'native-user',message:'Sent objective'},{type:'assistant-message',messageId:'native-answer'}]}};
+const fiber:any={memoizedProps:{entry},return:null};button.__reactFiber$test=fiber;alert.__reactFiber$test=fiber;
+const context=createContext({document,URL,location:{origin:'https://chatgpt.com',pathname:'/c/synthetic',href:'https://chatgpt.com/c/synthetic'}});runInContext(probe,context);
+const inspect=()=>JSON.parse(JSON.stringify(runInContext('inspectChatError()',context)));
+assert.equal(inspect().action,'retry','current native red container does not need catalog IDs or legacy delivery flags');
+assert.equal(inspect().deliveryUserSentAtMs,100000);
+assert.equal(inspect().recoverySurface,'native-error');
+const binding=inspect().recoveryBinding;assert.equal(binding.userId,'native-user');assert.equal(binding.assistantId,'native-answer');
+for(const text of ['配信がタイムアウトしました','Unknown error','A different server error']){alert.firstChild!.textContent=text;assert.equal(inspect().action,'retry');}
+for(const field of ['isMostRecentTurn','isReadOnly']){const before=entry[field];entry[field]=!before;assert.equal(inspect().action,'unknown');entry[field]=before;}
+const article=alert.parentElement!;article.setAttribute('data-content-search-turn-key','older');assert.equal(inspect().action,'unknown');article.setAttribute('data-content-search-turn-key','latest');
+for(const attr of ['hidden','aria-hidden','inert']){article.setAttribute(attr,attr==='aria-hidden'?'true':'');assert.equal(inspect().action,'unknown');article.removeAttribute(attr);}
+article.classList.add('markdown');assert.equal(inspect().action,'unknown');article.classList.remove('markdown');
+document.querySelector('main')!.setAttribute('data-app-shell-active-page','false');assert.equal(inspect().action,'unknown');document.querySelector('main')!.setAttribute('data-app-shell-active-page','true');
+fiber.return={memoizedProps:{entry:structuredClone(entry)},return:null};assert.equal(inspect().action,'retry','equivalent React entry copies establish the same native contract');
+assert.deepEqual(inspect().recoveryBinding,binding);
+for(const change of [
+ (copy:any)=>{copy.turn.items[0].messageId='different-user';},
+ (copy:any)=>{copy.turn.items[1].messageId='different-assistant';},
+ (copy:any)=>{copy.timestampTurns[0].sentAtMs++;},
+ (copy:any)=>{copy.turn.status='complete';},
+ (copy:any)=>{copy.isReadOnly=true;},
+ (copy:any)=>{copy.isMostRecentTurn=false;}
+]){const copy=structuredClone(entry);change(copy);fiber.return.memoizedProps.entry=copy;assert.equal(inspect().action,'unknown','conflicting native identities cannot establish one current turn');}
+fiber.return=null;
+entry.turn.status='pending';assert.equal(inspect().action,'unknown','unsupported native turn status cannot authorize red recovery');entry.turn.status='in_progress';
+alert.getClientRects=()=>[];assert.equal(inspect().action,'unknown');delete alert.getClientRects;
+const newer=document.createElement('div');newer.setAttribute('data-message-author-role','user');document.querySelector('main')!.append(newer);assert.equal(inspect().action,'unknown');newer.remove();
+alert.firstChild!.textContent=terminal;fiber.memoizedProps.children={props:{id:'chatgptConversations.responseError.retry'}};
+assert.equal(inspect().action,'new-chat','exact terminal error wins even with a Retry CTA');
+assert.equal(inspect().localNavigation,'retry','terminal classification must preserve the actual local Retry action');
+assert.equal(runInContext('inspectChatError(0,true).localNavigation',context),'retry','history inspection must preserve the action distinction');
+fiber.memoizedProps.children=[{props:{id:'chatgptConversations.responseError.retry'}},{props:{id:'chatgptConversations.responseError.startNewChat'}}];
+assert.equal(inspect().localNavigation,'unverified','conflicting native controls must not be treated as verified navigation');
+delete fiber.memoizedProps.children;
+assert.equal(inspect().localNavigation,'unverified','unidentified local button cannot authorize navigation from terminal text alone');
+button.remove();assert.equal(inspect().action,'new-chat','buttonless terminal error remains terminal');assert.equal(inspect().localNavigation,undefined);alert.append(button);
+alert.firstChild!.textContent='Ordinary failure';let stops=0;document.querySelector('[data-testid="stop-button"]')!.addEventListener('click',()=>stops++);
+Object.assign(context,{binding});
+assert.equal(runInContext("inspectChatError(0,false,'stop-recovery','https://chatgpt.com/c/synthetic','/c/synthetic|user',binding).stopped",context),true);assert.equal(stops,1);
+(context as any).binding={...binding,userId:'changed-user'};
+assert.equal(runInContext("inspectChatError(0,false,'stop-recovery','https://chatgpt.com/c/synthetic','/c/synthetic|user',binding).ok",context),false);assert.equal(stops,1);
+console.log('PASS: current native red errors, terminal priority, visibility/order/binding and guarded native Stop');

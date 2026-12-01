@@ -42,18 +42,19 @@ function fake(pages:Fixture[],hook?:(method:string,session?:string)=>void) {
   return {call,calls,get gc(){return gc;},set hang(value:boolean){hang=value;}};
 }
 let serial=0;
-const options=(overrides:Partial<Options>={}):Options=>({...parseArgs([]),stateDir:join(root,`state-${++serial}`),timeoutMs:100,...overrides});
+const options=(overrides:Partial<Options>={}):Options=>({...parseArgs([]),stateDir:join(root,`state-${++serial}`),timeoutMs:100,gcTimeoutMs:100,...overrides});
 const ledger=async(dir:string)=>JSON.parse(await readFile(join(dir,'ledger.json'),'utf8'));
 try {
   // Each regression must fail independently on the reviewed implementation.
   const regressions:Array<[string,()=>Promise<void>]>=[
-    ['integer timeout',async()=>{assert.throws(()=>parseArgs(['--timeout-ms','1.5']),/invalid-options/);}],
+    ['integer timeout',async()=>{assert.throws(()=>parseArgs(['--timeout-ms','1.5']),/invalid-options/);assert.throws(()=>parseArgs(['--gc-timeout-ms','1.5']),/invalid-options/);assert.equal(parseArgs(['--timeout-ms','2000']).gcTimeoutMs,60000);}],
     ['non-http peer census',async()=>{
       const blank=page('blank','selected');blank.url='';blank.guardUrl='about:blank';blank.focused=true;
       const f=fake([page('selected'),blank]),report=await runMemory(options({collect:true}),f.call);
       assert.equal(report.pages.length,2,'empty/about:blank pages must participate in the peer census');
       assert.ok(f.calls.some(call=>call.method==='Runtime.getIsolateId'&&call.session==='session-blank'));
       assert.equal(f.gc,0,'a focused non-HTTP shared peer cannot be hidden from the collection guard');
+      assert.ok(!f.calls.some(call=>call.session==='session-blank'&&['Runtime.evaluate','Runtime.getHeapUsage','Memory.getDOMCounters'].includes(call.method)),'internal pages receive identity census only, never content inspection');
       assert.notEqual(report.pages.find(page=>page.target.targetId==='blank')?.reason,'url-changed','empty target URL is the about:blank document identity');
     }],
     ['unknown non-http peers',async()=>{
@@ -276,6 +277,97 @@ try {
       const alias=join(root,'bridge-link');await symlink(config,alias);await assert.rejects(connect(options({bridgeConfig:alias})),/file-not-private/);
       await assert.rejects(connect(options({cdp:'http://remote.example:9222'})),/invalid-local-endpoint/);
     } finally {await new Promise<void>(yes=>server.close(()=>yes()));}
+  }
+  // Native unloaded peers are proved by a complete browser-owned URL census,
+  // never inferred from Runtime timeouts or a permissive unknown-peer flag.
+  for(const scenario of ['census-failure','unloaded','missing','ambiguous','visible-unloaded','loaded-before-intent','loaded-after-intent','duplicate-loaded-sibling','duplicate-all-unloaded'] as const) {
+    const selected=page('native-selected'),peer=page('native-unloaded');
+    const sibling=page('native-sibling');
+    if(['duplicate-loaded-sibling','duplicate-all-unloaded'].includes(scenario))sibling.url=peer.url;
+    const pages=['duplicate-loaded-sibling','duplicate-all-unloaded'].includes(scenario)?[selected,peer,sibling]:[selected,peer];
+    const f=fake(pages,(method,session)=>{
+      if(method==='Runtime.getIsolateId'&&(session==='session-native-unloaded'||
+          scenario==='duplicate-all-unloaded'&&session==='session-native-sibling'))throw new MemoryFault('isolate-unknown');
+    });
+    let censusReads=0;
+    const census=async()=>{
+      if(scenario==='census-failure')throw new MemoryFault('native-metadata-unavailable');
+      censusReads++;
+      const loaded=scenario==='loaded-before-intent'&&censusReads>=2||scenario==='loaded-after-intent'&&censusReads>=3;
+      const rows=pages.map(p=>({url:p.url,loading:(p===peer||scenario==='duplicate-all-unloaded'&&p===sibling)&&!loaded?'unloaded':'loaded',
+        visibility:scenario==='visible-unloaded'&&p===peer?'visible':'hidden'}));
+      if(scenario==='missing')rows.pop();if(scenario==='ambiguous')rows.push({...rows.at(-1)!});
+      return rows;
+    };
+    const report=await runMemory(options({collect:true,maxTabs:1}),f.call,()=>5000000,census);
+    const success=scenario==='unloaded'||scenario==='duplicate-all-unloaded';
+    assert.equal(f.gc,success?1:0,scenario);
+    if(scenario==='census-failure'){assert.ok(report.errors.includes('native-metadata-unavailable'));assert.ok(!f.calls.some(c=>c.method==='Target.attachToTarget'),'failed native census must stop before probing potentially unloaded working tabs');}
+    if(success){assert.equal(report.unmeasuredPeerCount,0);assert.equal(report.pages.find(p=>p.target.targetId===peer.id)?.reason,'native-unloaded');}
+    if(scenario==='unloaded'||scenario==='duplicate-all-unloaded')
+      assert.ok(!f.calls.some(c=>c.method==='Target.attachToTarget'&&c.params.targetId===peer.id),'proven unloaded peers are not loaded or inspected');
+    if(scenario==='duplicate-all-unloaded')
+      assert.equal(report.pages.find(p=>p.target.targetId===sibling.id)?.reason,'native-unloaded','a URL cohort is attributable only when every peer is unknown and every native row is unloaded');
+    if(scenario==='duplicate-loaded-sibling') {
+      assert.equal(report.unmeasuredPeerCount,1,'a URL-only row cannot be attributed to the unknown peer when a known sibling shares that URL');
+      assert.notEqual(report.pages.find(p=>p.target.targetId===peer.id)?.reason,'native-unloaded');
+      assert.equal(report.groups.find(g=>g.isolateId===selected.isolate)?.reason,'unknown-peer-isolate');
+    }
+    if(scenario.startsWith('loaded-'))assert.equal(report.groups.find(g=>g.isolateId===selected.isolate)?.reason,'native-peer-state-changed');
+  }
+  {
+    const server=createServer(async(request,response)=>{let body='';for await(const chunk of request)body+=chunk;const command=JSON.parse(body);setTimeout(()=>{response.setHeader('Content-Type','application/json');response.end(JSON.stringify({result:command.method==='HeapProfiler.collectGarbage'?{}:{targetInfos:[]}}));},100);});
+    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    try {
+      const address=server.address();assert.ok(address&&typeof address!=='string');
+      const config=join(root,'separate-gc-budget.json');await writeFile(config,JSON.stringify({port:address.port,token:'synthetic-budget-token'}),{mode:0o600});
+      const connection=await connect(options({bridgeConfig:config,timeoutMs:30,gcTimeoutMs:2000}));
+      try {await assert.rejects(connection.call('Target.getTargets'),/bridge-transport-failed/);assert.deepEqual(await connection.call('HeapProfiler.collectGarbage'),{},'short metadata timeout must not discard a slower GC acknowledgement');}
+      finally {connection.close();}
+    } finally {await new Promise<void>(resolve=>server.close(()=>resolve()));}
+  }
+  // Full CLI wiring: the scheduler's --native-census path must actually pass
+  // fresh native metadata into policy and restore its diagnostic lease.
+  for(const active of [false,true]) {
+    const selected=page('cli-native-selected'),unloaded=page('cli-native-unloaded');selected.generating=active;
+    const f=fake([selected,unloaded]);let begins=0,ends=0,reads=0,gcRoutes=0;
+    const server=createServer(async(request,response)=>{
+      let body='';for await(const chunk of request)body+=chunk;const command=JSON.parse(body);
+      let result:any;
+      if(request.url==='/native/status')result={leaseActive:false};
+      else if(request.url==='/native/begin'){begins++;result={lease:'synthetic-cli-lease'};}
+      else if(request.url==='/native/census'){reads++;assert.equal(command.lease,'synthetic-cli-lease');result=[{url:selected.url,loading:'loaded',visibility:'hidden'},{url:unloaded.url,loading:'unloaded',visibility:'hidden'}];}
+      else if(request.url==='/native/end'){ends++;assert.equal(command.lease,'synthetic-cli-lease');result={restored:true};}
+      else {
+        if(command.method==='HeapProfiler.collectGarbage'){assert.equal(request.url,'/memory-gc');gcRoutes++;await new Promise(resolve=>setTimeout(resolve,300));}
+        result=await f.call(command.method,command.params,command.sessionId);
+      }
+      response.setHeader('Content-Type','application/json');response.end(JSON.stringify({result}));
+    });
+    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    try {
+      const address=server.address();assert.ok(address&&typeof address!=='string');
+      const config=join(root,'native-cli-'+active+'.json');await writeFile(config,JSON.stringify({port:address.port,token:'synthetic-native-cli-token',gcPath:'/memory-gc'}),{mode:0o600});
+      const script=resolve('scripts/chrome-memory.mts');
+      const result=await promisify(execFile)(process.execPath,[script,'--native-census','--bridge-config',config,'--state-dir',join(root,'native-cli-state-'+active),'--collect','--max-tabs','1','--timeout-ms','200','--gc-timeout-ms','2000'],{encoding:'utf8'});
+      const summary=JSON.parse(result.stdout);
+      assert.equal(summary.collectedIsolates,active?0:1);assert.equal(summary.nativeUnloadedPeers,1);assert.equal(summary.unmeasuredPeerCount,0);
+      assert.equal(begins,1);assert.equal(ends,1);assert.ok(reads>=1);assert.equal(gcRoutes,active?0:1);
+      assert.ok(!f.calls.some(c=>c.method==='Target.attachToTarget'&&c.params.targetId===unloaded.id),'native unloaded peer must never be loaded or probed');
+    }finally{await new Promise<void>(resolve=>server.close(()=>resolve()));}
+  }
+  {
+    const largest=page('rotate-large'),middle=page('rotate-middle'),smallest=page('rotate-small');
+    largest.heap=900*mb;middle.heap=800*mb;smallest.heap=700*mb;
+    const f=fake([largest,middle,smallest]),o=options({collect:true,maxTabs:1});
+    const chosen=[];
+    for(const at of [1000000,2000000,3000000]){
+      const report=await runMemory(o,f.call,()=>at);
+      chosen.push(report.groups.find(g=>g.gc)?.targetIds[0]);
+    }
+    assert.deepEqual(chosen,['rotate-large','rotate-middle','rotate-small'],'later runs must rotate through uncollected eligible heaps rather than repeat the largest after cooldown');
+    const fourth=await runMemory(o,f.call,()=>4000000);
+    assert.equal(fourth.groups.find(g=>g.gc)?.targetIds[0],'rotate-large','once every eligible heap was covered, restart with the oldest successful collection');
   }
   const allowed=new Set(['Target.getTargets','Target.attachToTarget','Target.detachFromTarget','Runtime.getIsolateId','Runtime.getHeapUsage','Runtime.evaluate','Memory.getDOMCounters','HeapProfiler.collectGarbage']);
   const final=fake([page('allowed')]);await runMemory(options({collect:true}),final.call);

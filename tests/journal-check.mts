@@ -23,8 +23,9 @@ assert.deepEqual(Array.from(result.events,(e:any)=>e.sequence),Array.from({lengt
 const payload='History\n'.repeat(5000);
 await append({kind:'handoff.navigating',operationId:'handoff',text:payload,sourceUrl:'https://chatgpt.com/c/source-chat'});
 await append({kind:'handoff.sending',operationId:'handoff',sourceUrl:'https://chatgpt.com/c/source-chat',targetUrl:'https://chatgpt.com/'});
+await append({kind:'send.authorized',operationId:'handoff',sourceUrl:'https://chatgpt.com/'});
 ctx=boot(); // Service worker suspension must retain active operation and sequence.
-await append({kind:'request.started',requestId:'r-1',sourceUrl:'https://chatgpt.com/'});
+await append({kind:'request.started',requestId:'r-1',eventAt:Date.now(),sourceUrl:'https://chatgpt.com/'});
 await append({kind:'handoff.sent',operationId:'handoff',sourceUrl:'https://chatgpt.com/c/source-chat',targetUrl:'https://chatgpt.com/c/target-chat'});
 await append({kind:'request.completed',requestId:'r-1',statusCode:200});
 result=await runInContext('readJournal()',ctx);

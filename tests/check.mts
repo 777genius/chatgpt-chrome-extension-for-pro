@@ -164,15 +164,15 @@ async function domCheck() {
   assert.equal(extras.sends.length,2,'explicit extra budget must allow exactly two sends');
   assert.match(extras.messages[0].retryReason,/Дополнительные автоповторы исчерпаны/);
   const run = setup();
-  const settledRetry=async(text:string)=>{
-    const start=run.logs.length;
-    await run.fail(text);
+  const settledRetry=async(text:string,owner=run)=>{
+    const start=owner.logs.length;
+    await owner.fail(text);
     // Observe the exact operation's durable outcome, not a page timer. A
     // loaded runner or slow journal can outlive fail()'s observation interval.
     await waitFor(()=>{
-      const planned=run.logs.slice(start).find(event=>event.kind==='retry.planned');
-      return planned&&run.committedLogs.some(event=>event.kind==='retry.finished'&&event.operationId===planned.operationId)&&
-        run.committedLogs.some(event=>event.kind==='retry.confirmed'&&event.operationId===planned.operationId);
+      const planned=owner.logs.slice(start).find(event=>event.kind==='retry.planned');
+      return planned&&owner.committedLogs.some(event=>event.kind==='retry.finished'&&event.operationId===planned.operationId)&&
+        owner.committedLogs.some(event=>event.kind==='retry.confirmed'&&event.operationId===planned.operationId);
     });
   };
   await settledRetry('Ошибка первая');
@@ -256,9 +256,10 @@ async function domCheck() {
   assert.equal(frozenTimers.document.querySelector('#prompt-textarea')!.textContent,'Draft survives background throttling');
   console.log('PASS: continuation and draft restoration with page timers completely disabled');
   const rolling = setup();
-  await rolling.fail('one'); rolling.advance(70000);
-  await rolling.fail('two'); rolling.advance(70000);
-  await rolling.fail('three');
+  await settledRetry('one',rolling); rolling.advance(70000);
+  rolling.delayNextPlan(1500); // Exceed fail()'s fixed sleep before advancing the virtual deadline.
+  await settledRetry('two',rolling); rolling.advance(70000);
+  await settledRetry('three',rolling);
   assert.equal(rolling.sends.length, 3, 'errors outside rolling two-minute window expire');
   assert.equal(rolling.messages.length, 0);
 
