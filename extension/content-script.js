@@ -1209,7 +1209,10 @@
         if(!record.targetUrl)return true;
         try {
           const expected=new URL(record.targetUrl),actual=new URL(location.href);
-          return expected.origin==='https://chatgpt.com'&&actual.origin===expected.origin&&actual.pathname===expected.pathname;
+          const expectedPath=expected.pathname.replace(/\\/$/,'')||'/';
+          const actualPath=actual.pathname.replace(/\\/$/,'')||'/';
+          return expected.origin==='https://chatgpt.com'&&actual.origin===expected.origin&&
+            (actualPath===expectedPath||expectedPath==='/'&&/^\\/c\\/[^/]+$/.test(actualPath));
         } catch {return false;}
       };
       if(!targetMatches())throw new Error('Целевой чат изменился до отправки; передача отменена');
