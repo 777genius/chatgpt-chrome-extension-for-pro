@@ -1205,6 +1205,14 @@
     let clicked = false;
     try {
       const record = handoffRecord;
+      const targetMatches=()=>{
+        if(!record.targetUrl)return true;
+        try {
+          const expected=new URL(record.targetUrl),actual=new URL(location.href);
+          return expected.origin==='https://chatgpt.com'&&actual.origin===expected.origin&&actual.pathname===expected.pathname;
+        } catch {return false;}
+      };
+      if(!targetMatches())throw new Error('Целевой чат изменился до отправки; передача отменена');
       let lastAttachmentStatus = '';
       const editor = await waitHandoff(() => {
         const node = composer();
@@ -1212,6 +1220,7 @@
       });
       const initialPath = location.pathname;
       const initialUrl = location.href;
+      if(!targetMatches())throw new Error('Целевой чат изменился во время подготовки; передача отменена');
       const existing = rawEditorText(editor);
       const verifyPreparation = () => {
         if (!runtimeAvailable() || location.href !== initialUrl || composer() !== editor ||

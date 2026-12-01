@@ -7,6 +7,7 @@ async function fixture(options:any={}) {
  const state:any={id:'handoff-fixture',stage:'failed',reason:'Не удалось дождаться готовности нового чата',sourceUrl:url,createdAt:100,...options.record};
  let route=options.url||'https://chatgpt.com/';
  let current=structuredClone(state),nativeCalls=0,goalCalls=0,writes=0;
+ let goalRecord=options.goalRecord?structuredClone(options.goalRecord):null;
  const events:any[]=[{kind:'handoff.navigating',sourceUrl:url,operationId:state.id},...(options.events||[])];
  const locks=new Map();
  const fn=new Function('handoffWrites','handoffKey','chrome','readJournal','controlChatComposer','goalController','appendJournal',body+';return recoverHandoffReadiness;')(
@@ -15,7 +16,10 @@ async function fixture(options:any={}) {
    tabs:{get:async()=>({url:route,status:options.status||'complete'})},
    scripting:{executeScript:async(params:any)=>{nativeCalls++;const action=params.args[0].action;return [{result:{ok:options.nativeOk!==false&&(options.seeded?action==='inspect-resumable-handoff':action==='inspect-empty-handoff')}}];}}
   },async()=>({ok:true,events,storageError:options.storageError||''}),()=>{},
-  {handoffPreparationReady:async()=>{goalCalls++;if(options.routeDuringGoal)route='https://chatgpt.com/c/new-manual';return {ok:options.goalOk!==false};}},async(e:any)=>events.push(e));
+  {handoffPreparationReady:async()=>{goalCalls++;if(options.routeDuringGoal)route='https://chatgpt.com/c/new-manual';return {ok:options.goalOk!==false};},
+   get:async()=>goalRecord?structuredClone(goalRecord):null},
+  async(e:any)=>{events.push(e);if(e.kind==='handoff.preparation_recovered'&&options.routeDuringJournal)route='https://chatgpt.com/c/new-manual';
+   if(e.kind==='handoff.preparation_recovered'&&options.pauseDuringJournal&&goalRecord)goalRecord.preHandoffPhase='paused';});
  const result=await fn(7,state);
  return {result,current,nativeCalls,goalCalls,writes,events,fn,state};
 }
@@ -47,3 +51,11 @@ for(const options of [{events:[{kind:'request.started',tabId:7,recordedAt:101,op
 console.log('Initial handoff readiness: exact no-send recovery, duplicate GET and unsafe-state refusals passed.');
 
 assert.equal((await fixture({routeDuringGoal:true})).writes,0,'route change during Goal preparation cannot resume old handoff');
+assert.equal((await fixture({routeDuringJournal:true})).writes,0,'route change during the final journal write cannot retarget a recovered handoff');
+const goalRecord={id:'goal-fixture',phase:'handoff',handoffId:'handoff-fixture',handoffTabId:7,
+  preHandoffPhase:'waiting',operation:null,pauseRequested:false,stopRequested:false,manualPending:null,
+  manualPendingQueue:[],manualOverride:false,deadlineAt:1000000};
+const bound=await fixture({record:{goalId:'goal-fixture',goalRequired:true},goalRecord});
+assert.equal(bound.current.stage,'navigating','an unchanged exact Goal binding can recover');
+const paused=await fixture({record:{goalId:'goal-fixture',goalRequired:true},goalRecord,pauseDuringJournal:true});
+assert.equal(paused.writes,0,'a Goal paused during journal I/O cannot be resumed by handoff recovery');

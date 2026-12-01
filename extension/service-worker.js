@@ -652,6 +652,24 @@ async function recoverHandoffReadiness(tabId, expected) {
     const record={...current,...(preservedDraft?{draft:preservedDraft}:{}),stage:'navigating',reason:'',preparationRecoveries:(current.preparationRecoveries||0)+1};
     await appendJournal({kind:'handoff.preparation_recovered',operationId:current.id,
       sourceUrl:current.sourceUrl,targetUrl:tab.url,recoveries:record.preparationRecoveries},{id:tabId});
+    // Journal I/O can yield while the user changes tabs, the saved handoff is
+    // replaced, or Goal is paused/stopped. Revalidate every owner after it.
+    const [latest,finalTab,latestGoal]=await Promise.all([
+      chrome.storage.local.get(key).then(value=>value[key]),
+      chrome.tabs.get(tabId).catch(()=>null),
+      goalController.get(current.sourceUrl).catch(()=>null)
+    ]);
+    const activeGoalBound=latestGoal?.phase==='handoff'&&latestGoal.handoffId===current.id&&
+      latestGoal.handoffTabId===tabId&&!latestGoal.operation&&!latestGoal.pauseRequested&&!latestGoal.stopRequested&&
+      !latestGoal.manualPending&&!(latestGoal.manualPendingQueue||[]).length&&!latestGoal.manualOverride&&
+      latestGoal.preHandoffPhase!=='paused';
+    const terminalGoalBound=!!latestGoal&&['completed','stopped','moved'].includes(latestGoal.phase)&&!latestGoal.operation;
+    const goalStillBound=current.goalId
+      ?latestGoal?.id===current.goalId&&(current.goalRequired!==false&&activeGoalBound||
+        current.goalRequired!==true&&terminalGoalBound)
+      :!latestGoal;
+    if(JSON.stringify(latest)!==JSON.stringify(current)||finalTab?.url!==tab.url||finalTab?.status!=='complete'||!goalStillBound)
+      return latest||current;
     await chrome.storage.local.set({[key]:record});
     return record;
   });
