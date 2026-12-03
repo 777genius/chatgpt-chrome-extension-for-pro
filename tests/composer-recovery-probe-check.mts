@@ -46,6 +46,8 @@ try{
   row.querySelector('[data-chatgpt-search-unit-key]')!.setAttribute('data-chatgpt-search-message-ids','user-'+i);
  }
  assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true).userId,'user-2');
+ assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',false,'/c/probe-recovery|user-0:0:user').absentPromptKey,null,
+   'a retained first-message row identity must not be declared absent');
  const messageRow=inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true,null,120000,null,'Message 1');
  assert.equal(messageRow.userId,'user-1');assert.equal(messageRow.historicalUserBound,true);
  assert.deepEqual(messageRow.recoveryTimeline.map((x:any)=>x.userId),['user-0','user-1','user-2']);
