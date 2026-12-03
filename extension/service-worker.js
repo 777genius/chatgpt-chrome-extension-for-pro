@@ -1471,8 +1471,8 @@ async function bindNativeComposerGoal(tabId,currentUrl,armId) {
   const result=await goalController.composerBind({tabId,armId,url:canonical,requestId:request.requestId,
     startedAt:request.startedAt,promptKey:native.promptKey,userId:native.userId,userText:native.userText,
     userSentAtMs:native.userSentAtMs,userVisibleText:native.userVisibleText,firstTurn:native.firstTurn,nativeVerified:true,
-    requestUserIdProof,proofStillCurrent:()=>{const value=manualRequestReceiptsByTab.get(tabId);
-      return value?.requestId===request.requestId&&value.startedAt===request.startedAt&&value.url===canonical&&value.submittedUserId===native.userId&&!value.operationId;}});
+    ...(requestUserIdProof?{requestUserIdProof:true,proofStillCurrent:()=>{const value=manualRequestReceiptsByTab.get(tabId);
+      return value?.requestId===request.requestId&&value.startedAt===request.startedAt&&value.url===canonical&&value.submittedUserId===native.userId&&!value.operationId;}}:{} )});
   // The first answer may have completed before the root chat received its
   // permanent URL. Replay that exact native completion through the coordinator.
   if(result.ok&&native.turnStatus==='complete'&&native.generating===false&&!native.hasError&&
