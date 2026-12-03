@@ -634,3 +634,21 @@ console.log('Pre-intent request observation: durable exact candidate, intent/nat
  assert.deepEqual(structuredClone(called),{tabId:7,preserveBoundGoal:true});
  assert.equal(forgottenStartTab,7,'closing the tab retires only its pending request-start observations');
 }
+
+// Popup Start and the trusted inline send share one Goal ownership boundary.
+// A slower native ACK must not let a second initial operation occupy its chat.
+for(const phase of ['armed','intent'])for(const sourceUrl of [root,saved]) {
+ const f=fixture();const arm=phase==='intent'?await f.intent(7,sourceUrl):(await f.store.composerArm({tabId:7,url:sourceUrl})).record.id;
+ const before=structuredClone(f.data[composerKey(7)]),eventCount=f.events.length;
+ await assert.rejects(f.store.start({url:saved,tabId:7,goal:'Competing popup objective',rules:'',maxContinuations:5,maxMinutes:30}),/message box|confirmation|подтверждения/i);
+ assert.deepEqual(f.data[composerKey(7)],before,'the original arm, intent, exact text and settings survive');
+ assert.equal(f.data[goalKey(saved)],undefined);assert.equal(f.events.length,eventCount);assert.equal(f.messages.length,0);
+ assert.ok(arm);
+}
+{
+ const f=fixture();const arm=await f.intent(7,other);
+ const result=await f.store.start({url:saved,tabId:7,goal:'Independent popup objective',rules:'',maxContinuations:5,maxMinutes:30});
+ assert.equal(result.ok,true,'a different saved chat does not inherit the pending intent');
+ assert.equal(f.data[composerKey(7)].id,arm);
+}
+console.log('Competing Goal Start: inline armed/intent ownership fences popup dispatch without losing text/settings; unrelated saved chat remains independent.');

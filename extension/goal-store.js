@@ -593,7 +593,15 @@
     }
     async function start({url,tabId,goal,rules,maxContinuations,maxMinutes}) {
       const target=requireUrl(url),config=policy.settings({goal,rules,maxContinuations,maxMinutes});
+      requireTab(tabId);
       const result=await serialize(async()=>{
+        const composer=await readComposer(tabId);
+        if(['armed','intent'].includes(composer?.phase)&&
+            (composer.url===target||composer.url==='https://chatgpt.com/'))
+          throw Object.assign(Error(composer.phase==='intent'
+            ?'Your message is already awaiting Goal confirmation. Do not start another Goal for this chat.'
+            :'Goal is enabled in the message box. Send your objective there, or turn it off before starting here.'),
+            {code:'GOAL_COMPOSER_PENDING'});
         const previous=await read(target);
         requireAvailable(previous);
         const time=now();
