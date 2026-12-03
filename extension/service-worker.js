@@ -1440,6 +1440,7 @@ async function bindNativeComposerGoal(tabId,currentUrl,armId) {
   let native=checked?.result;
   let requestUserIdProof=false;
   if(native?.ok&&native.isLatest===true&&native.isReadOnly===false&&
+      native.userSentAtMs===null&&native.nativeUserRequestIdentity===true&&
       ChatGPTGoalPolicy.submittedTextMatches(pending.intent.text,native.userText,native.userVisibleText,pending.intent.linkTargets)&&
       await verifySteeringGoalRequest(tabId,canonical,pending,request,native)) {
     const [again]=await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args:[canonical,true]});
