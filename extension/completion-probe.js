@@ -127,8 +127,11 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
     if(complete)recoveryTimeline=timeline;
   }
   const users=(entry.turn?.items||[]).filter(item=>item.type==='user-message');
-  const assistants=(entry.turn?.items||[]).filter(item=>item.type==='assistant-message'&&item.phase==='final_answer');
-  const user=historicalUserIndex===null?users.at(-1):users[historicalUserIndex],assistant=assistants.at(-1);
+  const user=historicalUserIndex===null?users.at(-1):users[historicalUserIndex];
+  const selectedUserIndex=(entry.turn?.items||[]).indexOf(user);
+  const assistants=(entry.turn?.items||[]).filter((item,index)=>index>selectedUserIndex&&
+    user?.steeringStatus!=='pending'&&item.type==='assistant-message'&&item.phase==='final_answer');
+  const assistant=assistants.at(-1);
   // Scheduled runs append assistant-only turns and can virtualize the
   // original user row. Recover its identity without certifying completion.
   const lastUserEntry=nativeEntries.findLast(candidate=>candidate.turn?.items?.some(item=>item.type==='user-message'));
@@ -163,6 +166,9 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
     visible(alert)&&!alert.closest('.markdown,pre,code,[data-markdown-text-style="assistant-message"]')&&
     !domUser.contains(alert)&&Boolean(domUser.compareDocumentPosition(alert)&4));
   const userTimes=(entry.timestampTurns||[]).filter(item=>item.role==='user');
+  const userTime=index=>Number.isFinite(users[index]?.sentAtMs)?users[index].sentAtMs:
+    userTimes.length===users.length&&Number.isFinite(userTimes[index]?.sentAtMs)?userTimes[index].sentAtMs:null;
+  const selectedUserTime=userTime(historicalUserIndex===null?users.length-1:historicalUserIndex);
   const firstUserSentAtMs=entryCount===1&&users.length===1&&userTimes.length===1?userTimes[0].sentAtMs:null;
   // Native turn aggregation can remain in_progress after an aborted stream,
   // even though the conversation controller has positively become inactive.
@@ -170,7 +176,7 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
   const aliasBindingVerified=conversationBinding?.url===expectedUrl&&
     /^local-chatgpt:[a-z0-9-]+$/.test(conversationBinding.alias||'')&&entry.conversationId===conversationBinding.alias&&
     user.messageId===conversationBinding.userId&&user.message===conversationBinding.userText&&
-    userTimes.at(-1)?.sentAtMs===conversationBinding.userSentAtMs;
+    selectedUserTime===conversationBinding.userSentAtMs;
   let nativeConversationInactive=false;
   for(let current=fiberKey&&element[fiberKey],depth=0;current&&depth<64;depth++,current=current.return) {
     const props=current.memoizedProps;
@@ -295,12 +301,15 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
         goalRawExact=true;
       }
     }
-    const sentAtMs=(historicalUserIndex===null?userTimes.at(-1):userTimes[historicalUserIndex])?.sentAtMs;
+    // Aggregates may contain queued steering messages but only one original
+    // timestamp. Never borrow that original time for a later user message.
+    const sentAtMs=selectedUserTime;
     const terminalCandidate=rawMarkerCandidate||wholeReference&&(
       /^GOAL(?:\\+)?_(?:COMPLETE|BLOCKED)$/.test(goalResponse)||
       /^::chatgpt-content-reference\{[^{}]+\}$/.test(goalResponse)&&['GOAL_COMPLETE','GOAL_BLOCKED'].includes(rendered?.textContent));
     const goalMarkerPending=!goalRawExact&&Boolean(terminalCandidate);
-    goalText={userText:typeof user.message==='string'?user.message:'',userVisibleText,userSentAtMs:Number.isFinite(sentAtMs)?sentAtMs:null,
+    goalText={nativeUserRequestIdentity:historicalUserIndex===null&&user.serverMessageId===user.messageId&&boundUnit(domUser,user,'user'),
+      userText:typeof user.message==='string'?user.message:'',userVisibleText,userSentAtMs:Number.isFinite(sentAtMs)?sentAtMs:null,
       ...(historicalUserIndex!==null?{recoveryTimeline,historicalUserBound:true}:{}),
       goalResponse,goalRawExact,goalMarkerPending};
   }
@@ -337,7 +346,7 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
   const terminalEmptyResponse=entry.turn.status==='complete'&&inactiveProof&&!generating&&!hasError&&!domAssistant&&users.length>0&&
     entry.turn.items.every(item=>['user-message','chatgpt-reasoning-group'].includes(item.type));
   return {ok:true,url,firstTurnMessageIds:Array.isArray(nativeEntries?.[0]?.turn?.messageIds)?nativeEntries[0].turn.messageIds.filter(id=>typeof id==='string'):[],
-    firstTurnResponseConfirmed:nativeEntries?.[0]?.turn?.items?.some(item=>item.type==='assistant-message'&&item.phase==='final_answer'&&item.completed===true)===true,firstServerMessageId:nativeEntries?.[0]?.turn?.firstServerMessageId||null,firstUserSentAtMs,lastUserSentAtMs:userTimes.at(-1)?.sentAtMs,firstTurn:entryCount===1,promptKey:location.pathname+'|'+userKey,assistantKey:assistantKey||'',userId:user.messageId,
+    firstTurnResponseConfirmed:nativeEntries?.[0]?.turn?.items?.some(item=>item.type==='assistant-message'&&item.phase==='final_answer'&&item.completed===true)===true,firstServerMessageId:nativeEntries?.[0]?.turn?.firstServerMessageId||null,firstUserSentAtMs,lastUserSentAtMs:userTime(users.length-1),firstTurn:entryCount===1,promptKey:location.pathname+'|'+userKey,assistantKey:assistantKey||'',userId:user.messageId,
     assistantId:assistant?.messageId||'',isLatest:entry.isMostRecentTurn===true,isReadOnly:entry.isReadOnly,
     reasoningFailed:entry.turn.status==='cancelled'&&
       entry.turn.items.some(item=>item.type==='chatgpt-reasoning-group')&&
