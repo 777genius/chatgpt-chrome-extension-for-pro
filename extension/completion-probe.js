@@ -309,7 +309,10 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
   let composerIdle=false,nativeControllerIdle=false,absentPromptKey=null;
   if(nativeConversationInactive||typeof failedPromptKey==='string'&&failedPromptKey.startsWith(location.pathname+'|')) {
     const key=typeof failedPromptKey==='string'?failedPromptKey.slice(location.pathname.length+1):'',match=/^(.*):(\d+):user$/.exec(key);
-    if(match&&nativeEntries&&!nativeEntries.some(item=>item.id===match[1]))absentPromptKey=failedPromptKey;
+    // A retained aggregate may be virtualized. Either native row identity
+    // prevents declaring its failed prompt absent, even without mounted DOM.
+    if(match&&nativeEntries&&!nativeEntries.some(item=>item.id===match[1]||
+        item.turn?.items?.[0]?.type==='user-message'&&item.turn.items[0].messageId===match[1]))absentPromptKey=failedPromptKey;
     const visibleIdle=node=>Boolean(node?.isConnected&&visible(node)&&!node.closest('[inert],[aria-hidden="true"],[data-app-shell-active-page="false"]'));
     const voice=Array.from(root.querySelectorAll('[data-composer-body] button')).find(node=>visibleIdle(node)&&!node.disabled&&node.getAttribute('aria-disabled')!=='true'&&node.getAttribute('aria-busy')!=='true'&&node.querySelector('use[href$="#codex-icon-voice-regular-20"]'));
     let nativeVoiceIdle=false;
