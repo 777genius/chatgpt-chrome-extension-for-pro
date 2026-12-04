@@ -20,6 +20,8 @@ assert.equal(inspect().action,'retry','current native red container does not nee
 assert.equal(inspect().deliveryUserSentAtMs,100000);
 assert.equal(inspect().recoverySurface,'native-error');
 const binding=inspect().recoveryBinding;assert.equal(binding.userId,'native-user');assert.equal(binding.assistantId,'native-answer');
+{const row=alert.parentElement!,next=row.nextSibling;row.after(alert);row.remove();assert.equal(inspect().action,'unknown','an unmounted native row cannot bind an orphaned banner');document.querySelector('main')!.insertBefore(row,next);row.append(alert);}
+
 // The current renderer keys the native row by its first message, not entry.id.
 {
  const row=alert.parentElement!,unit=row.querySelector('[data-message-author-role="user"]')!;

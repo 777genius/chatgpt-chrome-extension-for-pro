@@ -104,7 +104,7 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
     if(candidate?.isMostRecentTurn===true&&candidate.isReadOnly===false)recoveryEntry=candidate;
     for(const redCandidate of [entry,Array.isArray(props.entries)?props.entries.at(-1):null]) {
       if(!redCandidate?.id)continue;
-      if(boundRow(redCandidate)===alertContainer)boundRedIds.add(redCandidate.id);
+      if(alertContainer&&boundRow(redCandidate)===alertContainer)boundRedIds.add(redCandidate.id);
       // Retain every copy of the bound native aggregate, including a copy
       // whose first-message alias changed. Ignoring it would hide a conflict.
       const items=redCandidate.turn?.items||[];
@@ -117,7 +117,7 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
     // Active-turn input delivery errors may omit the retry button altogether.
     // Bind to the native latest writable turn and its exact rendered error;
     // Visible wording without this native binding never authorizes recovery.
-    if(i<16 && entry?.id&&boundRow(entry)===alertContainer && entry.isMostRecentTurn===true && entry.isReadOnly===false &&
+    if(i<16 && entry?.id&&alertContainer&&boundRow(entry)===alertContainer && entry.isMostRecentTurn===true && entry.isReadOnly===false &&
         entry.showRequestUserInputStatus===true && entry.showPendingLoadingMessage===false &&
         ['in_progress','complete'].includes(entry.turn?.status) && typeof entry.errorMessage==='string' &&
         entry.errorMessage.replace(/\s+/g,' ').trim()===visibleError && visibleError) {inputDeliveryError=true;inputDeliveryEntry=entry;}
@@ -161,7 +161,7 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
   const nativeAssistant=(recoveryEntry?.turn?.items||[]).filter(item=>item.type==='assistant-message'&&typeof item.messageId==='string'&&item.messageId).at(-1);
   const nativeUser=nativeUsers.at(-1);
   const recoveryContainer=alert.closest('[data-content-search-turn-key],[data-testid^="conversation-turn-"]');
-  const recoveryBinding=(recoverySurface||nativeRedSurface)&&boundRow(recoveryEntry)===recoveryContainer&&recoveryEntry?.id&&(nativeUser?.messageId||nativeAssistant)&&(!nativeUser||nativeUser.messageId)?{
+  const recoveryBinding=(recoverySurface||nativeRedSurface)&&recoveryContainer&&boundRow(recoveryEntry)===recoveryContainer&&recoveryEntry?.id&&(nativeUser?.messageId||nativeAssistant)&&(!nativeUser||nativeUser.messageId)?{
     kind:nativeUsers.length?'user':'assistant-only',url:location.origin+location.pathname,entryId:recoveryEntry.id,
     assistantId:nativeAssistant?.messageId||null,userId:nativeUser?.messageId||null}:null;
   if (recoveryAction === 'stop-recovery'||recoveryAction==='inspect-recovery') {
