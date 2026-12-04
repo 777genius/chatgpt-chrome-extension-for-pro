@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const SCRIPT_VERSION = '1.8.187';
+  const SCRIPT_VERSION = '1.8.192';
   if (globalThis.__chatgptNotifierVersion === SCRIPT_VERSION && globalThis.__chatgptNotifierAlive?.()) return;
   document.dispatchEvent(new document.defaultView.Event('chatgpt-notifier-retire-invalidated'));
   globalThis.__chatgptNotifierDispose?.();
@@ -362,6 +362,10 @@
   const RETRY_WINDOW_MS = 120000;
   let retryRestoredPath = '';
   let retryRestoreTask = null;
+  let retryRestoreGeneration = 0;
+  let retryRestoreStartedAt = 0;
+  let retryRestoreUrl = '';
+  let retryRestoreNextAt = 0;
   let retryTask = Promise.resolve();
   const pendingDrafts = new Map();
   let draftRestoreBusy = false;
@@ -375,26 +379,58 @@
     return retryStates.get(key);
   }
 
-  function retryStateReady() {
-    const path=location.pathname;
-    if(retryRestoredPath===path)return true;
-    if(retryRestoreTask)return false;
-    const url=location.href;
-    retryRestoreTask=runtimeMessage({type:'CHATGPT_RETRY_STATE',url}).then(result=>{
-      if(!runtimeAvailable()||location.pathname!==path)return;
-      if(!retryStates.has(path)) {
-        const saved=result?.ok&&result.state;
-        retryStates.set(path,{failures:(saved?.failures||[]).filter(at=>Date.now()-at<=RETRY_WINDOW_MS),
-          blocked:result?.ok!==true||Boolean(saved?.blocked),reason:saved?.reason||(result?.ok?'':'Не удалось восстановить журнал повторов'),
-          lastAttempt:!saved?.preparationRecovered&&saved?.lastPromptKey?`${saved.lastPromptKey}|${saved.lastAttemptId||''}`:'',
-          preparationDraftOperationId:saved?.preparationDraftOperationId||null,preparationDraftSequence:saved?.preparationDraftSequence||null,
-          restoredPromptKey:saved?.lastPromptKey||'',terminalHandled:Boolean(saved?.terminal),remainingRetries:saved?.remainingRetries,
-          repeatedError:saved?.repeatedError||'',sameErrorCount:saved?.sameErrorCount||0});
-      }
-      retryRestoredPath=path;
-    }).finally(()=>{
+  function retryStateReady(refreshBlocked=false) {
+    const path=location.pathname,url=location.href;
+    const state=retryStates.get(path);
+    const busy=()=>replacingDraft||stoppingRecovery||draftRestoreBusy||pendingDrafts.has(path)||
+      state?.retryPreparing||state?.goalPreparationRetry||state?.handoffGoalRetry||handoffBusy||handoffReconcileBusy||
+      ['navigating','preparing','sending','awaiting-confirmation'].includes(handoffRecord?.stage);
+    // A timeout permits another observation, never another send. The worker
+    // still owns no-click recovery, unknown outcomes and the retry budget.
+    if(retryRestoreTask&&(retryRestoreUrl!==url||
+        (refreshBlocked&&!busy()&&Date.now()-retryRestoreStartedAt>=30000))) {
+      retryRestoreGeneration+=1;
       retryRestoreTask=null;
-      if(runtimeAvailable())scheduleErrorCheck();
+    }
+    if(retryRestoredPath===path) {
+      if(!refreshBlocked||!state?.blocked||busy())return true;
+      retryRestoredPath='';
+    }
+    if(busy()){scheduleErrorCheck(1000);return false;}
+    if(retryRestoreTask)return false;
+    if(retryRestoreUrl===url&&Date.now()<retryRestoreNextAt) {
+      scheduleErrorCheck(retryRestoreNextAt-Date.now());return false;
+    }
+    const generation=++retryRestoreGeneration,token=watchToken;
+    const request=()=>[globalThis.__chatgptNotifierAttemptId,globalThis.__chatgptNotifierRequestId,
+      globalThis.__chatgptNotifierRequestStartedAt];
+    const expectedRequest=request();
+    // Compare contents too: retry guards mutate the existing object in place.
+    const values=state&&Object.entries(state).map(([key,value])=>[key,Array.isArray(value)?value.slice():value]);
+    const sameState=()=>retryStates.get(path)===state&&(!state||
+      Object.keys(state).length===values.length&&values.every(([key,value])=>Array.isArray(value)
+        ?Array.isArray(state[key])&&state[key].length===value.length&&value.every((v,i)=>v===state[key][i])
+        :state[key]===value));
+    let observationSucceeded=false,observationDelay=30000;
+    retryRestoreStartedAt=Date.now();retryRestoreUrl=url;
+    retryRestoreTask=runtimeMessage({type:'CHATGPT_RETRY_STATE',url}).then(result=>{
+      if(result?.ok===true){observationSucceeded=true;observationDelay=busy()?1000:150;}
+      if(!runtimeAvailable()||generation!==retryRestoreGeneration||location.href!==url||watchToken!==token||
+          !expectedRequest.every((value,i)=>value===request()[i])||!sameState()||busy()||result?.ok!==true)return;
+      const saved=result.state;
+      retryStates.set(path,{failures:(saved?.failures||[]).filter(at=>Date.now()-at<=RETRY_WINDOW_MS),
+        blocked:Boolean(saved?.blocked),reason:saved?.reason||'',
+        lastAttempt:!saved?.preparationRecovered&&saved?.lastPromptKey?`${saved.lastPromptKey}|${saved.lastAttemptId||''}`:'',
+        preparationDraftOperationId:saved?.preparationDraftOperationId||null,preparationDraftSequence:saved?.preparationDraftSequence||null,
+        restoredPromptKey:saved?.lastPromptKey||'',terminalHandled:Boolean(saved?.terminal),remainingRetries:saved?.remainingRetries,
+        repeatedError:saved?.repeatedError||'',sameErrorCount:saved?.sameErrorCount||0});
+      if(state?.blocked&&!saved?.blocked)visibleErrors.clear();
+      retryRestoredPath=path;
+    }).catch(()=>{}).finally(()=>{
+      if(generation!==retryRestoreGeneration)return;
+      retryRestoreTask=null;
+      retryRestoreNextAt=observationSucceeded?0:Date.now()+observationDelay;
+      if(runtimeAvailable())scheduleErrorCheck(observationDelay);
     });
     return false;
   }
@@ -1002,7 +1038,7 @@
         retryReadinessTimer=setTimeout(()=>{
           retryReadinessTimer=null;
           if(!runtimeAvailable()||location.pathname!==path||retryState()!==state)return;
-          retryStates.delete(path);retryRestoredPath='';visibleErrors.clear();scheduleErrorCheck();
+          retryStateReady(true);scheduleErrorCheck();
         },300000);
       }
 
@@ -1039,7 +1075,11 @@
       if(state.remainingRetries!=null)state.remainingRetries--;
     }
     const path = location.pathname;
-    retryTask = retryTask.then(() => retryAfterError(error, attempt, path, promptKey, state, requestId));
+    state.retryPreparing=(state.retryPreparing||0)+1;
+    retryTask = retryTask.then(async () => {
+      try {await retryAfterError(error, attempt, path, promptKey, state, requestId);}
+      finally {state.retryPreparing-=1;}
+    });
   }
 
   function rememberCompletionSendIntent() {
@@ -2392,6 +2432,7 @@
       // This browser-owned tick is already scheduled: inspect now, invalidate
       // only that pending scan, and leave all retry/send fences untouched.
       errorScanTimer=null;
+      retryStateReady(true);
       checkErrors();
       return;
     }

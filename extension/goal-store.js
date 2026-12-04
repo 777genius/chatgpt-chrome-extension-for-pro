@@ -222,7 +222,7 @@
     }
     // Keep the observed request with the consent intent, independent of the
     // bounded session cache. This grants no click and never adopts draft text.
-    async function composerRequest({tabId,armId,requestId,startedAt,url,submission}) {
+    async function composerRequest({tabId,armId,requestId,startedAt,url,submission,submittedUserId}) {
       requireTab(tabId);
       return serialize(async()=>{
         const current=await readComposer(tabId),intent=current?.intent;
@@ -248,11 +248,15 @@
             (url&&requirePage(url)!==current.url))return {ok:false};
         const witness=submission&&typeof submission.userId==='string'&&
           policy.submittedTextMatches(intent.text,submission.userText,null)?{userId:submission.userId,userText:submission.userText}:null;
-        const request={requestId,startedAt,url:url||current.url,...(witness?{submission:witness}:{})};
+        if(submission&&submittedUserId&&submission.userId!==submittedUserId)return {ok:false,record:current};
+        const identity=typeof submittedUserId==='string'&&/^[a-z0-9-]{16,64}$/i.test(submittedUserId)?submittedUserId:null;
+        const request={requestId,startedAt,url:url||current.url,...(witness?{submission:witness}:{}),...(identity?{submittedUserId:identity}:{})};
         if(current.request) {
           if(current.request.requestId!==requestId||current.request.startedAt!==startedAt||current.request.url!==request.url)
             return {ok:false,record:current};
-          if(!current.request.submission&&witness){const next={...current,request};await storage.set({[composerKey(tabId)]:next});return {ok:true,record:next};}
+          if(identity&&current.request.submittedUserId&&identity!==current.request.submittedUserId)return {ok:false,record:current};
+          if(identity&&!current.request.submittedUserId){const next={...current,request:{...current.request,...request}};await storage.set({[composerKey(tabId)]:next});return {ok:true,record:next};}
+          if(!current.request.submission&&witness){const next={...current,request:{...current.request,...request}};await storage.set({[composerKey(tabId)]:next});return {ok:true,record:next};}
           return {ok:!witness||JSON.stringify(current.request.submission)===JSON.stringify(witness),record:current};
         }
         const record={...current,request};
@@ -289,7 +293,7 @@
       });
     }
     async function composerBind({tabId,armId,url,requestId,startedAt,promptKey,userId,userText,userVisibleText,userSentAtMs,firstTurn,nativeVerified,recovery,
-        restoreArmed=false,userConfirmed=false,expectedComposer}) {
+        restoreArmed=false,userConfirmed=false,expectedComposer,requestUserIdProof=false,proofStillCurrent}) {
       requireTab(tabId);
       const target=requireUrl(url);
       return serialize(async()=>{
@@ -314,9 +318,13 @@
         if(current.requestCandidateAmbiguous)throw Error('Наблюдалось несколько запросов до сохранения ручного намерения Goal');
         if(current.request&&(current.request.requestId!==requestId||current.request.startedAt!==startedAt))
           throw Error('Ручная отправка Goal уже связана с другим запросом');
+        const identityProof=requestUserIdProof===true&&userSentAtMs===null&&current.url===target&&
+          current.intent.baselineKey!==''&&current.request?.submittedUserId===userId&&
+          current.request.requestId===requestId&&current.request.startedAt===startedAt&&
+          recovery===undefined&&!restoreArmed&&typeof proofStillCurrent==='function'&&proofStillCurrent()===true;
         if(nativeVerified!==true||typeof requestId!=='string'||!requestId||typeof userId!=='string'||!userId||
             !Number.isFinite(startedAt)||startedAt<intent.eventAt||startedAt-intent.eventAt>10000||
-            !Number.isFinite(userSentAtMs)||Math.abs(userSentAtMs-startedAt)>10000||
+            (!identityProof&&(!Number.isFinite(userSentAtMs)||Math.abs(userSentAtMs-startedAt)>10000))||
             typeof userText!=='string'||!userText.trim()||userText.length>10000||
             !policy.submittedTextMatches(intent.text,userText,userVisibleText,intent.linkTargets)||
             typeof promptKey!=='string'||promptKey===intent.baselineKey||
@@ -352,6 +360,7 @@
         // composer text. The worker proves the exact rendered submitted turn;
         // keep both forms so a replay cannot substitute a different payload.
         const binding={url:target,requestId,startedAt,promptKey,userId,userSentAtMs,
+          ...(identityProof?{bindingProof:'request-user-id'}:{}),
           userText,userVisibleText:typeof userVisibleText==='string'?userVisibleText:null,
           ...(recovery?{recovery}: {})};
         const sameBinding=value=>value&&Object.keys(binding).every(name=>name==='recovery'?
@@ -372,10 +381,13 @@
           expectedPromptKey:anchor?.promptKey||supplements.at(-1)?.promptKey||promptKey,lastCompletionKey:'',pendingCompletion:null,pauseRequested:false,stopRequested:false,
           ...(recovery?{supplements}:{}),
           handoffPending:false,handoffId:null,operation:null,manualStart:{...binding,tabId,sourceUrl:current.url}};
+        if(identityProof&&proofStillCurrent()!==true)throw Error('Запрос изменился до записи Goal');
         await event('manual_started',next,tabId,{text:userText,intentText:intent.text,userVisibleText:binding.userVisibleText,rules:next.rules,
           maxContinuations:next.maxContinuations,maxMinutes:next.maxMinutes,deadlineAt:next.deadlineAt,
           requestId,startedAt,promptKey,userId,userSentAtMs,composerSourceUrl:current.url,
+          ...(identityProof?{bindingProof:'request-user-id'}:{}),
           ...(recovery?{recoveredSupplements:supplements}: {})});
+        if(identityProof&&proofStillCurrent()!==true)throw Error('Запрос изменился до сохранения Goal');
         await storage.set({[key(target)]:next,[composerKey(tabId)]:record,[name]:{...binding,tabId}});
         return {ok:true,record,goal:view(next)};
       });
@@ -581,7 +593,15 @@
     }
     async function start({url,tabId,goal,rules,maxContinuations,maxMinutes}) {
       const target=requireUrl(url),config=policy.settings({goal,rules,maxContinuations,maxMinutes});
+      requireTab(tabId);
       const result=await serialize(async()=>{
+        const composer=await readComposer(tabId);
+        if(['armed','intent'].includes(composer?.phase)&&
+            (composer.url===target||composer.url==='https://chatgpt.com/'))
+          throw Object.assign(Error(composer.phase==='intent'
+            ?'Your message is already awaiting Goal confirmation. Do not start another Goal for this chat.'
+            :'Goal is enabled in the message box. Send your objective there, or turn it off before starting here.'),
+            {code:'GOAL_COMPOSER_PENDING'});
         const previous=await read(target);
         requireAvailable(previous);
         const time=now();

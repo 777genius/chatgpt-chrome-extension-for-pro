@@ -1316,7 +1316,7 @@ async function reconcileBlockedManualHandoff(tabId,url) {
       old.reason!=='Передача Goal остановлена: Не удалось дождаться готовности нового чата'||
       old.operation||old.manualPending||old.stopRequested||old.pauseRequested||old.preHandoffPhase==='paused'||Date.now()>=old.deadlineAt)return {ok:false};
   const journal=await readJournal();
-  if(!journal.ok||journal.storageError||journal.events.length!==journal.meta?.sequence||
+  if(!journal.ok||journal.storageError||!Array.isArray(journal.events)||journal.events.length!==journal.meta?.sequence||
       journal.events.some((e,i)=>e.sequence!==i+1))return {ok:false};
   const path=ChatGPTGoalLineage.traceManualSuccessor(journal.events,tabId,source,old.handoffId);
   if(!path||path.targetUrl!==target||path.handoffs.length>19)return {ok:false};
@@ -1402,6 +1402,21 @@ async function restoreArmedComposerGoal(tabId,currentUrl,armId) {
       nativeMarkerPending:fresh.goalMarkerPending===true,nativeVerified:true});
   return {ok:result.ok,url,tabId,composer:result.record,record:await goalController.get(url)};
 }
+// A queued steering user can have no per-message time. Correlate its exact
+// parser-observed ID with a committed manual request; this grants no send.
+async function verifySteeringGoalRequest(tabId,url,pending,request,native) {
+  if(pending.url!==url||!pending.intent?.baselineKey||request.operationId||
+      typeof request.submittedUserId!=='string'||native?.userId!==request.submittedUserId||
+      native.nativeUserRequestIdentity!==true||native.userSentAtMs!==null)return false;
+  const observation=goalRequestObservations.get(tabId);
+  if(observation){try{await observation;}catch{return false;}}
+  const journal=await readJournal();
+  if(!journal.ok||journal.storageError||journal.events.length!==journal.meta?.sequence||
+      journal.events.some((e,i)=>e.sequence!==i+1))return false;
+  const rows=journal.events.filter(e=>e.kind==='request.started'&&(e.tabId===tabId||e.sourceUrl===url));
+  const exact=rows.filter(e=>e.tabId===tabId&&e.sourceUrl===url&&e.requestId===request.requestId&&e.eventAt===request.startedAt);
+  return exact.length===1&&!exact[0].operationId&&rows.at(-1)===exact[0];
+}
 async function bindNativeComposerGoal(tabId,currentUrl,armId) {
   const pending=await goalController.composerGet({tabId});
   const canonical=ChatGPTGoalPolicy.canonical(currentUrl);
@@ -1422,15 +1437,29 @@ async function bindNativeComposerGoal(tabId,currentUrl,armId) {
     startedAt:request.startedAt,url:request.url});
   if(!canonical)return waiting();
   const [checked]=await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args:[canonical,true]});
-  const native=checked?.result;
+  let native=checked?.result;
+  let requestUserIdProof=false;
+  if(native?.ok&&native.isLatest===true&&native.isReadOnly===false&&
+      native.userSentAtMs===null&&native.nativeUserRequestIdentity===true&&
+      ChatGPTGoalPolicy.submittedTextMatches(pending.intent.text,native.userText,native.userVisibleText,pending.intent.linkTargets)&&
+      await verifySteeringGoalRequest(tabId,canonical,pending,request,native)) {
+    const [again]=await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args:[canonical,true]});
+    const fresh=again?.result;
+    if(!fresh?.ok||fresh.isLatest!==true||fresh.isReadOnly!==false||fresh.nativeUserRequestIdentity!==true||
+        fresh.userId!==native.userId||fresh.promptKey!==native.promptKey||fresh.userText!==native.userText||fresh.userSentAtMs!==null)return waiting();
+    const saved=await goalController.composerRequest({tabId,armId,requestId:request.requestId,startedAt:request.startedAt,
+      url:canonical,submittedUserId:request.submittedUserId});
+    if(!saved.ok)return waiting();
+    native=fresh;requestUserIdProof=true;
+  }
   if(!native?.ok&&native?.reason==='bound-messages-missing'&&pending.url==='https://chatgpt.com/'&&pending.intent?.baselineKey==='')
     return recoverNativeComposerGoal(tabId,canonical,pending);
   if(!native?.ok||native.isLatest!==true||native.isReadOnly!==false||!native.userId||
-      typeof native.userText!=='string'||!native.promptKey||!Number.isFinite(native.userSentAtMs))return waiting();
+      typeof native.userText!=='string'||!native.promptKey||!requestUserIdProof&&!Number.isFinite(native.userSentAtMs))return waiting();
   // An existing chat can advance to another user turn while its volatile
   // receipt still names the original request. Recover the saved intent from
   // the ordered native timeline instead of passing a different turn to bind.
-  if(Math.abs(native.userSentAtMs-request.startedAt)>10000||native.promptKey===pending.intent.baselineKey||
+  if(!requestUserIdProof&&Math.abs(native.userSentAtMs-request.startedAt)>10000||native.promptKey===pending.intent.baselineKey||
       !ChatGPTGoalPolicy.submittedTextMatches(pending.intent.text,native.userText,native.userVisibleText,pending.intent.linkTargets))
     return typeof recoverNativeComposerGoal==='function'?recoverNativeComposerGoal(tabId,canonical,pending):waiting();
   const live=ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url),
@@ -1441,7 +1470,9 @@ async function bindNativeComposerGoal(tabId,currentUrl,armId) {
     return {ok:false,error:'Запрос отправлен в другой чат'};
   const result=await goalController.composerBind({tabId,armId,url:canonical,requestId:request.requestId,
     startedAt:request.startedAt,promptKey:native.promptKey,userId:native.userId,userText:native.userText,
-    userSentAtMs:native.userSentAtMs,userVisibleText:native.userVisibleText,firstTurn:native.firstTurn,nativeVerified:true});
+    userSentAtMs:native.userSentAtMs,userVisibleText:native.userVisibleText,firstTurn:native.firstTurn,nativeVerified:true,
+    ...(requestUserIdProof?{requestUserIdProof:true,proofStillCurrent:()=>{const value=manualRequestReceiptsByTab.get(tabId);
+      return value?.requestId===request.requestId&&value.startedAt===request.startedAt&&value.url===canonical&&value.submittedUserId===native.userId&&!value.operationId;}}:{} )});
   // The first answer may have completed before the root chat received its
   // permanent URL. Replay that exact native completion through the coordinator.
   if(result.ok&&native.turnStatus==='complete'&&native.generating===false&&!native.hasError&&

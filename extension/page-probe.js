@@ -45,9 +45,28 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
   let historyNativeState = null;
   let recoveryEntry = null;
   let inputDeliveryError = false,inputDeliveryEntry=null;
-  const redEntries=new Map();
+  const redEntries=new Map(),boundRedIds=new Set();
+  const rowKey=node=>node?.getAttribute('data-content-search-turn-key')||node?.getAttribute('data-testid');
+  function boundRow(candidate) {
+    if(!candidate?.id)return null;
+    const first=candidate.turn?.items?.[0],firstId=first?.type==='user-message'?first.messageId:null;
+    const scope=document.querySelector('[data-app-shell-active-page="true"]')||document;
+    const rows=Array.from(scope.querySelectorAll('[data-content-search-turn-key],[data-testid^="conversation-turn-"]')).filter(node=>{
+      if(rowKey(node)===candidate.id)return true;
+      if(!firstId||rowKey(node)!==firstId)return false;
+      const unit=node.querySelector('[data-chatgpt-search-unit-key$=":user"]');
+      const ids=new Set((unit?.getAttribute('data-chatgpt-search-message-ids')||'').split(/\s+/).filter(Boolean));
+      return unit?.getAttribute('data-chatgpt-search-unit-key')===firstId+':0:user'&&ids.size===1&&ids.has(firstId);
+    });
+    return rows.length===1?rows[0]:null;
+  }
+  function userTime(candidate,index=null) {
+    const users=(candidate?.turn?.items||[]).filter(item=>item.type==='user-message');
+    const at=index===null?users.length-1:index,times=(candidate?.timestampTurns||[]).filter(item=>item.role==='user');
+    return Number.isFinite(users[at]?.sentAtMs)?users[at].sentAtMs:
+      users.length===times.length&&Number.isFinite(times[at]?.sentAtMs)?times[at].sentAtMs:null;
+  }
   const alertContainer=alert.closest('[data-content-search-turn-key],[data-testid^="conversation-turn-"]');
-  const alertContainerKey=alertContainer?.getAttribute('data-content-search-turn-key')||alertContainer?.getAttribute('data-testid');
   const errorCopy=alert.cloneNode(true);
   errorCopy.querySelectorAll('button,[role="button"],[aria-hidden="true"]').forEach(node=>node.remove());
   const visibleError=String(errorCopy.textContent||'').replace(/\s+/g,' ').trim();
@@ -83,22 +102,22 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
     const entry=props.entry;
     const candidate=entry?.isMostRecentTurn===true?entry:Array.isArray(props.entries)?props.entries.at(-1):null;
     if(candidate?.isMostRecentTurn===true&&candidate.isReadOnly===false)recoveryEntry=candidate;
-    const redCandidate=entry?.id===alertContainerKey?entry:Array.isArray(props.entries)?props.entries.at(-1):null;
-    if(redCandidate?.id&&redCandidate.id===alertContainerKey) {
-      // React may copy entry props between ancestors. Compare only the compact
-      // native recovery contract; identical copies are not conflicting turns.
+    for(const redCandidate of [entry,Array.isArray(props.entries)?props.entries.at(-1):null]) {
+      if(!redCandidate?.id)continue;
+      if(alertContainer&&boundRow(redCandidate)===alertContainer)boundRedIds.add(redCandidate.id);
+      // Retain every copy of the bound native aggregate, including a copy
+      // whose first-message alias changed. Ignoring it would hide a conflict.
       const items=redCandidate.turn?.items||[];
       const users=items.filter(item=>item.type==='user-message').map(item=>item.messageId??null);
       const assistant=items.filter(item=>item.type==='assistant-message'&&typeof item.messageId==='string'&&item.messageId).at(-1)?.messageId||null;
-      const sentAt=redCandidate.timestampTurns?.filter(item=>item.role==='user').at(-1)?.sentAtMs;
       const signature=JSON.stringify([redCandidate.id,redCandidate.isMostRecentTurn,redCandidate.isReadOnly,
-        redCandidate.turn?.status,users,assistant,Number.isFinite(sentAt)?sentAt:null]);
+        redCandidate.turn?.status,users,assistant,userTime(redCandidate)]);
       redEntries.set(signature,redCandidate);
     }
     // Active-turn input delivery errors may omit the retry button altogether.
     // Bind to the native latest writable turn and its exact rendered error;
     // Visible wording without this native binding never authorizes recovery.
-    if(i<16 && entry?.id&&alertContainerKey===entry.id && entry.isMostRecentTurn===true && entry.isReadOnly===false &&
+    if(i<16 && entry?.id&&alertContainer&&boundRow(entry)===alertContainer && entry.isMostRecentTurn===true && entry.isReadOnly===false &&
         entry.showRequestUserInputStatus===true && entry.showPendingLoadingMessage===false &&
         ['in_progress','complete'].includes(entry.turn?.status) && typeof entry.errorMessage==='string' &&
         entry.errorMessage.replace(/\s+/g,' ').trim()===visibleError && visibleError) {inputDeliveryError=true;inputDeliveryEntry=entry;}
@@ -117,7 +136,9 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
   };
   const newerUser=Array.from(root.querySelectorAll('[data-chatgpt-search-unit-key$=":user"], [data-message-author-role="user"], [data-turn="user"]'))
     .some(node=>visibleNative(node)&&(alert.contains(node)||Boolean(alert.compareDocumentPosition(node)&4)));
-  const nativeRedEntry=redEntries.size===1?redEntries.values().next().value:null;
+  const matchingRedEntries=[...redEntries.values()].filter(candidate=>boundRedIds.has(candidate.id));
+  const nativeRedEntry=boundRedIds.size===1&&matchingRedEntries.length===1?matchingRedEntries[0]:null;
+  if(inputDeliveryError&&!nativeRedEntry){inputDeliveryError=false;inputDeliveryEntry=null;}
   const nativeRedSurface=Boolean(alert.matches('aside[role="alert"].text-danger')&&root.contains(alert)&&visibleNative(alert)&&
     !alert.closest('.markdown,pre,code,[data-markdown-text-style="assistant-message"]')&&!newerUser&&
     nativeRedEntry?.isMostRecentTurn===true&&nativeRedEntry.isReadOnly===false&&['in_progress','complete'].includes(nativeRedEntry.turn?.status));
@@ -134,14 +155,13 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
     (!messageIds.has('chatgptConversations.responseError.startNewChat')||messageIds.has('chatgptConversations.responseError.retry'))
     ?{localNavigation:messageIds.has('chatgptConversations.responseError.retry')&&!messageIds.has('chatgptConversations.responseError.startNewChat')?'retry':'unverified'}:{};
   if(nativeRedSurface)recoveryEntry=nativeRedEntry;
-  const deliveryTimestamp=(nativeRedSurface?nativeRedEntry:inputDeliveryEntry)?.timestampTurns?.filter(item=>item.role==='user').at(-1)?.sentAtMs;
+  const deliveryTimestamp=userTime(nativeRedSurface?nativeRedEntry:inputDeliveryEntry);
   const deliveryUserSentAtMs=Number.isFinite(deliveryTimestamp)?deliveryTimestamp:null;
   const nativeUsers=(recoveryEntry?.turn?.items||[]).filter(item=>item.type==='user-message');
   const nativeAssistant=(recoveryEntry?.turn?.items||[]).filter(item=>item.type==='assistant-message'&&typeof item.messageId==='string'&&item.messageId).at(-1);
   const nativeUser=nativeUsers.at(-1);
   const recoveryContainer=alert.closest('[data-content-search-turn-key],[data-testid^="conversation-turn-"]');
-  const recoveryContainerKey=recoveryContainer?.getAttribute('data-content-search-turn-key')||recoveryContainer?.getAttribute('data-testid');
-  const recoveryBinding=(recoverySurface||nativeRedSurface)&&recoveryContainerKey===recoveryEntry?.id&&recoveryEntry?.id&&(nativeUser?.messageId||nativeAssistant)&&(!nativeUser||nativeUser.messageId)?{
+  const recoveryBinding=(recoverySurface||nativeRedSurface)&&recoveryContainer&&boundRow(recoveryEntry)===recoveryContainer&&recoveryEntry?.id&&(nativeUser?.messageId||nativeAssistant)&&(!nativeUser||nativeUser.messageId)?{
     kind:nativeUsers.length?'user':'assistant-only',url:location.origin+location.pathname,entryId:recoveryEntry.id,
     assistantId:nativeAssistant?.messageId||null,userId:nativeUser?.messageId||null}:null;
   if (recoveryAction === 'stop-recovery'||recoveryAction==='inspect-recovery') {
@@ -247,7 +267,6 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
   for (let entryIndex=captureStart;entryIndex<entries.length;entryIndex++) {
     const entry=entries[entryIndex];
     const turnId=`native-turn:${entryIndex}`;
-    const userTimes=(entry.timestampTurns||[]).filter(t=>t.role==='user');
     let userIndex=0;
     for (const [itemIndex,item] of (entry.turn?.items || []).entries()) {
       // Agent turns can expose user-facing progress as completed preambles
@@ -263,9 +282,9 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
       const role = item.type === 'user-message' ? 'user'
         : eligibleAssistant(item) ? 'assistant' : null;
       if (role) {
-        const sentAtMs=role==='user'?userTimes[userIndex++]?.sentAtMs:undefined;
+        const sentAtMs=role==='user'?userTime(entry,userIndex++):undefined;
         all.push({ role, text:role==='user'&&typeof item.message==='string'?item.message:'',...(role==='assistant'?{nativeAssistant:item}:{}), id: item.messageId || `${entry.id}:${historyOffset+all.length}`,turnId,
-          ...(role==='user'?{promptKey:location.pathname+'|'+entry.id+':'+itemIndex+':user'}:{}),
+          ...(role==='user'?{promptKey:location.pathname+'|'+(rowKey(boundRow(entry))||entry.id)+':'+itemIndex+':user'}:{}),
           ...(Number.isFinite(sentAtMs)?{sentAtMs}:{}) });
       }
     }

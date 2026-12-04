@@ -72,7 +72,7 @@ console.log('stuck-loader native latest-turn binding: passed');
  const nativeAssistant={type:'assistant-message',messageId:'latest-assistant-id',phase:'final_answer',completed:true,content:'GOAL_COMPLETE',
   contentReferences:[] as {model_dil_v2?:{fallbackMarkdown?:string}}[]};
  const latest={id:'latest-turn',isMostRecentTurn:true,isReadOnly:false,errorMessage:null,
-  timestampTurns:[{role:'user',sentAtMs:100000},{role:'assistant',sentAtMs:100001},{role:'user',sentAtMs:100002}],
+  timestampTurns:[{role:'user',sentAtMs:100002},{role:'assistant',sentAtMs:100003}],
   turn:{status:'complete',items:[nativeUser,nativeAssistant]}};
  const element=document.querySelector('[data-content-search-turn-key]')!;
  (element as unknown as Record<string,unknown>).__reactFiber$fixture={memoizedProps:{entries:[{...latest,id:'older-turn'},latest]},return:null};
