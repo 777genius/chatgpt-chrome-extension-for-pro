@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createContext,runInContext} from 'node:vm';
+import {parseHTML} from 'linkedom';
 type V=Record<string,any>;
 const url='https://chatgpt.com/c/historical-ack-fixture',prefix='/c/historical-ack-fixture|';
 async function fixture(){
@@ -59,17 +60,38 @@ const proofFactory=worker.slice(worker.indexOf('function goalRecoveryProof('),wo
 const journalSource=readFileSync('extension/journal-store.js','utf8');
 const ingressSource=journalSource.slice(journalSource.indexOf('const journalIngressByTab ='),journalSource.indexOf('async function hasProvisionalGoalCAS('));
 const reconciliation=worker.slice(worker.indexOf('const goalAckProofs='),worker.indexOf('async function reconcileAcceptedHandoffGoal('));
-async function workerFixture(){
+function nativeHistoryProbe(text:string,extra:V={}) {
+ const {document,window}=parseHTML('<html><body><main data-app-shell-active-page="true"></main></body></html>');
+ Object.defineProperty(window.HTMLElement.prototype,'getClientRects',{configurable:true,value(){return [{width:200,height:30}];}});
+ const entries:V[]=[{id:'accepted',userId:'accepted-id',text:extra.wrongText?'Different accepted text':text,at:extra.at??2700},
+  ...(extra.duplicate?[{id:'duplicate',userId:'duplicate-id',text,at:2800}]:[]),
+  {id:'manual',userId:'manual-id',text:'Sent clarification',at:29900}].map((item,index,array)=>({
+   id:item.id,conversationId:'historical-ack-fixture',isMostRecentTurn:index===array.length-1,isReadOnly:false,
+   timestampTurns:[{role:'user',sentAtMs:item.at}],turn:{status:'in_progress',items:[{type:'user-message',messageId:item.userId,message:item.text}]}}));
+ for(const entry of entries) {
+  const row=document.createElement('article');row.setAttribute('data-content-search-turn-key',entry.id);
+  const user=document.createElement('div');user.setAttribute('data-chatgpt-search-unit-key',entry.id+':0:user');
+  user.setAttribute('data-chatgpt-search-message-ids',entry.turn.items[0].messageId);user.textContent=entry.turn.items[0].message;
+  row.append(user);document.querySelector('main')!.append(row);
+  (row as any).__reactFiber$fixture={memoizedProps:{entries},return:null};
+ }
+ const ctx=createContext({document,URL,location:{origin:'https://chatgpt.com',href:url,pathname:'/c/historical-ack-fixture'}});
+ runInContext(readFileSync('extension/completion-probe.js','utf8'),ctx);
+ return (args:unknown[])=>{ctx.probeArgs=args;return runInContext('inspectCompletedTurn(...probeArgs)',ctx);};
+}
+async function workerFixture(extra:V={}){
  const h=await fixture(),op=h.record.operation;
- const historical:V={ok:true,url,nativeConversationId:'historical-ack-fixture',isReadOnly:false,userId:'accepted-id',userText:op.text,promptKey:prefix+'accepted',
-  recoveryTimeline:[{userId:'accepted-id',userText:op.text,userSentAtMs:2000,promptKey:prefix+'accepted'},
+ const historical:V={ok:true,url,nativeConversationId:'historical-ack-fixture',isReadOnly:false,userId:'accepted-id',userText:op.text,userSentAtMs:20000,promptKey:prefix+'accepted',
+  recoveryTimeline:[{userId:'accepted-id',userText:op.text,userSentAtMs:20000,promptKey:prefix+'accepted'},
    {userId:'manual-id',userText:'Sent clarification',userSentAtMs:29900,promptKey:prefix+'manual'}]};
  const latest:V={ok:true,url,nativeConversationId:'historical-ack-fixture',isLatest:true,isReadOnly:false,userId:'manual-id',userText:'Sent clarification',
   userSentAtMs:29900,promptKey:prefix+'manual',generating:true,turnStatus:'in_progress'};
+ const submittedText=extra.realProbe?op.text.replace('Keep this exact objective','Keep this exact [objective](https://example.test/objective)'):op.text;
+ const realProbe=extra.realProbe?nativeHistoryProbe(submittedText,extra):null;
  const events:V[]=[{kind:'goal.started',goalId:h.record.id,phase:'preparing',operationId:op.id,tabId:7,sourceUrl:url,recordedAt:1000},
   {kind:'send.authorized',operationId:op.id,tabId:7,sourceUrl:url,recordedAt:1900},
-  {kind:'send.dispatched',operationId:op.id,tabId:7,sourceUrl:url,requestedText:op.text,text:op.text,recordedAt:2100},
-  {kind:'request.started',operationId:op.id,tabId:7,sourceUrl:url,requestId:'own-request',eventAt:20000},
+  {kind:'send.dispatched',operationId:op.id,tabId:7,sourceUrl:url,requestedText:op.text,text:submittedText,recordedAt:2100},
+  {kind:'request.started',operationId:op.id,tabId:7,sourceUrl:url,requestId:'own-request',eventAt:extra.realProbe?2700:20000},
   {kind:'request.started',operationId:null,tabId:7,sourceUrl:url,requestId:'manual-request',eventAt:30000}]
   .map((event,index)=>({...event,schema:1,sequence:index+1}));
  let live=url,probes=0,onLast:(()=>void)|null=null,ackCalls=0,ackOk=true,journalReads=0,journalError=false;
@@ -87,7 +109,7 @@ async function workerFixture(){
   confirmNativeGoalSend:async()=>{ackCalls++;return {ok:ackOk};},
   inspectCompletedTurn:function(){},ChatGPTGoalPolicy:{canonical:(u:string)=>u},
   chrome:{storage:{local:storage},tabs:{get:async()=>({url:live})},
-   scripting:{executeScript:async({args}:V)=>{probes++;if(probes===3)onLast?.();return [{result:structuredClone(args[3]?historical:latest)}];}}}});
+   scripting:{executeScript:async({args}:V)=>{probes++;if(probes===3)onLast?.();return [{result:structuredClone(realProbe?realProbe(args):args[3]?historical:latest)}];}}}});
  for(const name of ['goal-policy.js','goal-recovery-journal.js'])runInContext(readFileSync('extension/'+name,'utf8'),ctx);
  ctx.retryDraftUrl=(value:string)=>ctx.ChatGPTGoalPolicy.canonical(value);
  runInContext(ingressSource,ctx);runInContext(proofFactory,ctx);runInContext(reconciliation,ctx);
@@ -131,13 +153,14 @@ for(const flag of ['stopRequested','pauseRequested','manualOverride','manualPend
  assert.equal(goal.supplements[0].text,'Sent clarification');assert.equal(h.sends.length,before);
  assert.equal(await h.run(),undefined,'a second observer sees the consumed operation, never another recovery');
 }
-for(const scenario of ['duplicate-request','unknown-later-send','missing-manual','unrendered-history','wrong-native-text','route-race','goal-race','native-race']) {
+for(const scenario of ['duplicate-request','unknown-later-send','missing-manual','unrendered-history','wrong-native-text','wrong-native-time','route-race','goal-race','native-race']) {
  const h=await workerFixture();
  if(scenario==='duplicate-request')h.events.push({...h.events.find(event=>event.requestId==='own-request'),requestId:'second-owned'});
  if(scenario==='unknown-later-send')h.events.find(event=>event.requestId==='manual-request')!.operationId='another-automation';
  if(scenario==='missing-manual')h.events.pop();
  if(scenario==='unrendered-history')h.historical.recoveryTimeline=null;
  if(scenario==='wrong-native-text')h.historical.userText='Other text';
+ if(scenario==='wrong-native-time')h.historical.userSentAtMs=40001;
  if(scenario==='route-race')h.onLast(()=>h.route('https://chatgpt.com/c/other'));
  if(scenario==='goal-race')h.onLast(()=>{h.record.stopRequested=true;});
  if(scenario==='native-race')h.onLast(()=>{h.latest.userId='new-user';});
@@ -160,6 +183,36 @@ console.log('Historical ACK worker: exact grant/click/native text, all later man
  assert.equal(await h.run(),undefined,'ordinary observations never scan a stopped operation');assert.equal(h.journalReads(),0);
  assert.equal((await h.runStopped()).ok,true);assert.equal(h.data['chatgpt-goal:'+url].phase,'stopped');assert.equal(h.sends.length,1);
  assert.equal(h.journalReads(),0,'explicit stopped acknowledgement uses only bounded scoped evidence');
+}
+// Exercise the real serialized page probe: native acceptance can follow the
+// post-click dispatch receipt, while still matching the exact owned request.
+{
+ const probe=nativeHistoryProbe('Submitted representation'),window={notBefore:1900,notAfter:2100,
+  userText:'Authorized representation',submittedText:'Submitted representation'};
+ assert.equal(probe([url,true,null,window]).reason,'historical-user-ambiguous','the dispatch endpoint excludes the accepted native timestamp');
+ const native=probe([url,true,null,{...window,notAfter:12700}]);
+ assert.equal(native.ok,true);assert.equal(native.userSentAtMs,2700);assert.equal(native.userId,'accepted-id');
+ assert.equal(native.recoveryTimeline.at(-1).userId,'manual-id');
+}
+{
+ const h=await workerFixture({realProbe:true});h.record.phase='stopped';
+ const before=structuredClone(h.record),sends=h.sends.length;
+ assert.notEqual(h.events.find(event=>event.kind==='send.dispatched')!.text,before.operation.text,
+  'the native representation differs from the authorized literal text');
+ assert.equal((await h.runStopped())?.ok,true,'a native timestamp 600 ms after dispatch acknowledges the owned request');
+ const goal=h.data['chatgpt-goal:'+url];
+ assert.equal(goal.phase,'stopped');assert.equal(goal.operation,null);assert.equal(goal.id,before.id);
+ for(const field of ['goal','rules','deadlineAt','maxContinuations','maxMinutes','continuations'])
+  assert.equal(goal[field],before[field],field+' survives historical acknowledgement');
+ assert.equal(goal.supplements.length,1);assert.equal(goal.supplements[0].text,'Sent clarification');
+ assert.equal(goal.stoppedReconciliation.userId,'manual-id');assert.equal(goal.stoppedReconciliation.promptKey,prefix+'manual:0:user');
+ assert.equal(h.sends.length,sends,'historical acknowledgement keeps Stop and never sends');assert.equal(h.journalReads(),0);
+}
+for(const extra of [{at:12701},{at:1800},{wrongText:true},{duplicate:true}]) {
+ const h=await workerFixture({realProbe:true,...extra});h.record.phase='stopped';
+ const before=structuredClone(h.record),sends=h.sends.length;
+ await h.runStopped();assert.deepEqual(h.data['chatgpt-goal:'+url],before,JSON.stringify(extra));
+ assert.equal(h.sends.length,sends,'invalid historical candidates never send');
 }
 {
  const h=await workerFixture();h.historical.nativeConversationId='local-chatgpt:unproven';h.latest.nativeConversationId=h.historical.nativeConversationId;

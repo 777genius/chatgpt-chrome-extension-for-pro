@@ -2652,11 +2652,18 @@ async function reconcileNativeGoalAcknowledgement(tabId,url,allowStopped=false) 
   // A later manual send or a reopened tab does not erase a server-accepted
   // operation. Prove the historical turn and every later sent message first.
   const probe=async args=>(await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args}))[0]?.result;
-  const historical=await probe([url,true,null,{...proof.sendWindow,userText:op.text,submittedText:proof.submittedText}]);
+  // Journal dispatch time records the click receipt, not server acceptance.
+  // Use the same bounded request/native clock tolerance as live ACK, while
+  // retaining the immutable grant, exact payload and unique-request proof.
+  const historicalWindow={notBefore:Math.max(proof.sendWindow.notBefore,proof.request.startedAt-10000),
+    notAfter:proof.request.startedAt+10000};
+  if(historicalWindow.notAfter<historicalWindow.notBefore)return;
+  const historical=await probe([url,true,null,{...historicalWindow,userText:op.text,submittedText:proof.submittedText}]);
   const timeline=historical?.recoveryTimeline;
   if(!historical?.ok||historical.url!==url||!(historical.nativeConversationId===new URL(url).pathname.split('/').at(-1)||
         /^local-chatgpt:[a-z0-9-]+$/.test(historical.nativeConversationId||'')&&historical.historicalUserBound===true)||historical.isReadOnly!==false||
       !historical.userId||historical.promptKey===op.baselineKey||
+      !Number.isFinite(historical.userSentAtMs)||Math.abs(historical.userSentAtMs-proof.request.startedAt)>10000||
       ![op.text,proof.submittedText].includes(historical.userText)||!Array.isArray(timeline))return;
   const index=timeline.findIndex(u=>u.userId===historical.userId);
   if(index<0||timeline.filter(u=>u.userId===historical.userId).length!==1)return;
