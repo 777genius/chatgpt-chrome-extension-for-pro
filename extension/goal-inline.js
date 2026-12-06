@@ -370,6 +370,10 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
           (source===ROOT_URL&&!!policy.canonical(route)&&(composer.phase==='intent'||composer.phase==='armed'&&composer.requestCandidate));
         if(!matches)composer=null;
       }
+      // A newer saved arm/intent owns this UI while confirmation is pending.
+      // Keep the old terminal Goal in storage; never hide an unknown send.
+      if(armed()&&composer.id!==record?.id&&record&&!record.operation&&
+          ['stopped','completed','moved'].includes(record.phase))record=null;
       loaded=true;hydrate();
     }
     function scheduleBind() {

@@ -2663,7 +2663,32 @@ async function reconcileNativeGoalAcknowledgement(tabId,url,allowStopped=false) 
   const historicalWindow={notBefore:Math.max(proof.sendWindow.notBefore,proof.request.startedAt-ChatGPTGoalPolicy.NATIVE_CLOCK_SKEW_MS),
     notAfter:proof.request.startedAt+ChatGPTGoalPolicy.NATIVE_CLOCK_SKEW_MS};
   if(historicalWindow.notAfter<historicalWindow.notBefore)return refuse('GOAL_ACK_CLOCK_MISMATCH');
-  const historical=await probe([url,true,null,{...historicalWindow,userText:op.text,submittedText:proof.submittedText}]);
+  let virtualizedCurrent=null;
+  let historical=await probe([url,true,null,{...historicalWindow,userText:op.text,submittedText:proof.submittedText}]);
+  // Explicit Resume may observe an accepted older send after its row was
+  // virtualized. Keep ordinary DOM/completion probes strict: select metadata
+  // from the complete native timeline anchored to the mounted current user.
+  // This does not certify an old answer or grant a replay of that send.
+  if(stopped&&allowStopped&&historical?.reason==='historical-user-not-rendered') {
+    const current=await probe([url,true]);
+    if(current?.ok&&current.url===url&&current.isLatest===true&&current.isReadOnly===false&&
+        Number.isFinite(current.userSentAtMs)&&typeof current.userText==='string') {
+      const history=await probe([url,true,null,current.userSentAtMs,null,current.userText]);
+      if(history?.ok&&history.url===url&&history.isLatest===true&&history.isReadOnly===false&&
+          history.nativeConversationId===current.nativeConversationId&&history.userId===current.userId&&
+          history.promptKey===current.promptKey&&history.userText===current.userText&&
+          history.userSentAtMs===current.userSentAtMs&&Array.isArray(history.recoveryTimeline)) {
+        const candidates=history.recoveryTimeline.filter(u=>Number.isFinite(u.userSentAtMs)&&
+          u.userSentAtMs>=historicalWindow.notBefore&&u.userSentAtMs<=historicalWindow.notAfter&&
+          [op.text,proof.submittedText].includes(u.userText));
+        if(candidates.length===1) {
+          historical={ok:true,url,isReadOnly:false,historicalUserBound:true,
+            nativeConversationId:history.nativeConversationId,...candidates[0],recoveryTimeline:history.recoveryTimeline};
+          virtualizedCurrent=history;
+        }
+      }
+    }
+  }
   if(!historical?.ok)return refuse('GOAL_ACK_HISTORY_UNAVAILABLE',historical?.reason);
   const timeline=historical?.recoveryTimeline;
   if(historical.url!==url||!(historical.nativeConversationId===new URL(url).pathname.split('/').at(-1)||
@@ -2674,6 +2699,8 @@ async function reconcileNativeGoalAcknowledgement(tabId,url,allowStopped=false) 
   const index=timeline.findIndex(u=>u.userId===historical.userId);
   if(index<0||timeline.filter(u=>u.userId===historical.userId).length!==1)return refuse('GOAL_ACK_HISTORY_MISMATCH');
   const latest=await probe([url,true]);
+  if(virtualizedCurrent&&['nativeConversationId','userId','promptKey','userText','userSentAtMs']
+      .some(key=>latest?.[key]!==virtualizedCurrent[key]))return refuse('GOAL_ACK_CHAT_CHANGED');
   if(!latest?.ok||latest.url!==url||latest.nativeConversationId!==historical.nativeConversationId||latest.isLatest!==true||latest.isReadOnly!==false||
       timeline.at(-1)?.userId!==latest.userId||timeline.at(-1)?.promptKey!==latest.promptKey)return refuse('GOAL_ACK_CHAT_CHANGED');
   let journal;
@@ -2691,7 +2718,8 @@ async function reconcileNativeGoalAcknowledgement(tabId,url,allowStopped=false) 
     if(i&&request.eventAt<=supplements.at(-1).startedAt||typeof u.userText!=='string'||!u.userText.trim())return refuse('GOAL_ACK_FOLLOWUPS_UNPROVEN');
     supplements.push({...u,text:u.userText,tabId:request.tabId,requestId:request.requestId,startedAt:request.eventAt});
   }
-  const fresh=await probe([url,true]);
+  const fresh=await probe(virtualizedCurrent?[url,true,null,virtualizedCurrent.userSentAtMs,null,virtualizedCurrent.userText]:[url,true]);
+  if(virtualizedCurrent&&JSON.stringify(fresh?.recoveryTimeline)!==JSON.stringify(historical.recoveryTimeline))return refuse('GOAL_ACK_CHAT_CHANGED');
   if(!fresh?.ok||fresh.userId!==latest.userId||fresh.promptKey!==latest.promptKey||fresh.userText!==latest.userText||
       fresh.userSentAtMs!==latest.userSentAtMs||ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url)return refuse('GOAL_ACK_CHAT_CHANGED');
   if(parked) {

@@ -275,6 +275,35 @@ for(const phase of ['paused','handoff']) {
 }
 
 // Only an explicit root adapter call captures the trusted native-send intent.
+// A terminal old record must not repaint Stopped over a new pending Goal.
+for(const phase of ['stopped','completed','moved']) {
+ const f=fixture();await tick();
+ const previous={...goal(chat,phase),id:'previous-goal',goal:'Previous objective'};
+ f.setRecord(previous);await f.instance.refresh();f.click(f.toggle());await tick();
+ assert.equal(f.element<HTMLElement>('[data-chatgpt-goal-inline=banner]').hidden,true,'Arm hides only the old terminal banner');
+ const intent=await f.instance.manualIntent({text:'New submitted objective',baselineKey:'old-user',eventAt:f.now()});
+ assert.equal(intent.ok,true);await f.instance.refresh();
+ const banner=f.element<HTMLElement>('[data-chatgpt-goal-inline=banner]');
+ assert.match(banner.textContent!,/Goal pending/);assert.match(banner.textContent!,/New submitted objective/);
+ assert.doesNotMatch(banner.textContent!,/Stopped|Previous objective/);
+ await f.advance(5000);await f.instance.refresh();assert.match(banner.textContent!,/Goal pending/,'pending GET and bind observations do not revive old Stopped');
+ f.bindable();await f.advance(5000);await tick();
+  assert.equal(f.composerState()!.phase,'bound');assert.doesNotMatch(banner.textContent!,/Stopped|Goal pending/);
+  assert.match(banner.textContent!,/New submitted objective/);
+ assert.equal(previous.phase,phase);assert.equal(previous.id,'previous-goal','presentation never deletes the durable old Goal');
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+{
+ const f=fixture();await tick();
+ f.setRecord({...goal(chat,'stopped'),operation:{id:'unknown-old-send',status:'clicked'}});
+ f.setComposer({id:'another-arm',phase:'intent',url:chat,config:{rules:'',maxContinuations:30,maxMinutes:1440},
+  intent:{text:'Another pending objective',eventAt:f.now(),baselineKey:'old-user'}});
+ await f.instance.refresh();assert.match(f.element<HTMLElement>('[data-chatgpt-goal-inline=banner]').textContent!,/Stopped/,
+  'a pending composer cannot hide an unknown old send');
+ assert.equal(f.state.nativeSends,0);f.instance.dispose();
+}
+
+// Only an explicit root adapter call captures the trusted native-send intent.
 // Pending confirmation is idempotent and follows / to a permanent route.
 {
   const f=fixture('https://chatgpt.com/');await tick();f.click(f.toggle());await tick();
