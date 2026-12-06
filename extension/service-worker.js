@@ -1136,10 +1136,10 @@ async function restoreMissingComposerGoal(tabId,url,armId,userConfirmed=false) {
   const history=await probe([url,true,null,latest.userSentAtMs]),timeline=history?.recoveryTimeline;
   if(!history?.ok||history.url!==url||history.isReadOnly!==false||!Array.isArray(timeline)||!timeline.length||history.userId!==latest.userId)return wait();
   const later=requests.filter(e=>e.sourceUrl===url&&e.eventAt>initial[0].eventAt),supplements=[];
-  let anchor=null;const consumed=new Set();
+  let anchor=null,originalUserText=null;const consumed=new Set();
   for(const u of timeline) {
     if(Math.abs(u.userSentAtMs-initial[0].eventAt)<=10000) {
-      if(ChatGPTGoalPolicy.submittedTextMatches(pending.intent.text,u.userText,null))continue;
+      if(ChatGPTGoalPolicy.submittedTextMatches(pending.intent.text,u.userText,null)){originalUserText=u.userText;continue;}
       // With an explicit restore request, a virtualized rich first message can
       // still be tied to the saved intent by consistent allocation receipts,
       // native first-user ID, exact text and ordered links captured at send.
@@ -1153,7 +1153,7 @@ async function restoreMissingComposerGoal(tabId,url,armId,userConfirmed=false) {
           Array.isArray(latest.firstTurnMessageIds)&&latest.firstTurnMessageIds[0]===u.userId&&
           Array.isArray(targets)&&targets.length>0&&targets.length<=32&&
           targets.every(x=>typeof x==='string'&&/^https?:\/\//.test(x))&&
-          ChatGPTGoalPolicy.richGoalHistoryMatches(pending.intent.text,u.userText,targets))continue;
+          ChatGPTGoalPolicy.richGoalHistoryMatches(pending.intent.text,u.userText,targets)){originalUserText=u.userText;continue;}
     }
     const matches=requests.filter(e=>(e.sourceUrl===url||lineage.handoffs.some(h=>h.requestId===e.requestId&&h.targetUrl===url))&&
       Math.abs(e.eventAt-u.userSentAtMs)<=10000);
@@ -1179,7 +1179,7 @@ async function restoreMissingComposerGoal(tabId,url,armId,userConfirmed=false) {
   if(lineage.handoffs.length&&!await supersedeHandoffBySuccessor(tabId,url,lineage,last,anchor,j.events,fresh,userConfirmed))return wait();
   const result=await goalController.composerRestore({tabId,armId,url,expectedComposer:pending,
     requestId:initial[0].requestId,startedAt:initial[0].eventAt,supplements,anchor,originUrl:lineage.originUrl,priorSupplements,sourceContexts,nativeVerified:true,
-    userConfirmed,requestBodyConfirmed:!userConfirmed});
+    userConfirmed,requestBodyConfirmed:!userConfirmed,originalUserText});
   if(result.ok){
     await chrome.tabs.sendMessage(tabId,{type:'CHATGPT_HANDOFF_ROUTE_CHANGED'}).catch(()=>{});
     const h=(await chrome.storage.local.get(handoffKey(tabId)))[handoffKey(tabId)];
@@ -3511,7 +3511,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         (source===requested||temporarySource)&&temporaryLive&&(!temporarySource||temporarySource===temporaryLive);
       const allocatedIntent=['intent','bind'].includes(message.action)&&requested==='https://chatgpt.com/'&&
         pending?.url===requested&&Boolean(ChatGPTGoalPolicy.canonical(live));
-      if((source!==requested||live!==requested)&&!allocatedIntent&&!temporaryIntent&&!temporaryDisarm)throw Error('Чат изменился');
+      // Off belongs to the exact saved arm, even if the first send allocated
+      // its permanent URL while the trusted click was already in flight.
+      const allocatedDisarm=message.action==='disarm'&&requested==='https://chatgpt.com/'&&
+        pending?.url===requested&&typeof message.armId==='string'&&message.armId&&pending.id===message.armId&&
+        ['armed','intent','bound'].includes(pending.phase)&&Boolean(ChatGPTGoalPolicy.canonical(live))&&
+        [requested,live].includes(source)&&(pending.phase!=='bound'||ChatGPTGoalPolicy.canonical(pending.binding?.url)===live);
+      if((source!==requested||live!==requested)&&!allocatedIntent&&!allocatedDisarm&&!temporaryIntent&&!temporaryDisarm)throw Error('Чат изменился');
       let result;
       if(message.action==='bind')return bindNativeComposerGoal(tabId,live,message.armId);
       if(message.action==='restore')return restoreMissingComposerGoal(tabId,live,message.armId,true);

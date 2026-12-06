@@ -117,11 +117,19 @@ assert.throws(()=>policy.settings({goal:'x',maxContinuations:1,maxMinutes:Infini
   assert.equal(state(env).phase,'stopped','finite continuation budget');
   assert.equal(env.messages.length,3);
 }
-{
+for(const response of ['GOAL_COMPLETE','Still working','GOAL_BLOCKED']) {
   const env=fixture();await begin(env);await confirm(env);
-  await answer(env,{response:'GOAL_COMPLETE',rawExact:true,nativeVerified:false});
-  assert.equal(state(env).phase,'blocked','transport fallback cannot complete Goal');
-  assert.equal(env.messages.length,1);
+  const before=structuredClone(state(env)),events=env.events.length;
+  await answer(env,{response,rawExact:true,nativeVerified:false});
+  assert.deepEqual(state(env),before,'an unverified observation must not poison the saved completion key or stop Goal');
+  assert.equal(env.events.length,events);assert.equal(env.messages.length,1,'unverified evidence grants no continuation');
+  env.store=env.fresh();
+  assert.equal((await answer(env,{response,rawExact:response!=='Still working',nativeVerified:true})).ok,true,
+    'the same completion is accepted once its native proof arrives, including after restart');
+  assert.equal(state(env).id,before.id);assert.equal(state(env).deadlineAt,before.deadlineAt);
+  assert.equal(state(env).phase,response==='GOAL_COMPLETE'?'completed':response==='GOAL_BLOCKED'?'blocked':'preparing');
+  assert.equal(env.messages.length,response==='Still working'?2:1);
+  assert.equal((await answer(env,{response,rawExact:true,nativeVerified:true})).ok,false,'verified duplicate stays deduplicated');
 }
 
 // Two tabs delivering the same bound completion race through one durable claim.
@@ -906,4 +914,21 @@ for(const scenario of ['valid','stale','duplicate','stopped','expired']) {
  assert.equal(result.ok,scenario==='valid',scenario);
  assert.equal((state(env).supplements||[]).length,scenario==='valid'?2:0,scenario+' is atomic');
  assert.equal(env.messages.length,1,'adopting supplements never dispatches');
+}
+
+// Journal/storage latency may cross the deadline after a valid intent. The
+// final authorization must refuse without clearing the unknown send fence.
+{
+ const env=fixture();await begin(env);const record=state(env),op=record.operation;
+ env.time=record.deadlineAt-1;
+ await env.store.intent({url:URL_A,tabId:7,id:record.id,operationId:op.id,text:op.text,baselineKey:'/c/goal-fixture-a|baseline'});
+ const saved=structuredClone(state(env)),events=env.events.length;env.time=record.deadlineAt;
+ await assert.rejects(()=>env.store.authorize({url:URL_A,tabId:7,id:record.id,operationId:op.id,text:op.text}),/разрешена|истекло/);
+ assert.deepEqual(state(env),saved,'expiry refusal preserves the persisted intent and history');assert.equal(env.events.length,events);
+ assert.equal(env.messages.length,1);assert.equal((await env.store.check({url:URL_A,tabId:7,id:record.id,operationId:op.id,phase:'sending'})).ok,false);
+}
+{
+ let env:Env;env=fixture(async()=>{env.time=state(env).deadlineAt;});
+ await env.store.start({url:URL_A,tabId:7,goal:'Do not dispatch past the deadline',maxContinuations:2,maxMinutes:1});
+ assert.equal(env.messages.length,0,'a title/preparation wait crossing the deadline cannot dispatch');
 }

@@ -396,7 +396,7 @@
     // pretending that the missing original message has been acknowledged.
     // Automatic restoration additionally needs an exact submitted-body witness.
     async function composerRestore({tabId,armId,url,expectedComposer,requestId,startedAt,supplements,anchor=null,originUrl=null,priorSupplements=[],sourceContexts=[],
-        nativeVerified,userConfirmed=false,requestBodyConfirmed=false}) {
+        nativeVerified,userConfirmed=false,requestBodyConfirmed=false,originalUserText=null}) {
       requireTab(tabId);const target=requireUrl(url);
       return serialize(async()=>{
         const current=await readComposer(tabId),intent=current?.intent,request=current?.request;
@@ -408,6 +408,13 @@
               policy.submittedTextMatches(intent.text,request.submission.userText,null))||
             !Array.isArray(supplements)||(!supplements.length&&!anchor)||supplements.length>100)
           throw Error('Восстановление сохранённой цели не подтверждено');
+        // Keep the native original, including verified rich-link targets.
+        // The restored spelling is still bound to the saved trusted intent.
+        if(originalUserText!==null&&(typeof originalUserText!=='string'||!originalUserText.trim()||originalUserText.length>10000||
+            !(policy.submittedTextMatches(intent.text,originalUserText,null)||userConfirmed===true&&
+              Array.isArray(intent.linkTargets)&&intent.linkTargets.length>0&&
+              policy.richGoalHistoryMatches(intent.text,originalUserText,intent.linkTargets))))
+          throw Error('Исходное сообщение сохранённой цели не подтверждено');
         if(await read(target)||(await storage.get(composerBindingKey(armId)))[composerBindingKey(armId)])
           throw Error('В этом чате уже есть Goal или прежняя привязка');
         let previous=startedAt;const ids=new Set(),requests=new Set();
@@ -434,7 +441,7 @@
         const deadlineAt=startedAt+current.config.maxMinutes*60000;
         const binding={url:target,requestId,startedAt,restored:true,
           confirmation:userConfirmed?'explicit-user':'request-body',anchorUserId:last.userId};
-        const next={schema:1,id:armId,url:target,originUrl:canonical(originUrl)||target,goal:intent.text,rules:current.config.rules,
+        const next={schema:1,id:armId,url:target,originUrl:canonical(originUrl)||target,goal:originalUserText??intent.text,rules:current.config.rules,
           maxContinuations:current.config.maxContinuations,maxMinutes:current.config.maxMinutes,
           startedAt,manualStartedAt:last.startedAt,deadlineAt,phase:now()>=deadlineAt?'stopped':'waiting',
           reason:now()>=deadlineAt?'Время Goal истекло':'',continuations:0,expectedPromptKey:last.promptKey,
@@ -531,7 +538,7 @@
     }
     function canSend(record,tabId,id,operationId,phase) {
       return !!record&&record.id===id&&record.url&&record.operation?.id===operationId&&
-        record.operation.tabId===tabId&&record.phase===phase&&!record.pauseRequested&&!record.stopRequested&&!record.manualPending&&
+        record.operation.tabId===tabId&&record.phase===phase&&now()<record.deadlineAt&&!record.pauseRequested&&!record.stopRequested&&!record.manualPending&&
         !(record.manualSupplementBinding?.startedAt>record.operation.createdAt)&&operationProofCurrent(record);
     }
     async function parkRecovery(record) {
@@ -979,7 +986,7 @@
     }
     async function completion({url,tabId,completionKey,promptKey,response,nativeVerified,rawExact,userId,nativeMarkerPending=false,verifiedQueuedResumeFence=null,handoffBinding=null,proofStillCurrent=null}) {
       const target=canonical(url);
-      if(!target||typeof completionKey!=='string'||!completionKey||typeof promptKey!=='string'||
+      if(nativeVerified!==true||!target||typeof completionKey!=='string'||!completionKey||typeof promptKey!=='string'||
           !completionKey.startsWith(promptKey+'|')||typeof response!=='string')return {ok:false};
       const result=await serialize(async()=>{
         if(proofStillCurrent!==null&&!proofCurrent(proofStillCurrent))return {ok:false};
@@ -1038,8 +1045,7 @@
         const outcome=policy.decision(record,response,rawExact,nativeVerified,now());
         let next={...record,queuedResumeFence:null,markerPending:null,lastCompletionKey:completionKey,expectedPromptKey:promptKey,
           handoffPending:false,handoffEarlyCompletionDeferred:false,earlyCompletion:null,earlyCompletions:[]};
-        if(outcome==='unverified')next={...next,phase:'blocked',reason:'Нативная целостность финального ответа не подтверждена'};
-        else if(outcome==='blocked')next={...next,phase:'blocked',reason:'Модель ответила точным маркером GOAL_BLOCKED',pendingCompletion:null};
+        if(outcome==='blocked')next={...next,phase:'blocked',reason:'Модель ответила точным маркером GOAL_BLOCKED',pendingCompletion:null};
         else if(outcome==='complete')next={...next,phase:'completed',reason:'Модель ответила точным маркером GOAL_COMPLETE'};
         else if(outcome==='budget'||outcome==='deadline')
           next={...next,phase:'stopped',reason:outcome==='budget'?'Лимит продолжений исчерпан':'Время Goal истекло'};

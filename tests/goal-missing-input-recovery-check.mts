@@ -57,7 +57,7 @@ for(const scenario of ['valid','no-consent','wrong-link','wrong-allocation','wro
  const r=await f.recover(scenario!=='no-consent');
  if(scenario==='valid'||scenario==='duplicate-allocation'){
   assert.equal(r.ok,true,'explicit restore accepts uniquely bound virtualized rich original');
-  assert.equal(f.data['chatgpt-goal:'+url].goal,'Formatted label');
+  assert.equal(f.data['chatgpt-goal:'+url].goal,initial.userText,'verified native rich objective keeps its link destination');
   assert.equal(f.data['chatgpt-goal:'+url].supplements.length,2);
  }else{assert.equal(r.pending,true,scenario);assert.equal(f.data['chatgpt-goal:'+url],undefined,scenario);}
  assert.equal(f.dispatched.length,0,'original message is never resent');
@@ -79,10 +79,34 @@ for(const scenario of ['valid','no-consent','changed-text','added-text','changed
  f.events.forEach((e:V,i:number)=>e.sequence=i+1);
  const r=await f.recover(scenario!=='no-consent');
  if(scenario==='valid'||scenario==='duplicate-idempotent') {
-  assert.equal(r.ok,true,scenario);assert.equal(f.data['chatgpt-goal:'+url].goal,intent.text);
+  assert.equal(r.ok,true,scenario);assert.equal(f.data['chatgpt-goal:'+url].goal,initial.userText,'both verified link destinations remain in the objective');
   assert.equal(f.data['chatgpt-goal:'+url].supplements.length,2);
  } else {assert.equal(r.pending,true,scenario);assert.equal(f.data['chatgpt-goal:'+url],undefined,scenario);}
  assert.equal(f.dispatched.length,0,'original rich message is never replayed');
+}
+{
+ const f=await fixture(),intent=f.data['chatgpt-goal-composer:7'].intent;
+ intent.text='Implement the spec';intent.linkTargets=['https://example.test/critical-spec'];
+ const initial={userId:'original-native-user',userText:'Implement [the spec](https://example.test/critical-spec)',userSentAtMs:1100,promptKey:prefix+'initial'};
+ f.history.recoveryTimeline.unshift(initial);
+ f.events.push({kind:'completion.url_allocated',tabId:7,sourceUrl:'https://chatgpt.com/',requestId:'root-request',attemptId:'1100',promptKey:initial.promptKey});
+ f.events.forEach((e:V,i:number)=>e.sequence=i+1);
+ Object.assign(f.native,{turnStatus:'complete',generating:false,assistantCompleted:true,assistantPhase:'final_answer',
+  assistantKey:'final-answer',goalResponse:'Work remains',goalRawExact:false});
+ assert.equal((await f.recover(true)).ok,true);
+ const saved=f.data['chatgpt-goal:'+url],handoff=await f.store.context(url);
+ assert.equal(saved.goal,initial.userText,'Restore saves the exact proven native objective, including its URL');
+ assert.equal(f.dispatched.length,1,'the latest unfinished answer authorizes one continuation');
+ assert.ok(f.dispatched[0].text.includes(initial.userText),'the continuation retains the verified specification URL');
+ assert.ok(handoff.includes(initial.userText),'the handoff retains the verified specification URL');
+ assert.equal(saved.id,'root-arm');assert.equal(saved.startedAt,1100);assert.equal(saved.deadlineAt,1100+1440*60000);
+ assert.equal(saved.rules,'Original criteria');assert.equal(saved.maxContinuations,10);assert.equal(saved.maxMinutes,1440);
+ assert.equal(saved.continuations,0,'restoring and preparing do not reset or consume the continuation count');
+ assert.deepEqual(saved.supplements.map((s:V)=>s.userText),f.users.slice(1).map(u=>u.userText),'sent clarifications retain chronological order');
+ for(const text of f.users.map(u=>u.userText)) {
+  assert.ok(f.dispatched[0].text.includes(text),'the continuation retains each sent clarification');
+  assert.ok(handoff.includes(text),'the handoff retains each sent clarification');
+ }
 }
 for(const marker of [false,true]){
  const f=await fixture();Object.assign(f.native,{turnStatus:'complete',generating:false,assistantCompleted:true,assistantPhase:'final_answer',
@@ -307,4 +331,14 @@ for(const scenario of ['send-receipt','authorized','dispatched','request','wrong
  f.after(()=>{if(++probes===4)f.events.push({sequence:f.events.length+1,kind:'send.authorized',operationId:'failed-bridge',tabId:7});});
  assert.equal((await f.recover(true)).pending,true,'new grant evidence during final native inspection prevents no-send bridge retirement');
  assert.equal(f.data['chatgpt-goal:'+url],undefined);assert.equal(f.dispatched.length,0);
+}
+
+for(const originalUserText of ['Replace the original objective','Implement [the spec](https://example.test/other-spec)']) {
+ const f=await fixture(),composer=f.data['chatgpt-goal-composer:7'];
+ composer.intent.text='Implement the spec';composer.intent.linkTargets=['https://example.test/critical-spec'];
+ const before=structuredClone(f.data);
+ await assert.rejects(()=>f.store.composerRestore({tabId:7,armId:'root-arm',url,expectedComposer:structuredClone(composer),
+  requestId:'root-request',startedAt:1100,nativeVerified:true,userConfirmed:true,originalUserText,
+  supplements:f.users.map((u,i)=>({...u,requestId:'follow-request-'+i,startedAt:u.userSentAtMs}))}),/Исходное сообщение/);
+ assert.deepEqual(f.data,before,'the store independently rejects an unbound rich original');assert.equal(f.dispatched.length,0);
 }

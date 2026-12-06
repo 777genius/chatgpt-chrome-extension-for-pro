@@ -16,7 +16,7 @@ const other='https://chatgpt.com/c/inline-worker-other';
 const calls:{kind:string,value:any}[]=[];
 const tabReads:number[]=[];
 let composerPhase='armed';
-let currentUrl=source,activeQueries=0,controllerFailure=false,composerUrlOverride='',tabClosed=false;
+let currentUrl=source,activeQueries=0,controllerFailure=false,composerUrlOverride='',composerBindingUrlOverride='',tabClosed=false;
 let clock=100000,tabReadDelay=0,holdComposerGet=false,observeFailure=false,navigateDuringObserve=false;
 class ClockDate extends Date {static override now(){return clock;}}
 const context=createContext({URL,setTimeout,Date:ClockDate,
@@ -27,7 +27,8 @@ const context=createContext({URL,setTimeout,Date:ClockDate,
   bindNativeComposerGoal:async(tabId:number,url:string,armId:string)=>{calls.push({kind:'bind',value:{tabId,url,armId}});return {ok:true};},
   goalController:{
     composerObserve:async(value:any)=>{calls.push({kind:'composerObserve',value});if(observeFailure)throw Error('Storage unavailable');if(navigateDuringObserve)currentUrl=other;return {id:'armed',phase:composerPhase,url:'https://chatgpt.com/'};},
-    composerGet:async(value:any)=>{calls.push({kind:'composerGet',value});if(holdComposerGet)await new Promise(()=>{});return {id:'armed',phase:composerPhase,url:composerUrlOverride||currentUrl};},
+    composerGet:async(value:any)=>{calls.push({kind:'composerGet',value});if(holdComposerGet)await new Promise(()=>{});return {id:'armed',phase:composerPhase,url:composerUrlOverride||currentUrl,
+      ...(composerPhase==='bound'?{binding:{url:composerBindingUrlOverride||currentUrl}}:{})};},
     composerArm:async(value:any)=>{calls.push({kind:'arm',value});return {ok:true,record:{id:'armed'}};},
     composerDisarm:async(value:any)=>{calls.push({kind:'disarm',value});return {ok:true,record:null};},
     composerIntent:async(value:any)=>{calls.push({kind:'intent',value});return {ok:true,record:{id:'armed',phase:'intent'}};},
@@ -133,6 +134,30 @@ for(const [patch,from] of [
 ] as [any,any][])assert.equal((await call({...rootIntent,...patch,action:'disarm'},from)).ok,false);
 composerPhase='bound';assert.equal((await call({...rootIntent,action:'disarm'},{tab:{id:7,url:alias},frameId:0})).ok,false);
 composerPhase='armed';currentUrl=source;composerUrlOverride='';
+
+// A trusted switch-off can already be in flight when the first native request
+// allocates its permanent URL. The exact saved arm must still receive it.
+composerUrlOverride='https://chatgpt.com/';
+const allocatedOff={...rootIntent,action:'disarm'};
+for(const phase of ['armed','intent','bound']) {
+ composerPhase=phase;
+ for(const sourceUrl of ['https://chatgpt.com/',source]) {
+  const before=calls.filter(c=>c.kind==='disarm').length;
+  assert.equal((await call(allocatedOff,{tab:{id:7,url:sourceUrl},frameId:0})).ok,true,phase+' root switch-off survives permanent allocation');
+  assert.equal(calls.filter(c=>c.kind==='disarm').length,before+1,'allocation reaches exactly one disarm mutation');
+  assert.deepEqual(structuredClone(calls.findLast(c=>c.kind==='disarm')),{kind:'disarm',value:{tabId:7,armId:'armed'}});
+ }
+}
+for(const scenario of ['wrong-arm','missing-arm','wrong-composer-source','wrong-bound-chat','foreign-sender','disabled']) {
+ composerPhase=scenario==='wrong-bound-chat'?'bound':scenario==='disabled'?'disabled':'intent';
+ composerUrlOverride=scenario==='wrong-composer-source'?other:'https://chatgpt.com/';
+ composerBindingUrlOverride=scenario==='wrong-bound-chat'?other:'';
+ const off={...allocatedOff,...(scenario==='wrong-arm'?{armId:'stale-arm'}:scenario==='missing-arm'?{armId:undefined}:{})};
+ const before=calls.filter(c=>c.kind==='disarm').length;
+ assert.equal((await call(off,{tab:{id:7,url:scenario==='foreign-sender'?other:'https://chatgpt.com/'},frameId:0})).ok,false,scenario+' cannot cancel another binding');
+ assert.equal(calls.filter(c=>c.kind==='disarm').length,before,scenario+' never reaches a mutation');
+}
+composerPhase='armed';composerUrlOverride='';composerBindingUrlOverride='';
 
 const mutations=()=>calls.filter(value=>!['get','composerGet','composerObserve'].includes(value.kind));
 const accepted=mutations().length;
