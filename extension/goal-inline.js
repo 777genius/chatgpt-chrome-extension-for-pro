@@ -14,7 +14,7 @@
     let disposed=false,route=null,epoch=0,sequence=0,record=null,composer=null,loaded=false,loading=false,ownTabId=null;
     let busy=false,arming=null,pendingRefresh=false,error='',open=false,anchor=null,editor=null,layoutItem=null,hydrated=null;
     const cleanups=[];
-    let observer=null,binding=null,bindTimer=null,bindGeneration=0,failedBinding=null;
+    let observer=null,binding=null,bindTimer=null,bindGeneration=0,failedBinding=null,readObservation=null;
     const ROOT_URL='https://chatgpt.com/';
     const BIND_WINDOW=30*60*1000;
     const node=(tag,attrs={},text='')=>{
@@ -272,6 +272,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       const allocation=binding&&binding.origin===ROOT_URL&&route===ROOT_URL&&!!policy.canonical(next)&&
         (!binding.allocated||binding.allocated===next);
       route=next;epoch++;sequence++;
+      readObservation?.cancel();
       if(allocation) {
         binding.allocated=next;
         // The obsolete root read can no longer clear its own loading flag.
@@ -428,6 +429,23 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
         render();
       }
     }
+    async function readGoal(url) {
+      // Only GET observation may time out. Never time out and replay an Arm,
+      // intent, Resume or send whose outcome could already be committed.
+      let timer=null;
+      const observation={cancel:null};
+      const deadline=new Promise((_,reject)=>{
+        observation.cancel=()=>reject(Error('Goal observation cancelled'));
+        timer=win.setTimeout(()=>reject(Error('Goal is taking longer than expected. Click Goal to check again. Your saved Goal is unchanged.')),10000);
+      });
+      readObservation=observation;
+      try {
+        return await Promise.race([request({type:'CHATGPT_GOAL_INLINE',action:'get',url}),deadline]);
+      } finally {
+        if(timer!==null)win.clearTimeout(timer);
+        if(readObservation===observation)readObservation=null;
+      }
+    }
     async function refresh() {
       if(!valid()||!mount())return;
       syncRoute();attach();
@@ -439,7 +457,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       const url=route,revision=epoch,serial=++sequence;
       loading=true;render();
       try {
-        const result=await request({type:'CHATGPT_GOAL_INLINE',action:'get',url});
+        const result=await readGoal(url);
         if(!accepts(url,revision,serial))return;
         if(!result?.ok)throw Error(result?.error||result?.reason||'Could not load Goal');
         if(deferAllocation(result)){render();return;}
@@ -484,6 +502,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
         stopBinding();
       }
       const url=route,revision=epoch,serial=++sequence;
+      readObservation?.cancel();
       let settleArm,acknowledgedId=null;
       const arm=action==='arm'?{token:null,actionAt:Date.now(),promise:new Promise(resolve=>{settleArm=resolve;})}:null;
       if(arm){arming=arm;input={...input,armActionAt:arm.actionAt};}
@@ -544,7 +563,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
           return {ok:false};
         }
       }
-      busy=true;loading=false;error='';failedBinding=null;sequence++;render();
+      busy=true;loading=false;error='';failedBinding=null;sequence++;readObservation?.cancel();render();
       try {
         const result=await request({type:'CHATGPT_GOAL_INLINE',action:'intent',armId:id,url,text,baselineKey,eventAt,linkTargets});
         if(!contextMatches(token))return {ok:false};
@@ -606,7 +625,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       if(disposed)return;
       updateElapsed();elapsedSince=null;
       if(elapsedTimer!=null)win.clearInterval?.(elapsedTimer);
-      disposed=true;epoch++;sequence++;
+      disposed=true;epoch++;sequence++;readObservation?.cancel();
       observer?.disconnect();
       stopBinding();
       if(typeof unsubscribe==='function')unsubscribe();

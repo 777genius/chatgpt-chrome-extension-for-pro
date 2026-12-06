@@ -22,7 +22,7 @@ function deferred<T>() {
   const promise=new Promise<T>(done=>{resolve=done;});
   return {promise,resolve};
 }
-function fixture(initial=chat,beforeRoot=false,hiddenComposer=false,nestedReasoning=false,failInitialGet=false,diagnose:((url:string)=>Promise<any>)|null=null) {
+function fixture(initial=chat,beforeRoot=false,hiddenComposer=false,nestedReasoning=false,failInitialGet=false,diagnose:((url:string)=>Promise<any>)|null=null,initialRead:Promise<Result>|null=null) {
   const {window,document}=parseHTML('<html><head></head><body><main></main></body></html>');
   const calls:Request[]=[];
   let url=initial,record:GoalRecord|null=null,composerState:Composer|null=null,bindable=false,armCounter=0,nativeText='',live=true,subscription:((keys?:string[])=>void)|null=null,unsubscribed=0;
@@ -79,6 +79,7 @@ function fixture(initial=chat,beforeRoot=false,hiddenComposer=false,nestedReason
   const instance:Instance=runInContext('ChatGPTGoalInline',context).create({document,getUrl:()=>url,alive:()=>live,diagnose,version:'fixture-build',
     request:async(value:Request)=>{
       calls.push(value);
+      if(value.action==='get'&&initialRead){const pending=initialRead;initialRead=null;return pending;}
       if(value.action==='get'&&failInitialGet){failInitialGet=false;return {ok:false,error:'Initial Goal load failed'};}
       if(responder)return responder(value);
       if(value.action==='arm')composerState={id:'synthetic-arm-'+(++armCounter),phase:'armed',url:value.url,
@@ -828,4 +829,31 @@ for(const status of ['intent','reserved','clicked']) {
  assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);
  assert.equal(f.element<HTMLButtonElement>('[aria-label="Resume Goal"]').disabled,true,'queued observation cannot issue a second Resume');
  f.instance.dispose();
+}
+
+// A lost GET must not leave the Goal switch disabled forever. A timeout only
+// permits another observation; it never authorizes an Arm or repeats a send.
+{
+ const lost=deferred<Result>();const f=fixture(chat,false,false,false,false,null,lost.promise);await tick();
+ assert.equal(f.toggle().disabled,true);
+ await f.advance(10000);
+ assert.equal(f.toggle().disabled,false,'a lost read leaves a safe retry control');
+ assert.match(f.toggle().title,/Retry loading/);
+ const saved={...goal(),supplements:[{userText:'Keep the synthetic follow-up'}]};f.setRecord(saved);
+ f.click(f.toggle());await tick();
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true');
+ assert.equal(f.calls.every(c=>c.action==='get'),true,'retrying the read never arms, stops or resends');
+ lost.resolve({ok:true,url:chat,record:null});await tick();
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true','a late obsolete GET cannot erase the saved Goal');
+ f.details().click();assert.match(f.panel().textContent!,/Keep the synthetic follow-up/);
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);assert.equal(f.timers(),0);f.instance.dispose();
+}
+
+{
+ const f=fixture();await tick();const pending=deferred<Result>();
+ f.respond(value=>value.action==='arm'?pending.promise:{ok:true,url:value.url});
+ f.click(f.toggle());await f.advance(10000);
+ assert.equal(f.toggle().disabled,true,'an unknown mutating Arm outcome is not released by the GET deadline');
+ assert.equal(f.calls.filter(c=>c.action==='arm').length,1);assert.equal(f.state.nativeSends,0);
+ f.instance.dispose();pending.resolve({ok:false,error:'Synthetic delayed Arm refusal'});await tick();assert.equal(f.timers(),0);
 }
