@@ -49,8 +49,16 @@
     if(!Number.isInteger(maxMinutes)||maxMinutes<1||maxMinutes>1440)throw Error('Лимит времени: 1–1440 минут');
     return {goal,rules,maxContinuations,maxMinutes};
   }
+  function objectiveText(record) {
+    const links=record.goalLinkTargets;
+    if(links===undefined)return record.goal;
+    if(!Array.isArray(links)||links.length>32||Array.from(links).some(link=>typeof link!=='string'||
+        !/^https?:\/\//.test(link)||link.length>2048))throw Error('Некорректные ссылки сохранённой цели');
+    return links.length?[record.goal,'Ссылки исходной цели (в исходном порядке):\n'+
+      links.map((link,index)=>(index+1)+'. '+link).join('\n')].join('\n\n'):record.goal;
+  }
   function initialText(record) {
-    return ['Цель (автономное выполнение):',record.goal,
+    return ['Цель (автономное выполнение):',objectiveText(record),
       ...(record.rules?['Условия завершения:',record.rules]:[]),
       'Продолжай работу end-to-end. Успешные проверки, публикация и merge должны действительно состояться, если это требуется целью.',
       INCOMPLETE_FORMAT,WAIT_FORMAT,PARTIAL_PROGRESS_FORMAT,
@@ -60,12 +68,12 @@
     return (record.supplements||[]).map((item,index)=>'Дополнение пользователя '+(index+1)+':\n'+item.userText);
   }
   function continuationText(record) {
-    return [CONTINUATION,'Исходная цель:',record.goal,...(record.sourceContexts||[]).map(x=>'Сохранённый контекст предыдущего чата '+x.url+' (история, не новая цель):\n'+x.text),...supplementsText(record),
+    return [CONTINUATION,'Исходная цель:',objectiveText(record),...(record.sourceContexts||[]).map(x=>'Сохранённый контекст предыдущего чата '+x.url+' (история, не новая цель):\n'+x.text),...supplementsText(record),
       ...(record.rules?['Условия завершения:',record.rules]:[])].join('\n\n');
   }
   function handoffText(record) {
     return ['--- Активная цель расширения (не отчёт о выполнении) ---',
-      record.goal,...(record.sourceContexts||[]).map(x=>'История предыдущего чата '+x.url+':\n'+x.text),...supplementsText(record),...(record.rules?[record.rules]:[]),
+      objectiveText(record),...(record.sourceContexts||[]).map(x=>'История предыдущего чата '+x.url+':\n'+x.text),...supplementsText(record),...(record.rules?[record.rules]:[]),
       'Продолжений подтверждено: '+record.continuations+' из '+record.maxContinuations+'.',
       'Не считай перенос чата выполнением цели. '+CONTINUATION].join('\n\n');
   }

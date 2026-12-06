@@ -6,7 +6,7 @@
 <img width="241" height="438" alt="image" src="https://github.com/user-attachments/assets/3c2c5c2a-9373-4ccf-973d-d5c9daa5b9b0" />
 <img width="351" height="429" alt="image" src="https://github.com/user-attachments/assets/2cbb5d54-ed51-4dbd-8a07-73521bf05262" />
 
-Version **1.8.199** · Chrome / Chromium **116+** · No build required
+Version **1.8.200** · Chrome / Chromium **116+** · No build required
 
 ## Features
 
@@ -41,6 +41,8 @@ The native ChatGPT **Stop** button pauses Goal. If Stop races acknowledgement of
 Explicit Resume can verify an accepted historical send whose old row is virtualized, using the complete native timeline anchored to the mounted current user. It still requires the exact saved grant, request, payload and all later sent clarifications; changed or incomplete evidence is refused. This observation does not resend the old message, certify its answer or release Stop on its own. If a new Goal is pending over an old terminal record, the banner shows the new saved objective and pending confirmation. The old durable record remains intact, and an unknown old send cannot be hidden this way.
 
 **Restore saved goal** also handles a pending objective submitted in an existing chat. Explicit restoration requires a complete request suffix, one matching original native message and every later sent clarification, with fresh native, request and saved-state checks. It preserves the new Goal's saved settings and original deadline, never resends the original message, and uses the existing protected sender only after the latest answer is confirmed complete. An expired deadline remains expired.
+
+For a Goal submitted as the first message of a new chat, explicit restoration can use the original message as its observation anchor. It keeps the saved objective as a fresh instruction and records the proven native request separately. Captured links are retained in their original order for continuations and handoff, including links absent from visible labels. A complete request suffix and every later sent clarification remain required; missing or conflicting original identity cannot authorize recovery. Automatic acknowledgement matching remains strict.
 
 Journal events and provisional Goal/retry rollback do not depend on optional extension-version metadata. If Chrome cannot supply it, the entry explicitly marks it unavailable; a successful version read is cached for that worker. Actual storage failures retain the original error and a bounded operation stage, keep automatic sends fenced, and never cause an uncertain journal transaction to be replayed.
 

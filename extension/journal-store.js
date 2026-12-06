@@ -411,6 +411,7 @@ function appendJournal(event, tab = {}, options = {}) {
           !fence||typeof fence.requestId!=='string'||!fence.requestId||typeof fence.userId!=='string'||!fence.userId||
           !Number.isFinite(fence.startedAt)||!Number.isSafeInteger(fence.requestSequence)||fence.requestSequence<1||
           !Number.isSafeInteger(meta.sequence)||fence.requestSequence>meta.sequence||journalFailure)return false;
+      let rootProof=null,allocationSeen=true;
       for(let first=fence.requestSequence;first<=meta.sequence;first+=RETRY_MIGRATION_BATCH_SIZE) {
         const keys=[];
         for(let n=first;n<=Math.min(meta.sequence,first+RETRY_MIGRATION_BATCH_SIZE-1);n++)
@@ -421,16 +422,34 @@ function appendJournal(event, tab = {}, options = {}) {
           if(!entry||entry.sequence!==number||number>fence.requestSequence&&entry.previousWriteError)return false;
           if(number===fence.requestSequence) {
             const source=retryDraftUrl(entry.sourceUrl),observed=retryDraftUrl(entry.observedTabUrl);
-            const boundSource=source===canonical||!source&&(!entry.sourceUrl||entry.sourceUrl==='https://chatgpt.com/')&&observed===canonical;
+            let boundSource=source===canonical||!source&&(!entry.sourceUrl||entry.sourceUrl==='https://chatgpt.com/')&&observed===canonical;
+            if(!boundSource&&entry.sourceUrl==='https://chatgpt.com/') {
+              const goal=goalCAS?.expected||(await chrome.storage.local.get('chatgpt-goal:'+url))['chatgpt-goal:'+url],proof=goal?.restoredOriginal;
+              if(goal?.restoredIntent?.confirmation!=='explicit-root-user'||goal.url!==url||goal.originUrl!==url||
+                  !proof||proof.sourceUrl!=='https://chatgpt.com/'||proof.allocationUrl!==url||proof.tabId!==anchorTabId||
+                  proof.requestId!==fence.requestId||proof.startedAt!==fence.startedAt||proof.submittedUserId!==fence.userId||
+                  proof.requestSequence!==fence.requestSequence||goal.restoredIntent.requestId!==proof.requestId||goal.restoredIntent.startedAt!==proof.startedAt||
+                  typeof proof.submittedText!=='string'||!proof.submittedText||!Number.isSafeInteger(proof.allocationSequence)||
+                  proof.allocationSequence<=proof.requestSequence||proof.allocationSequence>meta.sequence||entry.operationId||observed&&observed!==canonical||
+                  JSON.stringify(goal.operation?.queuedResumeFence||goal.queuedResumeFence)!==JSON.stringify(fence)||
+                  Object.entries(meta.active||{}).some(([owner,value])=>value&&!(value.kind==='goal.send_intent'&&goal.operation?.id&&value.operationId===goal.operation.id)&&
+                    (Number(owner)===anchorTabId||[value.chatUrl,value.sourceUrl,meta.tabs?.[owner]?.url].some(value=>retryDraftUrl(value)===url))))return false;
+              rootProof=proof;allocationSeen=false;boundSource=true;
+            }
             if(entry.kind!=='request.started'||entry.tabId!==anchorTabId||!boundSource||
                 entry.requestId!==fence.requestId||entry.eventAt!==fence.startedAt)return false;
           } else if(entry.kind==='request.started') {
             const source=retryDraftUrl(entry.sourceUrl),observed=retryDraftUrl(entry.observedTabUrl);
             if(entry.tabId===anchorTabId||source===canonical||observed===canonical||!source&&!observed)return false;
           }
+          if(rootProof&&number===rootProof.allocationSequence) {
+            if(entry.kind!=='tab.updated'||entry.tabId!==anchorTabId||entry.operationId||retryDraftUrl(entry.changes?.url)!==url)return false;
+            allocationSeen=true;
+          }
+          if(rootProof&&entry.kind==='tab.updated'&&entry.tabId===anchorTabId&&retryDraftUrl(entry.changes?.url)&&retryDraftUrl(entry.changes.url)!==url)return false;
         }
       }
-      return true;
+      return allocationSeen;
     }
     async function fenceAnchorTab(fence) {
       if(!Number.isSafeInteger(fence?.requestSequence)||fence.requestSequence<1)return null;
