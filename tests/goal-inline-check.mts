@@ -246,12 +246,32 @@ function fixture(initial=chat,beforeRoot=false,hiddenComposer=false,nestedReason
   assert.equal(f.calls.at(-1)!.action,'pause');
   assert.equal(f.action('pause').hidden,true);assert.equal(f.action('resume').hidden,false);
   assert.equal(f.action('resume').disabled,false);
-  assert.equal(f.toggle().getAttribute('aria-checked'),'true','a paused transfer remains armed');
+  assert.equal(f.toggle().getAttribute('aria-checked'),'false','a paused transfer keeps its Goal while showing continuations are paused');
   f.click(f.action('resume'));await tick();
   assert.equal(f.calls.at(-1)!.action,'resume');
   assert.equal(f.action('pause').hidden,false);assert.equal(f.action('resume').hidden,true);
   f.setRecord({...goal(chat,'handoff'),preHandoffPhase:'paused'});f.notify();await tick();
   assert.equal(f.action('resume').hidden,false,'persisted paused handoff exposes Resume');f.instance.dispose();
+}
+
+// A paused switch resumes the saved Goal, rather than stopping it or arming a
+// replacement objective. No composer access or native send belongs to the UI.
+for(const phase of ['paused','handoff']) {
+  const f=fixture();await tick();
+  const saved={...goal(chat,phase),...(phase==='handoff'?{preHandoffPhase:'paused'}:{})};
+  f.setRecord(saved);await f.instance.refresh();
+  assert.equal(f.toggle().getAttribute('aria-checked'),'false','paused Goal is not shown as running');
+  assert.equal(f.toggle().disabled,false);assert.match(f.toggle().title,/Resume/);
+  const before=f.calls.length;f.click(f.toggle());f.click(f.toggle());await tick();
+  assert.deepEqual(f.calls.slice(before).map(c=>[c.action,c.goalId]),[['resume',saved.id]],'one click resumes exactly the saved Goal');
+  assert.equal(f.toggle().getAttribute('aria-checked'),'true');
+  assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+{
+  const f=fixture();await tick();
+  f.setRecord({...goal(chat,'paused'),operation:{id:'unconfirmed',status:'clicked'}});await f.instance.refresh();
+  assert.equal(f.toggle().disabled,true,'a paused unknown send remains fenced');
+  const before=f.calls.length;f.click(f.toggle());await tick();assert.equal(f.calls.length,before);f.instance.dispose();
 }
 
 // Only an explicit root adapter call captures the trusted native-send intent.

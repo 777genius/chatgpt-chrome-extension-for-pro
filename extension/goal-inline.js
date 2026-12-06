@@ -37,6 +37,7 @@
       Date.now()<record.deadlineAt&&record.continuations<record.maxContinuations);
     const resumableUnknown=()=>record?.phase==='blocked'&&['intent','reserved','clicked'].includes(record.operation?.status);
     const active=()=>!!record&&!['completed','blocked','stopped','moved'].includes(record.phase);
+    const pausedGoal=()=>record?.phase==='paused'||record?.phase==='handoff'&&record.preHandoffPhase==='paused';
     const banner=node('div',{class:'cggi-banner','data-chatgpt-goal-inline':'banner'});
     const bannerStatus=node('strong'),bannerText=node('span',{class:'cggi-summary'}),bannerTime=node('span');
     banner.append(bannerStatus,bannerText,bannerTime);
@@ -167,13 +168,13 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       bannerText.textContent=goalText||'';
       banner.title=goalText||'';
       updateElapsed();
-      const on=(active()&&!record.stopRequested)||record?.resumeRequested===true||armed();
+      const on=(active()&&!pausedGoal()&&!record.pauseRequested&&!record.stopRequested)||record?.resumeRequested===true||armed();
       toggle.setAttribute('aria-checked',String(on));
       toggle.disabled=!route||(loading&&!loaded)||busy||(!loaded&&!error)||(!on&&(!!record?.operation||record?.phase==='blocked')&&!resumableStopped()&&!resumableUnknown());
-      toggle.title=!route?'Goal is available on ChatGPT chat pages':!loaded&&error?'Retry loading Goal':active()?'Stop Goal automatic continuations':armed()?'Turn Goal off':'Turn Goal on for the message you send';
+      toggle.title=!route?'Goal is available on ChatGPT chat pages':!loaded&&error?'Retry loading Goal':pausedGoal()?'Resume Goal automatic continuations':active()?'Stop Goal automatic continuations':armed()?'Turn Goal off':'Turn Goal on for the message you send';
       details.setAttribute('aria-expanded',String(open));
       const editable=!!route&&loaded&&!loading&&!busy&&!active()&&!armed()&&!resumableStopped();
-      const paused=resumableStopped()||resumableUnknown()||record?.phase==='paused'||record?.phase==='handoff'&&record.preHandoffPhase==='paused'||
+      const paused=resumableStopped()||resumableUnknown()||pausedGoal()||
         record?.phase==='blocked'&&!record.operation&&
         ['Восстановление запроса завершилось ошибкой','Модель ответила точным маркером GOAL_BLOCKED'].includes(record.reason);
       for(const input of Object.values(fields))input.disabled=!editable;
@@ -601,7 +602,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       // A click after a failed read retries that read only. Unknown state is
       // never permission to arm, disarm or stop an existing Goal.
       if(!loaded){void refresh();return;}
-      void act((active()&&!record.stopRequested)||record?.resumeRequested?'stop':armed()?'disarm':resumableStopped()||resumableUnknown()?'resume':'arm');
+      void act(pausedGoal()?'resume':(active()&&!record.stopRequested)||record?.resumeRequested?'stop':armed()?'disarm':resumableStopped()||resumableUnknown()?'resume':'arm');
     });
     listen(details,'click',()=>{if(syncRoute()||!loaded)void refresh();show(!open);});
     listen(close,'click',()=>show(false));

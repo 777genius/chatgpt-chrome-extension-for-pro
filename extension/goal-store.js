@@ -1171,7 +1171,10 @@
         // Explicit manual Stop remains a pause. Missing/invalid sent-text proof
         // cannot silently change an objective or authorize another send.
         const inFlight=['sending','clicked'].includes(record.phase),reserved=record.phase==='preparing'&&record.operation?.status==='reserved';
-        const next={...record,phase:inFlight?record.phase:'paused',pauseRequested:inFlight,manualOverride:!inFlight,
+        // A native Stop may race the send ACK. Retain the manual intervention
+        // through that ACK so explicit Resume checks idle and continues the
+        // interrupted answer; the in-flight operation remains untouched.
+        const next={...record,phase:inFlight?record.phase:'paused',pauseRequested:inFlight,manualOverride:true,
           ...(Number.isFinite(startedAt)&&startedAt>0?{manualStartedAt:Math.max(record.manualStartedAt||0,startedAt)}:{}),
           ...(reserved?{pendingSendKind:record.operation.kind,operation:null}:{}),
           reason:inFlight?'Ожидается исход отправки; ручное действие имеет приоритет':'Пауза: ручная отправка пользователя'};
