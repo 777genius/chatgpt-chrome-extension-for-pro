@@ -6,7 +6,7 @@
 <img width="241" height="438" alt="image" src="https://github.com/user-attachments/assets/3c2c5c2a-9373-4ccf-973d-d5c9daa5b9b0" />
 <img width="351" height="429" alt="image" src="https://github.com/user-attachments/assets/2cbb5d54-ed51-4dbd-8a07-73521bf05262" />
 
-Version **1.8.198** · Chrome / Chromium **116+** · No build required
+Version **1.8.199** · Chrome / Chromium **116+** · No build required
 
 ## Features
 
@@ -39,6 +39,10 @@ A stopped Goal offers **Resume**, which first reconciles a leftover unspent prep
 The native ChatGPT **Stop** button pauses Goal. If Stop races acknowledgement of a Goal send, the manual interruption survives that acknowledgement and an extension restart. Explicit **Resume** checks that the chat is idle and prepares one continuation of the same Goal. A paused Goal shows its switch off; clicking it resumes the saved Goal rather than stopping it or creating a replacement. An unconfirmed send remains fenced. Existing ambiguous legacy pause records are not automatically rewritten.
 
 Explicit Resume can verify an accepted historical send whose old row is virtualized, using the complete native timeline anchored to the mounted current user. It still requires the exact saved grant, request, payload and all later sent clarifications; changed or incomplete evidence is refused. This observation does not resend the old message, certify its answer or release Stop on its own. If a new Goal is pending over an old terminal record, the banner shows the new saved objective and pending confirmation. The old durable record remains intact, and an unknown old send cannot be hidden this way.
+
+**Restore saved goal** also handles a pending objective submitted in an existing chat. Explicit restoration requires a complete request suffix, one matching original native message and every later sent clarification, with fresh native, request and saved-state checks. It preserves the new Goal's saved settings and original deadline, never resends the original message, and uses the existing protected sender only after the latest answer is confirmed complete. An expired deadline remains expired.
+
+Journal events and provisional Goal/retry rollback do not depend on optional extension-version metadata. If Chrome cannot supply it, the entry explicitly marks it unavailable; a successful version read is cached for that worker. Actual storage failures retain the original error and a bounded operation stage, keep automatic sends fenced, and never cause an uncertain journal transaction to be replayed.
 
 New Goal instructions request **only `GOAL_COMPLETE`**, without Markdown, quotes, explanations or a summary, after the whole objective is complete. While work is incomplete, the model is asked to do all available legitimate work without unusual bypasses. CI queues, runner allocation, running checks and deployment propagation are waiting states: the model must use normal waiting/event tools, keep the goal active, and continue when the result arrives, within the existing limits. `GOAL_BLOCKED` is reserved for a genuine need for user/owner intervention that waiting cannot resolve; the Goal stops with an error indicator. Quoted, negated, formatted, embedded or streaming markers do not count. A transient native terminal marker pauses the continuation decision until the exact final reply settles; it does not trigger another send or an early success alert. For replies already in flight under the previous protocol, a plain first-paragraph marker followed by the previously prescribed `Итог:` bullet summary remains accepted. **The marker is the model's declaration; the extension does not independently check CI, merge or GitHub state.** Goal messages and stop rules are stored locally and retained when a native handoff to a new chat is confirmed.
 

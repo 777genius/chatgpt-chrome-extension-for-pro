@@ -293,7 +293,7 @@
       });
     }
     async function composerBind({tabId,armId,url,requestId,startedAt,promptKey,userId,userText,userVisibleText,userSentAtMs,firstTurn,nativeVerified,recovery,
-        restoreArmed=false,userConfirmed=false,expectedComposer,requestUserIdProof=false,proofStillCurrent}) {
+        restoreArmed=false,userConfirmed=false,expectedComposer,requestUserIdProof=false,proofStillCurrent,sameChatRestore=false,expectedGoal,queuedResumeFence}) {
       requireTab(tabId);
       const target=requireUrl(url);
       return serialize(async()=>{
@@ -313,6 +313,10 @@
             request:candidate,phase:'intent'};
         }
         const intent=current?.intent;
+        if(sameChatRestore&&(userConfirmed!==true||current?.url!==target||!intent?.baselineKey?.startsWith(new URL(target).pathname+'|')||
+            recovery?.nativeVerified!==true||restoreArmed||requestUserIdProof||JSON.stringify(current)!==JSON.stringify(expectedComposer)||
+            expectedGoal===undefined||typeof proofStillCurrent!=='function'||!proofCurrent(proofStillCurrent)))
+          throw Error('Восстановление Goal в текущем чате не подтверждено');
         if(!current||current.id!==armId||!['intent','bound'].includes(current.phase)||!intent)
           throw Error('Нет сохранённого намерения ручной отправки Goal');
         if(current.requestCandidateAmbiguous)throw Error('Наблюдалось несколько запросов до сохранения ручного намерения Goal');
@@ -326,7 +330,8 @@
             !Number.isFinite(startedAt)||startedAt<intent.eventAt||startedAt-intent.eventAt>10000||
             (!identityProof&&(!Number.isFinite(userSentAtMs)||Math.abs(userSentAtMs-startedAt)>10000))||
             typeof userText!=='string'||!userText.trim()||userText.length>10000||
-            !policy.submittedTextMatches(intent.text,userText,userVisibleText,intent.linkTargets)||
+            !(policy.submittedTextMatches(intent.text,userText,userVisibleText,intent.linkTargets)||sameChatRestore&&
+              policy.richGoalHistoryMatches(intent.text,userText,intent.linkTargets))||
             typeof promptKey!=='string'||promptKey===intent.baselineKey||
             !promptKey.startsWith(new URL(target).pathname+'|'))
           throw Error('Нативная ручная отправка Goal не подтверждена точным запросом и текстом');
@@ -354,6 +359,13 @@
             anchor.startedAt<=(supplements.at(-1)?.startedAt||startedAt)||
             typeof anchor.promptKey!=='string'||!anchor.promptKey.startsWith(new URL(target).pathname+'|')))
           throw Error('Автоматическое продолжение не подтверждено');
+        if(sameChatRestore) {
+          const last=anchor||supplements.at(-1)||{userId,startedAt};
+          if(!Number.isSafeInteger(queuedResumeFence?.requestSequence)||queuedResumeFence.requestSequence<1||
+              queuedResumeFence.userId!==last.userId||queuedResumeFence.startedAt!==last.startedAt||
+              queuedResumeFence.requestId!==(last.requestId||requestId))
+            throw Error('Текущий запрос Goal не подтверждён');
+        }
         if(current.url==='https://chatgpt.com/'?firstTurn!==true&&recovery?.firstUserId!==userId:current.url!==target)
           throw Error('Ручная отправка Goal относится к другому чату или не является первым сообщением');
         // Native Markdown may retain link targets absent from the visible
@@ -361,12 +373,15 @@
         // keep both forms so a replay cannot substitute a different payload.
         const binding={url:target,requestId,startedAt,promptKey,userId,userSentAtMs,
           ...(identityProof?{bindingProof:'request-user-id'}:{}),
+          ...(sameChatRestore?{bindingProof:'explicit-native-timeline'}:{}),
           userText,userVisibleText:typeof userVisibleText==='string'?userVisibleText:null,
           ...(recovery?{recovery}: {})};
         const sameBinding=value=>value&&Object.keys(binding).every(name=>name==='recovery'?
           JSON.stringify(value[name])===JSON.stringify(binding[name]):value[name]===binding[name]);
         const name=composerBindingKey(armId),prior=(await storage.get(name))[name];
         const previous=await read(target);
+        if(sameChatRestore&&JSON.stringify(previous?view(previous):null)!==JSON.stringify(expectedGoal))
+          throw Error('Предыдущая цель изменилась во время восстановления');
         if(current.phase==='bound') {
           if(!sameBinding(current.binding)||!sameBinding(prior)||prior.tabId!==tabId||previous?.id!==armId||previous.goal!==userText)
             throw Error('Разрешение Goal уже связано с другой отправкой или более новой целью');
@@ -375,19 +390,22 @@
         if(prior)throw Error('Разрешение Goal уже связано с другим чатом');
         requireAvailable(previous);
         const record={...current,phase:'bound',binding};
+        const deadlineAt=startedAt+current.config.maxMinutes*60000,expired=sameChatRestore&&now()>=deadlineAt;
         const next={schema:1,id:armId,url:target,originUrl:target,goal:userText,rules:current.config.rules,
           maxContinuations:current.config.maxContinuations,maxMinutes:current.config.maxMinutes,
-          startedAt,manualStartedAt:supplements.at(-1)?.startedAt||startedAt,deadlineAt:startedAt+current.config.maxMinutes*60000,phase:'waiting',reason:'',continuations:0,
+          startedAt,manualStartedAt:supplements.at(-1)?.startedAt||startedAt,deadlineAt,
+          phase:expired?'stopped':'waiting',reason:expired?'Время Goal истекло':'',continuations:0,
           expectedPromptKey:anchor?.promptKey||supplements.at(-1)?.promptKey||promptKey,lastCompletionKey:'',pendingCompletion:null,pauseRequested:false,stopRequested:false,
           ...(recovery?{supplements}:{}),
+          ...(sameChatRestore?{queuedResumeFence}:{}),
           handoffPending:false,handoffId:null,operation:null,manualStart:{...binding,tabId,sourceUrl:current.url}};
-        if(identityProof&&proofStillCurrent()!==true)throw Error('Запрос изменился до записи Goal');
+        if((identityProof||sameChatRestore)&&!proofCurrent(proofStillCurrent))throw Error('Запрос изменился до записи Goal');
         await event('manual_started',next,tabId,{text:userText,intentText:intent.text,userVisibleText:binding.userVisibleText,rules:next.rules,
           maxContinuations:next.maxContinuations,maxMinutes:next.maxMinutes,deadlineAt:next.deadlineAt,
           requestId,startedAt,promptKey,userId,userSentAtMs,composerSourceUrl:current.url,
           ...(identityProof?{bindingProof:'request-user-id'}:{}),
           ...(recovery?{recoveredSupplements:supplements}: {})});
-        if(identityProof&&proofStillCurrent()!==true)throw Error('Запрос изменился до сохранения Goal');
+        if((identityProof||sameChatRestore)&&!proofCurrent(proofStillCurrent))throw Error('Запрос изменился до сохранения Goal');
         await storage.set({[key(target)]:next,[composerKey(tabId)]:record,[name]:{...binding,tabId}});
         return {ok:true,record,goal:view(next)};
       });

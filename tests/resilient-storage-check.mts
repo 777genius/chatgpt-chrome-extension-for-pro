@@ -69,6 +69,7 @@ const make=(primary:any,overlay:any,lock?:any)=>lib.create({primary,overlay,prob
 
 assert.equal(lib.isStorageFault(new Error(IO_ERROR)),true,'the sticky LevelDB failure is classified');
 assert.equal(lib.isStorageFault(new Error('QUOTA_BYTES quota exceeded')),false,'quota and argument errors are not storage faults');
+assert.equal(lib.isStorageFault(new Error('No SW')),false,'worker lifecycle errors must not redirect writes into the disk-fault overlay');
 {
   const primary=fakePrimary(),overlay=fakeOverlay(),store=make(primary,overlay);
   await store.set({a:1});
