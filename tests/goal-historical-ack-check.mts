@@ -211,7 +211,8 @@ console.log('Historical ACK worker: exact grant/click/native text, all later man
 for(const extra of [{at:12701},{at:1800},{wrongText:true},{duplicate:true}]) {
  const h=await workerFixture({realProbe:true,...extra});h.record.phase='stopped';
  const before=structuredClone(h.record),sends=h.sends.length;
- await h.runStopped();assert.deepEqual(h.data['chatgpt-goal:'+url],before,JSON.stringify(extra));
+ const refused=await h.runStopped();assert.equal(refused?.errorCode,'GOAL_ACK_HISTORY_UNAVAILABLE','Resume reports the exact refused proof stage');
+ assert.equal(refused.detailCode,'historical-user-ambiguous');assert.deepEqual(h.data['chatgpt-goal:'+url],before,JSON.stringify(extra));
  assert.equal(h.sends.length,sends,'invalid historical candidates never send');
 }
 {

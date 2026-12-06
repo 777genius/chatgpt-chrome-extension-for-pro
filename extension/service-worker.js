@@ -2609,9 +2609,14 @@ async function readGoalAckProof(tabId,url,op,suppliedJournal=null) {
   return proof;
 }
 async function reconcileNativeGoalAcknowledgement(tabId,url,allowStopped=false) {
+  // Background observation keeps its existing quiet/no-result contract.
+  // Explicit Resume receives a small refusal result; no text, journal rows or
+  // authorization is exposed or changed by these diagnostics.
+  const refuse=(errorCode,detailCode)=>allowStopped?{ok:false,errorCode,
+    ...(/^[a-z-]{1,80}$/.test(detailCode||'')?{detailCode}:{})}:undefined;
   const key='chatgpt-goal:'+url,record=(await chrome.storage.local.get(key))[key],op=record?.operation;
   if(!['sending','clicked','blocked','stopped'].includes(record?.phase)||!op||!['intent','clicked'].includes(op.status)||
-      record.pauseRequested||record.stopRequested||record.manualOverride||record.manualPending)return;
+      record.pauseRequested||record.stopRequested||record.manualOverride||record.manualPending)return refuse('GOAL_ACK_STATE_CHANGED');
   const stopped=record.phase==='stopped',parked=stopped||record.phase==='blocked';
   if(stopped&&!allowStopped)return;
   if(stopped&&typeof reconcileStoppedGoalPreparation==='function') {const cleared=await reconcileStoppedGoalPreparation(tabId,url);if(cleared?.ok)return cleared;}
@@ -2629,16 +2634,16 @@ async function reconcileNativeGoalAcknowledgement(tabId,url,allowStopped=false) 
   let stoppedJournal=null,stoppedIngress=[],stoppedProof=null;
   const stoppedIngressChanged=()=>stoppedIngress.some(snapshot=>journalIngressChanged(snapshot,snapshot.tabId,url));
   if(parked) {
-    if(journalFailure)return;
+    if(journalFailure)return refuse('GOAL_ACK_JOURNAL_UNAVAILABLE');
     stoppedIngress=[...new Set([op.tabId,tabId])].map(id=>journalIngressSnapshot(id,url));
     stoppedProof=goalRecoveryProof(stoppedIngress,url);
     const writer=journalQueue;await writer.catch(()=>{});
-    if(journalFailure||stoppedIngressChanged())return;
-    try{stoppedJournal=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,{url,goalId:record.id,operationId:op.id,tabIds:[op.tabId,tabId]});}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:record,errorCode:error?.code});return;}
-    if(journalFailure||stoppedIngressChanged())return;
+    if(journalFailure||stoppedIngressChanged())return refuse('GOAL_ACK_STATE_CHANGED');
+    try{stoppedJournal=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,{url,goalId:record.id,operationId:op.id,tabIds:[op.tabId,tabId]});}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:record,errorCode:error?.code});return refuse('GOAL_ACK_JOURNAL_UNAVAILABLE');}
+    if(journalFailure||stoppedIngressChanged())return refuse('GOAL_ACK_STATE_CHANGED');
   }
   const proof=await readGoalAckProof(op.tabId,url,op,stoppedJournal);
-  if(!proof)return;
+  if(!proof)return refuse('GOAL_ACK_REQUEST_UNPROVEN');
   if(!stopped&&op.tabId===tabId&&!currentChecked) {
     const result=await confirmNativeGoalSend({url,tabId,id:record.id,operationId:op.id,
       requestId:proof.request.requestId,startedAt:proof.request.startedAt});
@@ -2648,52 +2653,53 @@ async function reconcileNativeGoalAcknowledgement(tabId,url,allowStopped=false) 
   // While a send is in flight, use the normal exact-request/native-turn ACK
   // above as soon as it is observable instead of waiting for the timeout.
   if(!['blocked','stopped'].includes(record.phase))return;
-  if(!proof.sendWindow)return;
+  if(!proof.sendWindow)return refuse('GOAL_ACK_CLICK_UNPROVEN');
   // A later manual send or a reopened tab does not erase a server-accepted
   // operation. Prove the historical turn and every later sent message first.
   const probe=async args=>(await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args}))[0]?.result;
   // Journal dispatch time records the click receipt, not server acceptance.
   // Use the same bounded request/native clock tolerance as live ACK, while
   // retaining the immutable grant, exact payload and unique-request proof.
-  const historicalWindow={notBefore:Math.max(proof.sendWindow.notBefore,proof.request.startedAt-10000),
-    notAfter:proof.request.startedAt+10000};
-  if(historicalWindow.notAfter<historicalWindow.notBefore)return;
+  const historicalWindow={notBefore:Math.max(proof.sendWindow.notBefore,proof.request.startedAt-ChatGPTGoalPolicy.NATIVE_CLOCK_SKEW_MS),
+    notAfter:proof.request.startedAt+ChatGPTGoalPolicy.NATIVE_CLOCK_SKEW_MS};
+  if(historicalWindow.notAfter<historicalWindow.notBefore)return refuse('GOAL_ACK_CLOCK_MISMATCH');
   const historical=await probe([url,true,null,{...historicalWindow,userText:op.text,submittedText:proof.submittedText}]);
+  if(!historical?.ok)return refuse('GOAL_ACK_HISTORY_UNAVAILABLE',historical?.reason);
   const timeline=historical?.recoveryTimeline;
-  if(!historical?.ok||historical.url!==url||!(historical.nativeConversationId===new URL(url).pathname.split('/').at(-1)||
+  if(historical.url!==url||!(historical.nativeConversationId===new URL(url).pathname.split('/').at(-1)||
         /^local-chatgpt:[a-z0-9-]+$/.test(historical.nativeConversationId||'')&&historical.historicalUserBound===true)||historical.isReadOnly!==false||
       !historical.userId||historical.promptKey===op.baselineKey||
-      !Number.isFinite(historical.userSentAtMs)||Math.abs(historical.userSentAtMs-proof.request.startedAt)>10000||
-      ![op.text,proof.submittedText].includes(historical.userText)||!Array.isArray(timeline))return;
+      !ChatGPTGoalPolicy.nativeTimeMatches(historical.userSentAtMs,proof.request.startedAt)||
+      ![op.text,proof.submittedText].includes(historical.userText)||!Array.isArray(timeline))return refuse('GOAL_ACK_HISTORY_MISMATCH');
   const index=timeline.findIndex(u=>u.userId===historical.userId);
-  if(index<0||timeline.filter(u=>u.userId===historical.userId).length!==1)return;
+  if(index<0||timeline.filter(u=>u.userId===historical.userId).length!==1)return refuse('GOAL_ACK_HISTORY_MISMATCH');
   const latest=await probe([url,true]);
   if(!latest?.ok||latest.url!==url||latest.nativeConversationId!==historical.nativeConversationId||latest.isLatest!==true||latest.isReadOnly!==false||
-      timeline.at(-1)?.userId!==latest.userId||timeline.at(-1)?.promptKey!==latest.promptKey)return;
+      timeline.at(-1)?.userId!==latest.userId||timeline.at(-1)?.promptKey!==latest.promptKey)return refuse('GOAL_ACK_CHAT_CHANGED');
   let journal;
-  if(parked){try{journal=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,stoppedJournal);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:record,errorCode:error?.code});return;}}
+  if(parked){try{journal=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,stoppedJournal);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:record,errorCode:error?.code});return refuse('GOAL_ACK_JOURNAL_UNAVAILABLE');}}
   else journal=await readJournal();
   const later=journal.events.filter(e=>e.kind==='request.started'&&(parked?
     e.sequence>proof.request.sequence:e.sourceUrl===url&&e.eventAt>proof.request.startedAt));
   const suffix=timeline.slice(index+1),supplements=[];
-  if(later.length!==suffix.length)return;
+  if(later.length!==suffix.length)return refuse('GOAL_ACK_FOLLOWUPS_UNPROVEN');
   for(let i=0;i<suffix.length;i++) {
     const u=suffix[i],matches=later.filter(e=>(!parked||e.sourceUrl===url)&&!e.operationId&&typeof e.requestId==='string'&&e.requestId&&
-      Number.isFinite(e.eventAt)&&Number.isFinite(u.userSentAtMs)&&Math.abs(e.eventAt-u.userSentAtMs)<=10000);
-    if(matches.length!==1||later.filter(e=>e.requestId===matches[0].requestId).length!==1)return;
+      Number.isFinite(e.eventAt)&&Number.isFinite(u.userSentAtMs)&&ChatGPTGoalPolicy.nativeTimeMatches(u.userSentAtMs,e.eventAt));
+    if(matches.length!==1||later.filter(e=>e.requestId===matches[0].requestId).length!==1)return refuse('GOAL_ACK_FOLLOWUPS_UNPROVEN');
     const request=matches[0];
-    if(i&&request.eventAt<=supplements.at(-1).startedAt||typeof u.userText!=='string'||!u.userText.trim())return;
+    if(i&&request.eventAt<=supplements.at(-1).startedAt||typeof u.userText!=='string'||!u.userText.trim())return refuse('GOAL_ACK_FOLLOWUPS_UNPROVEN');
     supplements.push({...u,text:u.userText,tabId:request.tabId,requestId:request.requestId,startedAt:request.eventAt});
   }
   const fresh=await probe([url,true]);
   if(!fresh?.ok||fresh.userId!==latest.userId||fresh.promptKey!==latest.promptKey||fresh.userText!==latest.userText||
-      fresh.userSentAtMs!==latest.userSentAtMs||ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url)return;
+      fresh.userSentAtMs!==latest.userSentAtMs||ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url)return refuse('GOAL_ACK_CHAT_CHANGED');
   if(parked) {
-    let final;try{final=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,journal);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:record,errorCode:error?.code});return;}
+    let final;try{final=await ChatGPTGoalRecoveryJournal.refresh(chrome.storage.local,journal);}catch(error){await goalController.recordJournalRecoveryFailure?.({url,tabId,expectedRecord:record,errorCode:error?.code});return refuse('GOAL_ACK_JOURNAL_UNAVAILABLE');}
     const relevant=value=>value.events.filter(e=>e.operationId===op.id||e.kind==='request.started');
     if(JSON.stringify(relevant(final))!==JSON.stringify(relevant(journal))||
         JSON.stringify(await readGoalAckProof(op.tabId,url,op,final))!==JSON.stringify(proof)||
-        journalFailure||stoppedIngressChanged())return;
+        journalFailure||stoppedIngressChanged())return refuse('GOAL_ACK_STATE_CHANGED');
   }
   const result=await goalController.recoverAcknowledgement({url,tabId,expectedRecord:record,operationId:op.id,
     promptKey:historical.promptKey,userId:historical.userId,supplements,nativeVerified:true,
@@ -2703,7 +2709,7 @@ async function reconcileNativeGoalAcknowledgement(tabId,url,allowStopped=false) 
       fresh.assistantPhase==='final_answer'&&fresh.assistantKey)
     await goalController.completion({url,tabId,completionKey:fresh.promptKey+'|'+fresh.assistantKey,promptKey:fresh.promptKey,
       userId:fresh.userId,response:fresh.goalResponse||'',rawExact:fresh.goalRawExact===true,nativeMarkerPending:fresh.goalMarkerPending===true,nativeVerified:true});
-  return result;
+  return result?.ok||!allowStopped?result:refuse('GOAL_ACK_STATE_CHANGED');
 }
 
 // Resume requested during an answer is an observation request, not a send
@@ -3197,7 +3203,7 @@ async function confirmNativeGoalSend({url,tabId,id,operationId,requestId,started
   // Exact live receipt/text/time already proves this ACK. Load the historical
   // serialization or click window only when that existing fallback is needed.
   if(!proof&&native?.ok&&native.url===url&&native.isLatest===true&&native.isReadOnly===false&&
-      (!(Math.abs(native.userSentAtMs-startedAt)<=10000)||native.userText!==op.text&&native.userVisibleText!==op.text)) {
+      (!ChatGPTGoalPolicy.nativeTimeMatches(native.userSentAtMs,startedAt)||native.userText!==op.text&&native.userVisibleText!==op.text)) {
     proof=await historicalProof();
     if(proof)native=await probe(); // A slow history read must not reuse an earlier native snapshot.
     if(alreadyConfirmed((await chrome.storage.local.get(key))[key]))return {ok:true,alreadyConfirmed:true};
@@ -3205,7 +3211,7 @@ async function confirmNativeGoalSend({url,tabId,id,operationId,requestId,started
   if(!native?.ok||native.url!==url||native.isLatest!==true||native.isReadOnly!==false||
       typeof native.userId!=='string'||!native.userId||typeof native.promptKey!=='string'||
       !native.promptKey.startsWith(new URL(url).pathname+'|')||native.promptKey===op.baselineKey||
-      !Number.isFinite(native.userSentAtMs)||!(Math.abs(native.userSentAtMs-startedAt)<=10000||
+      !Number.isFinite(native.userSentAtMs)||!(ChatGPTGoalPolicy.nativeTimeMatches(native.userSentAtMs,startedAt)||
         proof?.sendWindow&&native.userSentAtMs>=proof.sendWindow.notBefore&&native.userSentAtMs<=proof.sendWindow.notAfter)||
       (native.userText!==op.text&&native.userVisibleText!==op.text&&native.userText!==proof?.submittedText))return {ok:false,pending:true};
   const current=(await chrome.storage.local.get(key))[key],fresh=await latestRequestReceipt(tabId)||proof?.request;
@@ -3525,11 +3531,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if(message.goalId&&message.goalId!==current?.id)throw Error('Цель уже изменилась');
           if(current?.phase==='stopped'&&current.operation) {
             const id=current.id;
-            if(current.operation.status==='reserved')await reconcileStoppedGoalPreparation(tabId,live);
-            else await reconcileNativeGoalAcknowledgement(tabId,live,true);
+            const checked=current.operation.status==='reserved'?await reconcileStoppedGoalPreparation(tabId,live):
+              await reconcileNativeGoalAcknowledgement(tabId,live,true);
             current=await goalController.get(live);
             if(current?.id!==id)throw Error('Цель уже изменилась');
-            if(current.operation)throw Error('Previous send is still unconfirmed. Goal and history were kept.');
+            if(current.operation) {
+              const messages={
+                GOAL_ACK_HISTORY_UNAVAILABLE:'ChatGPT has not provided the earlier sent message needed for verification.',
+                GOAL_ACK_HISTORY_MISMATCH:'The earlier sent message does not yet match the saved request.',
+                GOAL_ACK_FOLLOWUPS_UNPROVEN:'Not all sent follow-ups could be verified.',
+                GOAL_ACK_CHAT_CHANGED:'The chat changed during verification. Try Resume again.',
+                GOAL_ACK_STATE_CHANGED:'The saved Goal or request changed during verification. Try Resume again.',
+                GOAL_ACK_JOURNAL_UNAVAILABLE:'The activity log could not be verified.',
+                GOAL_ACK_REQUEST_UNPROVEN:'The saved request could not be verified.',
+                GOAL_ACK_CLICK_UNPROVEN:'The saved send receipt could not be verified.',
+                GOAL_ACK_CLOCK_MISMATCH:'The saved request timing could not be verified.'
+              };
+              const errorCode=Object.hasOwn(messages,checked?.errorCode)?checked.errorCode:'GOAL_ACK_UNCONFIRMED';
+              return {ok:false,errorCode,...(checked?.detailCode?{detailCode:checked.detailCode}:{}),
+                error:(messages[errorCode]||'Previous send is still unconfirmed.')+' Goal and history were kept.'};
+            }
           }
           if(current?.phase==='stopped'&&current.stoppedReconciliation&&!current.operation)return resumeReconciledStoppedGoal(tabId,live,current);
         }

@@ -174,3 +174,14 @@ assert.equal(calls.findLast(value=>value.kind==='intent')!.value.receivedAt,rece
  'worker stamps receipt before awaits and ignores caller-supplied timestamps');
 
 console.log('Goal inline worker: sender-tab ownership, route/frame/action fences and controller refusal passed.');
+
+{
+ const get=context.goalController.get;currentUrl=source;tabReadDelay=0;controllerFailure=false;
+ context.goalController.get=async()=>({id:'saved-goal',phase:'stopped',operation:{id:'unknown-op',status:'clicked'}});
+ context.reconcileNativeGoalAcknowledgement=async()=>({ok:false,errorCode:'GOAL_ACK_HISTORY_UNAVAILABLE',detailCode:'historical-user-not-rendered'});
+ const before=calls.filter(c=>c.kind==='control').length;
+ const result=await call(request('resume',{goalId:'saved-goal'}));
+ assert.equal(result.ok,false);assert.equal(result.errorCode,'GOAL_ACK_HISTORY_UNAVAILABLE');assert.equal(result.detailCode,'historical-user-not-rendered');
+ assert.match(result.error,/earlier sent message/);assert.equal(calls.filter(c=>c.kind==='control').length,before,'a diagnostic refusal does not grant Resume');
+ context.goalController.get=get;
+}

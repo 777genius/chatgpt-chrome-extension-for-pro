@@ -857,3 +857,16 @@ for(const status of ['intent','reserved','clicked']) {
  assert.equal(f.calls.filter(c=>c.action==='arm').length,1);assert.equal(f.state.nativeSends,0);
  f.instance.dispose();pending.resolve({ok:false,error:'Synthetic delayed Arm refusal'});await tick();assert.equal(f.timers(),0);
 }
+
+{
+ const f=fixture();await tick();f.setRecord({...goal(chat,'stopped'),operation:{id:'unknown-op',status:'clicked'}});await f.instance.refresh();
+ f.respond(()=>({ok:false,error:'Waiting for the earlier sent message. Goal and history are saved.',errorCode:'GOAL_ACK_HISTORY_UNAVAILABLE',detailCode:'historical-user-not-rendered'} as Result));
+ f.click(f.toggle());await tick();
+ const control=f.element<HTMLElement>('[data-chatgpt-goal-inline=controls]');
+ assert.equal(control.getAttribute('data-chatgpt-goal-error-code'),'GOAL_ACK_HISTORY_UNAVAILABLE');
+ assert.equal(control.getAttribute('data-chatgpt-goal-error-detail'),'historical-user-not-rendered');
+ assert.equal(f.toggle().getAttribute('aria-checked'),'false');assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);
+ f.respond(()=>({ok:true,url:chat,record:goal()}));await f.instance.refresh();
+ assert.equal(control.hasAttribute('data-chatgpt-goal-error-code'),false,'a successful fresh observation retires stale diagnostics');
+ f.instance.dispose();
+}

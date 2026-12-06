@@ -265,13 +265,16 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       binding.temporary=temporary;
       return true;
     }
+    function clearActionDiagnostics() {
+      controls.removeAttribute('data-chatgpt-goal-error-code');controls.removeAttribute('data-chatgpt-goal-error-detail');
+    }
     function syncRoute() {
       const next=current();
       if(next===route)return false;
       if(temporaryAllocation())return false;
       const allocation=binding&&binding.origin===ROOT_URL&&route===ROOT_URL&&!!policy.canonical(next)&&
         (!binding.allocated||binding.allocated===next);
-      route=next;epoch++;sequence++;
+      route=next;epoch++;sequence++;clearActionDiagnostics();
       readObservation?.cancel();
       if(allocation) {
         binding.allocated=next;
@@ -355,6 +358,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       if(result?.record&&policy.canonical(result.record.url)!==policy.canonical(url))throw Error('Goal response belongs to another chat');
     }
     function apply(result) {
+      clearActionDiagnostics();
       if(Number.isInteger(result.tabId)&&result.tabId>=0)ownTabId=result.tabId;
       record=result.record||null;
       composer=result.composer||null;
@@ -511,12 +515,17 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       const currentAction=()=>accepts(url,revision,serial)||arm?.token!=null&&contextMatches(arm.token);
       // A user action supersedes a read-only background snapshot. The sequence
       // above rejects its late reply; only the worker validates the mutation.
-      loading=false;busy=true;error='';failedBinding=null;render();
+      loading=false;busy=true;error='';failedBinding=null;
+      clearActionDiagnostics();render();
       try {
         const result=await request({type:'CHATGPT_GOAL_INLINE',action,url,...input});
         if(!currentAction())return;
         validateResult(result,url);
-        if(!result?.ok)throw Error(result?.error||result?.reason||'Goal action was not confirmed');
+        if(!result?.ok) {
+          if(/^GOAL_[A-Z_]{1,80}$/.test(result?.errorCode||''))controls.setAttribute('data-chatgpt-goal-error-code',result.errorCode);
+          if(/^[a-z-]{1,80}$/.test(result?.detailCode||''))controls.setAttribute('data-chatgpt-goal-error-detail',result.detailCode);
+          throw Error(result?.error||result?.reason||'Goal action was not confirmed');
+        }
         if(arm) {
           if(typeof result.composer?.id!=='string'||!result.composer.id||result.composer.phase!=='armed'||policy.pageUrl(result.composer.url)!==url)
             throw Error('Goal arming was not acknowledged');

@@ -2,6 +2,8 @@
 
 // Pure Goal rules. The model's marker is an assertion, not evidence of CI or merge.
 (function(root) {
+  const NATIVE_CLOCK_SKEW_MS=10000;
+  const nativeTimeMatches=(nativeAt,requestAt)=>Number.isFinite(nativeAt)&&Number.isFinite(requestAt)&&Math.abs(nativeAt-requestAt)<=NATIVE_CLOCK_SKEW_MS;
   const MARKER='GOAL_COMPLETE';
   const BLOCKED_MARKER='GOAL_BLOCKED';
   const COMPLETION_FORMAT='Только после полного выполнения всей цели ответь ровно одной строкой GOAL_COMPLETE без точки в конце. Всё сообщение должно состоять только из этой строки: без Markdown, кавычек, пояснений, итогов и любого другого текста.';
@@ -138,7 +140,7 @@
     if(record.continuations>=record.maxContinuations)return 'budget';
     return 'continue';
   }
-  const api=Object.freeze({MARKER,BLOCKED_MARKER,CONTINUATION,RETRY_MESSAGE_KEY,DEFAULT_RETRY_MESSAGE,retryMessage,DEFAULTS,canonical,pageUrl,temporaryPageUrl,composerSettings,settings,initialText,continuationText,handoffText,submittedTextMatches,richGoalHistoryMatches,exactMarker,exactBlockedMarker,terminalMarker,decision});
+  const api=Object.freeze({NATIVE_CLOCK_SKEW_MS,nativeTimeMatches,MARKER,BLOCKED_MARKER,CONTINUATION,RETRY_MESSAGE_KEY,DEFAULT_RETRY_MESSAGE,retryMessage,DEFAULTS,canonical,pageUrl,temporaryPageUrl,composerSettings,settings,initialText,continuationText,handoffText,submittedTextMatches,richGoalHistoryMatches,exactMarker,exactBlockedMarker,terminalMarker,decision});
   root.ChatGPTGoalPolicy=api;
   if(typeof module!=='undefined')module.exports=api;
 })(globalThis);
