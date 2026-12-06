@@ -14,7 +14,7 @@
     let disposed=false,route=null,epoch=0,sequence=0,record=null,composer=null,loaded=false,loading=false,ownTabId=null;
     let busy=false,arming=null,pendingRefresh=false,error='',open=false,anchor=null,editor=null,layoutItem=null,hydrated=null;
     const cleanups=[];
-    let observer=null,binding=null,bindTimer=null,bindGeneration=0,failedBinding=null;
+    let observer=null,binding=null,bindTimer=null,bindGeneration=0,failedBinding=null,readObservation=null;
     const ROOT_URL='https://chatgpt.com/';
     const BIND_WINDOW=30*60*1000;
     const node=(tag,attrs={},text='')=>{
@@ -37,6 +37,7 @@
       Date.now()<record.deadlineAt&&record.continuations<record.maxContinuations);
     const resumableUnknown=()=>record?.phase==='blocked'&&['intent','reserved','clicked'].includes(record.operation?.status);
     const active=()=>!!record&&!['completed','blocked','stopped','moved'].includes(record.phase);
+    const pausedGoal=()=>record?.phase==='paused'||record?.phase==='handoff'&&record.preHandoffPhase==='paused';
     const banner=node('div',{class:'cggi-banner','data-chatgpt-goal-inline':'banner'});
     const bannerStatus=node('strong'),bannerText=node('span',{class:'cggi-summary'}),bannerTime=node('span');
     banner.append(bannerStatus,bannerText,bannerTime);
@@ -167,13 +168,13 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       bannerText.textContent=goalText||'';
       banner.title=goalText||'';
       updateElapsed();
-      const on=(active()&&!record.stopRequested)||record?.resumeRequested===true||armed();
+      const on=(active()&&!pausedGoal()&&!record.pauseRequested&&!record.stopRequested)||record?.resumeRequested===true||armed();
       toggle.setAttribute('aria-checked',String(on));
       toggle.disabled=!route||(loading&&!loaded)||busy||(!loaded&&!error)||(!on&&(!!record?.operation||record?.phase==='blocked')&&!resumableStopped()&&!resumableUnknown());
-      toggle.title=!route?'Goal is available on ChatGPT chat pages':!loaded&&error?'Retry loading Goal':active()?'Stop Goal automatic continuations':armed()?'Turn Goal off':'Turn Goal on for the message you send';
+      toggle.title=!route?'Goal is available on ChatGPT chat pages':!loaded&&error?'Retry loading Goal':pausedGoal()?'Resume Goal automatic continuations':active()?'Stop Goal automatic continuations':armed()?'Turn Goal off':'Turn Goal on for the message you send';
       details.setAttribute('aria-expanded',String(open));
       const editable=!!route&&loaded&&!loading&&!busy&&!active()&&!armed()&&!resumableStopped();
-      const paused=resumableStopped()||resumableUnknown()||record?.phase==='paused'||record?.phase==='handoff'&&record.preHandoffPhase==='paused'||
+      const paused=resumableStopped()||resumableUnknown()||pausedGoal()||
         record?.phase==='blocked'&&!record.operation&&
         ['Восстановление запроса завершилось ошибкой','Модель ответила точным маркером GOAL_BLOCKED'].includes(record.reason);
       for(const input of Object.values(fields))input.disabled=!editable;
@@ -265,13 +266,17 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       binding.temporary=temporary;
       return true;
     }
+    function clearActionDiagnostics() {
+      controls.removeAttribute('data-chatgpt-goal-error-code');controls.removeAttribute('data-chatgpt-goal-error-detail');
+    }
     function syncRoute() {
       const next=current();
       if(next===route)return false;
       if(temporaryAllocation())return false;
       const allocation=binding&&binding.origin===ROOT_URL&&route===ROOT_URL&&!!policy.canonical(next)&&
         (!binding.allocated||binding.allocated===next);
-      route=next;epoch++;sequence++;
+      route=next;epoch++;sequence++;clearActionDiagnostics();
+      readObservation?.cancel();
       if(allocation) {
         binding.allocated=next;
         // The obsolete root read can no longer clear its own loading flag.
@@ -354,6 +359,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       if(result?.record&&policy.canonical(result.record.url)!==policy.canonical(url))throw Error('Goal response belongs to another chat');
     }
     function apply(result) {
+      clearActionDiagnostics();
       if(Number.isInteger(result.tabId)&&result.tabId>=0)ownTabId=result.tabId;
       record=result.record||null;
       composer=result.composer||null;
@@ -364,6 +370,10 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
           (source===ROOT_URL&&!!policy.canonical(route)&&(composer.phase==='intent'||composer.phase==='armed'&&composer.requestCandidate));
         if(!matches)composer=null;
       }
+      // A newer saved arm/intent owns this UI while confirmation is pending.
+      // Keep the old terminal Goal in storage; never hide an unknown send.
+      if(armed()&&composer.id!==record?.id&&record&&!record.operation&&
+          ['stopped','completed','moved'].includes(record.phase))record=null;
       loaded=true;hydrate();
     }
     function scheduleBind() {
@@ -428,6 +438,23 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
         render();
       }
     }
+    async function readGoal(url) {
+      // Only GET observation may time out. Never time out and replay an Arm,
+      // intent, Resume or send whose outcome could already be committed.
+      let timer=null;
+      const observation={cancel:null};
+      const deadline=new Promise((_,reject)=>{
+        observation.cancel=()=>reject(Error('Goal observation cancelled'));
+        timer=win.setTimeout(()=>reject(Error('Goal is taking longer than expected. Click Goal to check again. Your saved Goal is unchanged.')),10000);
+      });
+      readObservation=observation;
+      try {
+        return await Promise.race([request({type:'CHATGPT_GOAL_INLINE',action:'get',url}),deadline]);
+      } finally {
+        if(timer!==null)win.clearTimeout(timer);
+        if(readObservation===observation)readObservation=null;
+      }
+    }
     async function refresh() {
       if(!valid()||!mount())return;
       syncRoute();attach();
@@ -439,7 +466,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       const url=route,revision=epoch,serial=++sequence;
       loading=true;render();
       try {
-        const result=await request({type:'CHATGPT_GOAL_INLINE',action:'get',url});
+        const result=await readGoal(url);
         if(!accepts(url,revision,serial))return;
         if(!result?.ok)throw Error(result?.error||result?.reason||'Could not load Goal');
         if(deferAllocation(result)){render();return;}
@@ -484,6 +511,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
         stopBinding();
       }
       const url=route,revision=epoch,serial=++sequence;
+      readObservation?.cancel();
       let settleArm,acknowledgedId=null;
       const arm=action==='arm'?{token:null,actionAt:Date.now(),promise:new Promise(resolve=>{settleArm=resolve;})}:null;
       if(arm){arming=arm;input={...input,armActionAt:arm.actionAt};}
@@ -492,12 +520,17 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       const currentAction=()=>accepts(url,revision,serial)||arm?.token!=null&&contextMatches(arm.token);
       // A user action supersedes a read-only background snapshot. The sequence
       // above rejects its late reply; only the worker validates the mutation.
-      loading=false;busy=true;error='';failedBinding=null;render();
+      loading=false;busy=true;error='';failedBinding=null;
+      clearActionDiagnostics();render();
       try {
         const result=await request({type:'CHATGPT_GOAL_INLINE',action,url,...input});
         if(!currentAction())return;
         validateResult(result,url);
-        if(!result?.ok)throw Error(result?.error||result?.reason||'Goal action was not confirmed');
+        if(!result?.ok) {
+          if(/^GOAL_[A-Z_]{1,80}$/.test(result?.errorCode||''))controls.setAttribute('data-chatgpt-goal-error-code',result.errorCode);
+          if(/^[a-z-]{1,80}$/.test(result?.detailCode||''))controls.setAttribute('data-chatgpt-goal-error-detail',result.detailCode);
+          throw Error(result?.error||result?.reason||'Goal action was not confirmed');
+        }
         if(arm) {
           if(typeof result.composer?.id!=='string'||!result.composer.id||result.composer.phase!=='armed'||policy.pageUrl(result.composer.url)!==url)
             throw Error('Goal arming was not acknowledged');
@@ -544,7 +577,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
           return {ok:false};
         }
       }
-      busy=true;loading=false;error='';failedBinding=null;sequence++;render();
+      busy=true;loading=false;error='';failedBinding=null;sequence++;readObservation?.cancel();render();
       try {
         const result=await request({type:'CHATGPT_GOAL_INLINE',action:'intent',armId:id,url,text,baselineKey,eventAt,linkTargets});
         if(!contextMatches(token))return {ok:false};
@@ -573,7 +606,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       // A click after a failed read retries that read only. Unknown state is
       // never permission to arm, disarm or stop an existing Goal.
       if(!loaded){void refresh();return;}
-      void act((active()&&!record.stopRequested)||record?.resumeRequested?'stop':armed()?'disarm':resumableStopped()||resumableUnknown()?'resume':'arm');
+      void act(pausedGoal()?'resume':(active()&&!record.stopRequested)||record?.resumeRequested?'stop':armed()?'disarm':resumableStopped()||resumableUnknown()?'resume':'arm');
     });
     listen(details,'click',()=>{if(syncRoute()||!loaded)void refresh();show(!open);});
     listen(close,'click',()=>show(false));
@@ -606,7 +639,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       if(disposed)return;
       updateElapsed();elapsedSince=null;
       if(elapsedTimer!=null)win.clearInterval?.(elapsedTimer);
-      disposed=true;epoch++;sequence++;
+      disposed=true;epoch++;sequence++;readObservation?.cancel();
       observer?.disconnect();
       stopBinding();
       if(typeof unsubscribe==='function')unsubscribe();

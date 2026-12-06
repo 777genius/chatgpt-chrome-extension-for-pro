@@ -2,6 +2,8 @@
 
 // Pure Goal rules. The model's marker is an assertion, not evidence of CI or merge.
 (function(root) {
+  const NATIVE_CLOCK_SKEW_MS=10000;
+  const nativeTimeMatches=(nativeAt,requestAt)=>Number.isFinite(nativeAt)&&Number.isFinite(requestAt)&&Math.abs(nativeAt-requestAt)<=NATIVE_CLOCK_SKEW_MS;
   const MARKER='GOAL_COMPLETE';
   const BLOCKED_MARKER='GOAL_BLOCKED';
   const COMPLETION_FORMAT='Только после полного выполнения всей цели ответь ровно одной строкой GOAL_COMPLETE без точки в конце. Всё сообщение должно состоять только из этой строки: без Markdown, кавычек, пояснений, итогов и любого другого текста.';
@@ -47,8 +49,16 @@
     if(!Number.isInteger(maxMinutes)||maxMinutes<1||maxMinutes>1440)throw Error('Лимит времени: 1–1440 минут');
     return {goal,rules,maxContinuations,maxMinutes};
   }
+  function objectiveText(record) {
+    const links=record.goalLinkTargets;
+    if(links===undefined)return record.goal;
+    if(!Array.isArray(links)||links.length>32||Array.from(links).some(link=>typeof link!=='string'||
+        !/^https?:\/\//.test(link)||link.length>2048))throw Error('Некорректные ссылки сохранённой цели');
+    return links.length?[record.goal,'Ссылки исходной цели (в исходном порядке):\n'+
+      links.map((link,index)=>(index+1)+'. '+link).join('\n')].join('\n\n'):record.goal;
+  }
   function initialText(record) {
-    return ['Цель (автономное выполнение):',record.goal,
+    return ['Цель (автономное выполнение):',objectiveText(record),
       ...(record.rules?['Условия завершения:',record.rules]:[]),
       'Продолжай работу end-to-end. Успешные проверки, публикация и merge должны действительно состояться, если это требуется целью.',
       INCOMPLETE_FORMAT,WAIT_FORMAT,PARTIAL_PROGRESS_FORMAT,
@@ -58,12 +68,12 @@
     return (record.supplements||[]).map((item,index)=>'Дополнение пользователя '+(index+1)+':\n'+item.userText);
   }
   function continuationText(record) {
-    return [CONTINUATION,'Исходная цель:',record.goal,...(record.sourceContexts||[]).map(x=>'Сохранённый контекст предыдущего чата '+x.url+' (история, не новая цель):\n'+x.text),...supplementsText(record),
+    return [CONTINUATION,'Исходная цель:',objectiveText(record),...(record.sourceContexts||[]).map(x=>'Сохранённый контекст предыдущего чата '+x.url+' (история, не новая цель):\n'+x.text),...supplementsText(record),
       ...(record.rules?['Условия завершения:',record.rules]:[])].join('\n\n');
   }
   function handoffText(record) {
     return ['--- Активная цель расширения (не отчёт о выполнении) ---',
-      record.goal,...(record.sourceContexts||[]).map(x=>'История предыдущего чата '+x.url+':\n'+x.text),...supplementsText(record),...(record.rules?[record.rules]:[]),
+      objectiveText(record),...(record.sourceContexts||[]).map(x=>'История предыдущего чата '+x.url+':\n'+x.text),...supplementsText(record),...(record.rules?[record.rules]:[]),
       'Продолжений подтверждено: '+record.continuations+' из '+record.maxContinuations+'.',
       'Не считай перенос чата выполнением цели. '+CONTINUATION].join('\n\n');
   }
@@ -138,7 +148,7 @@
     if(record.continuations>=record.maxContinuations)return 'budget';
     return 'continue';
   }
-  const api=Object.freeze({MARKER,BLOCKED_MARKER,CONTINUATION,RETRY_MESSAGE_KEY,DEFAULT_RETRY_MESSAGE,retryMessage,DEFAULTS,canonical,pageUrl,temporaryPageUrl,composerSettings,settings,initialText,continuationText,handoffText,submittedTextMatches,richGoalHistoryMatches,exactMarker,exactBlockedMarker,terminalMarker,decision});
+  const api=Object.freeze({NATIVE_CLOCK_SKEW_MS,nativeTimeMatches,MARKER,BLOCKED_MARKER,CONTINUATION,RETRY_MESSAGE_KEY,DEFAULT_RETRY_MESSAGE,retryMessage,DEFAULTS,canonical,pageUrl,temporaryPageUrl,composerSettings,settings,initialText,continuationText,handoffText,submittedTextMatches,richGoalHistoryMatches,exactMarker,exactBlockedMarker,terminalMarker,decision});
   root.ChatGPTGoalPolicy=api;
   if(typeof module!=='undefined')module.exports=api;
 })(globalThis);

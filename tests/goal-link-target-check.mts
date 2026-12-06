@@ -81,3 +81,24 @@ console.log('Goal rich-link consent: captured href preserved through start and f
  assert.equal(policy.richGoalHistoryMatches('Read docs.','Read [docs](https://other.example).',['https://example.com']),false);
  assert.equal(policy.richGoalHistoryMatches('Read docs.','Read [docs](https://example.com). Extra',['https://example.com']),false);
 }
+
+{
+ const links=['https://docs.example/spec','https://repo.example/issues/9','https://docs.example/spec'];
+ const restored={goal:'Read docs, then the issue and docs again.',goalLinkTargets:links,
+  rules:'Preserve the scope.',supplements:[{userText:'Keep this clarification.'}],continuations:0,maxContinuations:30};
+ const expectedLinks='Ссылки исходной цели (в исходном порядке):\n1. https://docs.example/spec\n2. https://repo.example/issues/9\n3. https://docs.example/spec';
+ for(const format of ['initialText','continuationText','handoffText']) {
+  const text=policy[format](restored);
+  assert.ok(text.includes(restored.goal));
+  assert.ok(text.includes(expectedLinks),format+' must retain captured URLs absent from visible goal labels, in order');
+ }
+ assert.equal(restored.goal,'Read docs, then the issue and docs again.');
+ assert.deepEqual(links,['https://docs.example/spec','https://repo.example/issues/9','https://docs.example/spec']);
+ for(const malformed of [null,'https://docs.example/spec',[null],Array(1),['javascript:alert(1)'],
+  ['https://docs.example/'+ 'x'.repeat(2048)],Array(33).fill('https://docs.example/spec')])
+  for(const format of ['initialText','continuationText','handoffText'])
+   assert.throws(()=>policy[format]({...restored,goalLinkTargets:malformed}),/ссылки/i,
+    format+' must reject damaged captured links before preparing a send');
+ const legacy={goal:'Original goal',rules:'',continuations:0,maxContinuations:30};
+ assert.equal(policy.continuationText(legacy).includes('Ссылки исходной цели'),false);
+}

@@ -75,3 +75,18 @@ async function fixture() {
  assert.equal(f.handoffs.length,1,'the terminal container retains the existing handoff path');
 }
 console.log('Late native errors: real MAIN probe + scanner + router + periodic tick, unknown-to-ready transition, lost wait, protected recovery and one-attempt/budget/terminal routing passed.');
+
+// A retained message-keyed banner can first appear hours after the request.
+{
+ const f=await fixture();f.bind();
+ const doc=f.ctx.document,user=doc.querySelector('[data-message-author-role="user"]'),row=f.alert.parentElement!;
+ row.insertBefore(user,f.alert);row.setAttribute('data-content-search-turn-key','native-user');
+ user.setAttribute('data-chatgpt-search-unit-key','native-user:0:user');user.setAttribute('data-chatgpt-search-message-ids','native-user');
+ f.ctx.latestPromptSnapshot=()=>({promptKey:path+'|native-user:0:user'});
+ (f.alert as any).compareDocumentPosition=(node:any)=>user===node?2:0;
+ f.tick();await f.flush();assert.equal(f.delegated.length,0);
+ f.reveal();f.tick();await f.flush();assert.equal(f.delegated.length,1,'late aliased native error enters the existing protected router');
+ assert.equal(f.delegated[0].recoveryBinding.entryId,'failed-turn');
+ for(let i=0;i<3;i++){f.advance();f.tick();await f.flush();}
+ assert.equal(f.delegated.length,1,'the timer never authorizes duplicate retries');
+}

@@ -22,7 +22,7 @@ function deferred<T>() {
   const promise=new Promise<T>(done=>{resolve=done;});
   return {promise,resolve};
 }
-function fixture(initial=chat,beforeRoot=false,hiddenComposer=false,nestedReasoning=false,failInitialGet=false,diagnose:((url:string)=>Promise<any>)|null=null) {
+function fixture(initial=chat,beforeRoot=false,hiddenComposer=false,nestedReasoning=false,failInitialGet=false,diagnose:((url:string)=>Promise<any>)|null=null,initialRead:Promise<Result>|null=null) {
   const {window,document}=parseHTML('<html><head></head><body><main></main></body></html>');
   const calls:Request[]=[];
   let url=initial,record:GoalRecord|null=null,composerState:Composer|null=null,bindable=false,armCounter=0,nativeText='',live=true,subscription:((keys?:string[])=>void)|null=null,unsubscribed=0;
@@ -79,6 +79,7 @@ function fixture(initial=chat,beforeRoot=false,hiddenComposer=false,nestedReason
   const instance:Instance=runInContext('ChatGPTGoalInline',context).create({document,getUrl:()=>url,alive:()=>live,diagnose,version:'fixture-build',
     request:async(value:Request)=>{
       calls.push(value);
+      if(value.action==='get'&&initialRead){const pending=initialRead;initialRead=null;return pending;}
       if(value.action==='get'&&failInitialGet){failInitialGet=false;return {ok:false,error:'Initial Goal load failed'};}
       if(responder)return responder(value);
       if(value.action==='arm')composerState={id:'synthetic-arm-'+(++armCounter),phase:'armed',url:value.url,
@@ -245,12 +246,61 @@ function fixture(initial=chat,beforeRoot=false,hiddenComposer=false,nestedReason
   assert.equal(f.calls.at(-1)!.action,'pause');
   assert.equal(f.action('pause').hidden,true);assert.equal(f.action('resume').hidden,false);
   assert.equal(f.action('resume').disabled,false);
-  assert.equal(f.toggle().getAttribute('aria-checked'),'true','a paused transfer remains armed');
+  assert.equal(f.toggle().getAttribute('aria-checked'),'false','a paused transfer keeps its Goal while showing continuations are paused');
   f.click(f.action('resume'));await tick();
   assert.equal(f.calls.at(-1)!.action,'resume');
   assert.equal(f.action('pause').hidden,false);assert.equal(f.action('resume').hidden,true);
   f.setRecord({...goal(chat,'handoff'),preHandoffPhase:'paused'});f.notify();await tick();
   assert.equal(f.action('resume').hidden,false,'persisted paused handoff exposes Resume');f.instance.dispose();
+}
+
+// A paused switch resumes the saved Goal, rather than stopping it or arming a
+// replacement objective. No composer access or native send belongs to the UI.
+for(const phase of ['paused','handoff']) {
+  const f=fixture();await tick();
+  const saved={...goal(chat,phase),...(phase==='handoff'?{preHandoffPhase:'paused'}:{})};
+  f.setRecord(saved);await f.instance.refresh();
+  assert.equal(f.toggle().getAttribute('aria-checked'),'false','paused Goal is not shown as running');
+  assert.equal(f.toggle().disabled,false);assert.match(f.toggle().title,/Resume/);
+  const before=f.calls.length;f.click(f.toggle());f.click(f.toggle());await tick();
+  assert.deepEqual(f.calls.slice(before).map(c=>[c.action,c.goalId]),[['resume',saved.id]],'one click resumes exactly the saved Goal');
+  assert.equal(f.toggle().getAttribute('aria-checked'),'true');
+  assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+{
+  const f=fixture();await tick();
+  f.setRecord({...goal(chat,'paused'),operation:{id:'unconfirmed',status:'clicked'}});await f.instance.refresh();
+  assert.equal(f.toggle().disabled,true,'a paused unknown send remains fenced');
+  const before=f.calls.length;f.click(f.toggle());await tick();assert.equal(f.calls.length,before);f.instance.dispose();
+}
+
+// Only an explicit root adapter call captures the trusted native-send intent.
+// A terminal old record must not repaint Stopped over a new pending Goal.
+for(const phase of ['stopped','completed','moved']) {
+ const f=fixture();await tick();
+ const previous={...goal(chat,phase),id:'previous-goal',goal:'Previous objective'};
+ f.setRecord(previous);await f.instance.refresh();f.click(f.toggle());await tick();
+ assert.equal(f.element<HTMLElement>('[data-chatgpt-goal-inline=banner]').hidden,true,'Arm hides only the old terminal banner');
+ const intent=await f.instance.manualIntent({text:'New submitted objective',baselineKey:'old-user',eventAt:f.now()});
+ assert.equal(intent.ok,true);await f.instance.refresh();
+ const banner=f.element<HTMLElement>('[data-chatgpt-goal-inline=banner]');
+ assert.match(banner.textContent!,/Goal pending/);assert.match(banner.textContent!,/New submitted objective/);
+ assert.doesNotMatch(banner.textContent!,/Stopped|Previous objective/);
+ await f.advance(5000);await f.instance.refresh();assert.match(banner.textContent!,/Goal pending/,'pending GET and bind observations do not revive old Stopped');
+ f.bindable();await f.advance(5000);await tick();
+  assert.equal(f.composerState()!.phase,'bound');assert.doesNotMatch(banner.textContent!,/Stopped|Goal pending/);
+  assert.match(banner.textContent!,/New submitted objective/);
+ assert.equal(previous.phase,phase);assert.equal(previous.id,'previous-goal','presentation never deletes the durable old Goal');
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+{
+ const f=fixture();await tick();
+ f.setRecord({...goal(chat,'stopped'),operation:{id:'unknown-old-send',status:'clicked'}});
+ f.setComposer({id:'another-arm',phase:'intent',url:chat,config:{rules:'',maxContinuations:30,maxMinutes:1440},
+  intent:{text:'Another pending objective',eventAt:f.now(),baselineKey:'old-user'}});
+ await f.instance.refresh();assert.match(f.element<HTMLElement>('[data-chatgpt-goal-inline=banner]').textContent!,/Stopped/,
+  'a pending composer cannot hide an unknown old send');
+ assert.equal(f.state.nativeSends,0);f.instance.dispose();
 }
 
 // Only an explicit root adapter call captures the trusted native-send intent.
@@ -827,5 +877,45 @@ for(const status of ['intent','reserved','clicked']) {
  assert.equal(f.calls.at(-1)!.goalId,goal().id);assert.equal(f.calls.some(c=>c.action==='arm'),false);
  assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);
  assert.equal(f.element<HTMLButtonElement>('[aria-label="Resume Goal"]').disabled,true,'queued observation cannot issue a second Resume');
+ f.instance.dispose();
+}
+
+// A lost GET must not leave the Goal switch disabled forever. A timeout only
+// permits another observation; it never authorizes an Arm or repeats a send.
+{
+ const lost=deferred<Result>();const f=fixture(chat,false,false,false,false,null,lost.promise);await tick();
+ assert.equal(f.toggle().disabled,true);
+ await f.advance(10000);
+ assert.equal(f.toggle().disabled,false,'a lost read leaves a safe retry control');
+ assert.match(f.toggle().title,/Retry loading/);
+ const saved={...goal(),supplements:[{userText:'Keep the synthetic follow-up'}]};f.setRecord(saved);
+ f.click(f.toggle());await tick();
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true');
+ assert.equal(f.calls.every(c=>c.action==='get'),true,'retrying the read never arms, stops or resends');
+ lost.resolve({ok:true,url:chat,record:null});await tick();
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true','a late obsolete GET cannot erase the saved Goal');
+ f.details().click();assert.match(f.panel().textContent!,/Keep the synthetic follow-up/);
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);assert.equal(f.timers(),0);f.instance.dispose();
+}
+
+{
+ const f=fixture();await tick();const pending=deferred<Result>();
+ f.respond(value=>value.action==='arm'?pending.promise:{ok:true,url:value.url});
+ f.click(f.toggle());await f.advance(10000);
+ assert.equal(f.toggle().disabled,true,'an unknown mutating Arm outcome is not released by the GET deadline');
+ assert.equal(f.calls.filter(c=>c.action==='arm').length,1);assert.equal(f.state.nativeSends,0);
+ f.instance.dispose();pending.resolve({ok:false,error:'Synthetic delayed Arm refusal'});await tick();assert.equal(f.timers(),0);
+}
+
+{
+ const f=fixture();await tick();f.setRecord({...goal(chat,'stopped'),operation:{id:'unknown-op',status:'clicked'}});await f.instance.refresh();
+ f.respond(()=>({ok:false,error:'Waiting for the earlier sent message. Goal and history are saved.',errorCode:'GOAL_ACK_HISTORY_UNAVAILABLE',detailCode:'historical-user-not-rendered'} as Result));
+ f.click(f.toggle());await tick();
+ const control=f.element<HTMLElement>('[data-chatgpt-goal-inline=controls]');
+ assert.equal(control.getAttribute('data-chatgpt-goal-error-code'),'GOAL_ACK_HISTORY_UNAVAILABLE');
+ assert.equal(control.getAttribute('data-chatgpt-goal-error-detail'),'historical-user-not-rendered');
+ assert.equal(f.toggle().getAttribute('aria-checked'),'false');assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);
+ f.respond(()=>({ok:true,url:chat,record:goal()}));await f.instance.refresh();
+ assert.equal(control.hasAttribute('data-chatgpt-goal-error-code'),false,'a successful fresh observation retires stale diagnostics');
  f.instance.dispose();
 }

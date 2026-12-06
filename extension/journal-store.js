@@ -8,6 +8,18 @@ const GOAL_CAS_RECEIPT = 'chatgpt-goal-cas:provisional';
 const RETRY_CAS_RECEIPT = 'chatgpt-retry-cas:provisional';
 let journalQueue = Promise.resolve();
 let journalFailure = '';
+let journalVersion = null;
+function journalVersionMetadata() {
+  if(!journalVersion) {
+    // Version is optional audit metadata, never a prerequisite for committing
+    // an event or compensating a provisional Goal/retry transaction.
+    try {
+      const version=globalThis.chrome?.runtime?.getManifest?.()?.version;
+      if(typeof version==='string'&&version.length>0&&version.length<=64)journalVersion=version;
+    } catch {}
+  }
+  return journalVersion?{version:journalVersion}:{version:null,versionUnavailable:true};
+}
 // Observe ingress synchronously, scoped both to the exact tab and canonical
 // conversation. An unidentifiable source may belong to any conversation.
 const journalIngressByTab = new Map(), journalIngressByChat = new Map(), journalIngressRoutes = new Map();
@@ -306,7 +318,7 @@ async function recoverProvisionalGoalCASLocked() {
       JSON.stringify(fresh[GOAL_CAS_RECEIPT])!==JSON.stringify(receipt))throw failure();
   const sequence=meta.sequence+1,rollback={kind:'goal.completion_rolled_back',schema:1,sequence,
     recordedAt:Date.now(),sourceUrl:url,sourceChatId:journalChatId(url),tabId:receipt.tabId,goalId:receipt.expected.id,
-    previousSequence:receipt.sequence,version:chrome.runtime.getManifest().version};
+    previousSequence:receipt.sequence,...journalVersionMetadata()};
   await chrome.storage.local.set({[goalKey]:receipt.expected,[`${JOURNAL_PREFIX}${String(sequence).padStart(12,'0')}`]:rollback,
     [JOURNAL_META]:{...meta,sequence,lastAt:rollback.recordedAt},[GOAL_CAS_RECEIPT]:null});
   return {ok:true,recovered:true};
@@ -336,7 +348,7 @@ async function recoverProvisionalRetryCASLocked() {
   if(JSON.stringify(fresh[JOURNAL_META])!==JSON.stringify(meta)||JSON.stringify(fresh[RETRY_CAS_RECEIPT])!==JSON.stringify(receipt))throw failure();
   const sequence=meta.sequence+1,rollback={kind:'retry.preparation_rollback',schema:1,sequence,recordedAt:Date.now(),
     sourceUrl:url,sourceChatId:chatId,tabId:receipt.tabId,operationId:receipt.operationId,
-    previousSequence:receipt.sequence,restoredState:receipt.expected,version:chrome.runtime.getManifest().version};
+    previousSequence:receipt.sequence,restoredState:receipt.expected,...journalVersionMetadata()};
   await chrome.storage.local.set({[`${JOURNAL_PREFIX}${String(sequence).padStart(12,'0')}`]:rollback,
     [JOURNAL_META]:{...meta,sequence,lastAt:rollback.recordedAt,retryByChat:{...meta.retryByChat,[chatId]:receipt.expected}},
     [RETRY_CAS_RECEIPT]:null});
@@ -346,15 +358,18 @@ function recoverProvisionalGoalCAS() {
   const recovery=journalQueue.catch(()=>{}).then(async()=>{const goal=await recoverProvisionalGoalCASLocked();
     const retry=await recoverProvisionalRetryCASLocked();return {ok:true,recovered:goal.recovered||retry.recovered};});
   journalQueue=recovery;
-  return recovery.catch(error=>{if(!error.journalPolicy){journalFailure=String(error?.message||error);console.error('Goal CAS recovery failed',journalFailure);}throw error;});
+  return recovery.catch(error=>{if(!error.journalPolicy){journalFailure=String(error?.message||error);console.error('Goal CAS recovery failed',error);}throw error;});
 }
 function appendJournal(event, tab = {}, options = {}) {
   if(event?.kind==='request.started')recordJournalIngress(event,tab);
   const enqueueTabId=tab.id??event.tabId??null;
   const enqueueUrl=retryDraftUrl(options?.goalCAS?.url||event.sourceUrl||tab.url||event.url||'');
   const ingressAtEnqueue=journalIngressSnapshot(enqueueTabId,enqueueUrl);
+  let writeStage='queued';
   const write = journalQueue.catch(() => {}).then(async () => {
+    writeStage='read-meta';
     let savedMeta=(await chrome.storage.local.get(JOURNAL_META))[JOURNAL_META];
+    writeStage='read-receipts';
     const pendingRetry=(await chrome.storage.local.get(RETRY_CAS_RECEIPT))[RETRY_CAS_RECEIPT];
     if(pendingRetry!==null&&pendingRetry!==undefined) {
       const pendingUrl=retryDraftUrl(pendingRetry?.url),owner=tab.id??event.tabId;
@@ -367,6 +382,7 @@ function appendJournal(event, tab = {}, options = {}) {
         savedMeta=(await chrome.storage.local.get(JOURNAL_META))[JOURNAL_META];
       }
     }
+    writeStage='validate-event';
     const goalCAS=options?.goalCAS, handoffCAS=options?.handoffAcceptanceCAS;
     const existingGoalCAS=goalCAS?(await chrome.storage.local.get(GOAL_CAS_RECEIPT))[GOAL_CAS_RECEIPT]:null;
     const goalFenceChanged=()=>Object.assign(new Error('Goal или журнал изменились до подтверждения ответа'),{journalPolicy:true,code:'GOAL_FENCE_CHANGED'});
@@ -395,6 +411,7 @@ function appendJournal(event, tab = {}, options = {}) {
           !fence||typeof fence.requestId!=='string'||!fence.requestId||typeof fence.userId!=='string'||!fence.userId||
           !Number.isFinite(fence.startedAt)||!Number.isSafeInteger(fence.requestSequence)||fence.requestSequence<1||
           !Number.isSafeInteger(meta.sequence)||fence.requestSequence>meta.sequence||journalFailure)return false;
+      let rootProof=null,allocationSeen=true;
       for(let first=fence.requestSequence;first<=meta.sequence;first+=RETRY_MIGRATION_BATCH_SIZE) {
         const keys=[];
         for(let n=first;n<=Math.min(meta.sequence,first+RETRY_MIGRATION_BATCH_SIZE-1);n++)
@@ -405,16 +422,34 @@ function appendJournal(event, tab = {}, options = {}) {
           if(!entry||entry.sequence!==number||number>fence.requestSequence&&entry.previousWriteError)return false;
           if(number===fence.requestSequence) {
             const source=retryDraftUrl(entry.sourceUrl),observed=retryDraftUrl(entry.observedTabUrl);
-            const boundSource=source===canonical||!source&&(!entry.sourceUrl||entry.sourceUrl==='https://chatgpt.com/')&&observed===canonical;
+            let boundSource=source===canonical||!source&&(!entry.sourceUrl||entry.sourceUrl==='https://chatgpt.com/')&&observed===canonical;
+            if(!boundSource&&entry.sourceUrl==='https://chatgpt.com/') {
+              const goal=goalCAS?.expected||(await chrome.storage.local.get('chatgpt-goal:'+url))['chatgpt-goal:'+url],proof=goal?.restoredOriginal;
+              if(goal?.restoredIntent?.confirmation!=='explicit-root-user'||goal.url!==url||goal.originUrl!==url||
+                  !proof||proof.sourceUrl!=='https://chatgpt.com/'||proof.allocationUrl!==url||proof.tabId!==anchorTabId||
+                  proof.requestId!==fence.requestId||proof.startedAt!==fence.startedAt||proof.submittedUserId!==fence.userId||
+                  proof.requestSequence!==fence.requestSequence||goal.restoredIntent.requestId!==proof.requestId||goal.restoredIntent.startedAt!==proof.startedAt||
+                  typeof proof.submittedText!=='string'||!proof.submittedText||!Number.isSafeInteger(proof.allocationSequence)||
+                  proof.allocationSequence<=proof.requestSequence||proof.allocationSequence>meta.sequence||entry.operationId||observed&&observed!==canonical||
+                  JSON.stringify(goal.operation?.queuedResumeFence||goal.queuedResumeFence)!==JSON.stringify(fence)||
+                  Object.entries(meta.active||{}).some(([owner,value])=>value&&!(value.kind==='goal.send_intent'&&goal.operation?.id&&value.operationId===goal.operation.id)&&
+                    (Number(owner)===anchorTabId||[value.chatUrl,value.sourceUrl,meta.tabs?.[owner]?.url].some(value=>retryDraftUrl(value)===url))))return false;
+              rootProof=proof;allocationSeen=false;boundSource=true;
+            }
             if(entry.kind!=='request.started'||entry.tabId!==anchorTabId||!boundSource||
                 entry.requestId!==fence.requestId||entry.eventAt!==fence.startedAt)return false;
           } else if(entry.kind==='request.started') {
             const source=retryDraftUrl(entry.sourceUrl),observed=retryDraftUrl(entry.observedTabUrl);
             if(entry.tabId===anchorTabId||source===canonical||observed===canonical||!source&&!observed)return false;
           }
+          if(rootProof&&number===rootProof.allocationSequence) {
+            if(entry.kind!=='tab.updated'||entry.tabId!==anchorTabId||entry.operationId||retryDraftUrl(entry.changes?.url)!==url)return false;
+            allocationSeen=true;
+          }
+          if(rootProof&&entry.kind==='tab.updated'&&entry.tabId===anchorTabId&&retryDraftUrl(entry.changes?.url)&&retryDraftUrl(entry.changes.url)!==url)return false;
         }
       }
-      return true;
+      return allocationSeen;
     }
     async function fenceAnchorTab(fence) {
       if(!Number.isSafeInteger(fence?.requestSequence)||fence.requestSequence<1)return null;
@@ -876,7 +911,7 @@ function appendJournal(event, tab = {}, options = {}) {
     const entry = { ...event, schema: 1, sequence, recordedAt: Date.now(),
       ...(journalFailure ? {previousWriteError:journalFailure,note:'После ошибки записи возможен пропуск событий; автоматические отправки при ошибке записи блокируются'} : {}),
       operationId, automatic: event.kind.startsWith('request.') ? Boolean(operationId) : event.automatic,
-      version: chrome.runtime.getManifest().version, tabId,
+      ...journalVersionMetadata(), tabId,
       windowId: tab.windowId ?? null, title: event.title || tab.title || '',
       sourceUrl:requestSource || sourceUrl, sourceChatId:journalChatId(requestSource || sourceUrl), targetUrl, targetChatId: journalChatId(targetUrl),
       observedTabUrl: tab.url || '', observedChatId: journalChatId(tab.url) };
@@ -923,6 +958,7 @@ function appendJournal(event, tab = {}, options = {}) {
         ...next.naming,targetUrl:target,transferred:true,confirmed:false}}:{})};
     }
     const provisional=goalCAS?{schema:1,url:goalCAS.url,tabId,sequence,kind:event.kind,expected:goalCAS.expected,next:goalCAS.next}:null;
+    writeStage='commit-event';
     await chrome.storage.local.set({ [`${JOURNAL_PREFIX}${String(sequence).padStart(12, '0')}`]: entry,
       [JOURNAL_META]: updatedMeta,...(goalCASKey?{[goalCASKey]:goalCAS.next,[GOAL_CAS_RECEIPT]:provisional}:{}),
       ...(retryCAS?{[RETRY_CAS_RECEIPT]:{schema:1,...retryCAS}}:{}),...handoffChanges });
@@ -931,6 +967,7 @@ function appendJournal(event, tab = {}, options = {}) {
       throw Object.assign(new Error('Запрос изменился до восстановления автоповтора'),{journalPolicy:true,code:'RETRY_LEGACY_RACE'});
     }
     if(retryCAS) {
+      writeStage='cleanup-retry';
       try {await chrome.storage.local.set({[RETRY_CAS_RECEIPT]:null});}
       catch(error) {throw Object.assign(new Error('Не удалось завершить восстановление автоповтора: '+String(error?.message||error)),
         {journalPolicy:true,code:'RETRY_CAS_CLEANUP_UNKNOWN'});}
@@ -946,6 +983,7 @@ function appendJournal(event, tab = {}, options = {}) {
     // If cleanup fails or the worker dies before it, startup conservatively
     // restores expected while the provisional receipt still exists.
     if(goalCAS) {
+      writeStage='cleanup-goal';
       try { await chrome.storage.local.set({[GOAL_CAS_RECEIPT]:null}); }
       catch(error) {throw Object.assign(new Error('Не удалось завершить сохранение Goal: '+String(error?.message||error)),
         {journalPolicy:true,code:'GOAL_CAS_CLEANUP_UNKNOWN'});}
@@ -959,7 +997,14 @@ function appendJournal(event, tab = {}, options = {}) {
       ...(event.kind==='draft.restore_intent'?{record:{...retryDraftByChat[retryDraftUrl(entry.sourceUrl)],draft:claimedDraft.draft}}:{}) };
   });
   journalQueue = write;
-  return write.catch((error) => { if (!error.journalPolicy) {journalFailure = String(error?.message || error); console.error('Journal write failed', journalFailure);} throw error; });
+  return write.catch(error=>{
+    if(!error?.journalPolicy) {
+      journalFailure=String(error?.message||error);
+      try {if(error&&typeof error==='object')error.journalStage=writeStage;}catch{}
+      console.error('Journal write failed',writeStage,error);
+    }
+    throw error;
+  });
 }
 function readRetryDraft(url) {
   const read=journalQueue.catch(()=>{}).then(async()=>{
