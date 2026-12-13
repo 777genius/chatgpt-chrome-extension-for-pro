@@ -138,10 +138,14 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
     .some(node=>visibleNative(node)&&(alert.contains(node)||Boolean(alert.compareDocumentPosition(node)&4)));
   const matchingRedEntries=[...redEntries.values()].filter(candidate=>boundRedIds.has(candidate.id));
   const nativeRedEntry=boundRedIds.size===1&&matchingRedEntries.length===1?matchingRedEntries[0]:null;
-  if(inputDeliveryError&&!nativeRedEntry){inputDeliveryError=false;inputDeliveryEntry=null;}
+  if(inputDeliveryError&&(!nativeRedEntry||!root.contains(alert)||!visibleNative(alert)||newerUser||
+      alert.closest('.markdown,pre,code,[data-markdown-text-style="assistant-message"]'))){inputDeliveryError=false;inputDeliveryEntry=null;}
   const nativeRedSurface=Boolean(alert.matches('aside[role="alert"].text-danger')&&root.contains(alert)&&visibleNative(alert)&&
     !alert.closest('.markdown,pre,code,[data-markdown-text-style="assistant-message"]')&&!newerUser&&
-    nativeRedEntry?.isMostRecentTurn===true&&nativeRedEntry.isReadOnly===false&&['in_progress','complete'].includes(nativeRedEntry.turn?.status));
+    nativeRedEntry?.isMostRecentTurn===true&&nativeRedEntry.isReadOnly===false&&['in_progress','complete'].includes(nativeRedEntry.turn?.status)&&
+    // A user-less red banner needs the exact input-delivery flags. Scheduled
+    // assistant-only reconnect surfaces keep their separate native contract.
+    (inputDeliveryError||(nativeRedEntry.turn?.items||[]).some(item=>item.type==='user-message'&&item.messageId)));
   const knownLengthLimit=(inputDeliveryError||nativeRedSurface)&&visibleError===knownButtonlessLengthError;
   const recoverySurface = alert.matches('[role="status"]:has(.text-chatgpt-recovery)');
   const action = messageIds.has('chatgptConversations.responseError.startNewChat') ? 'new-chat'
