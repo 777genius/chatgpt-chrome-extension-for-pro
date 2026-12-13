@@ -54,14 +54,18 @@ for(const scenario of ['stop','pause','manual-pending','new-operation','no-nativ
  assert.equal((await h.store.recoverAcknowledgement(h.args)).ok,true);
  assert.equal(h.data['chatgpt-goal:'+url].phase,'stopped','an expired goal acknowledges history without resuming');
 }
-{
+for(const newer of [false,true]){
  const h=await fixture();
+ const spent={requestId:'previous-request',startedAt:500,requestSequence:1,userId:'previous-user'};
+ const current=newer?{requestId:'manual-request',startedAt:3000,requestSequence:3,userId:'manual-id'}:spent;
  h.record.operation.kind='continuation';h.record.operation.waitId='elapsed-wait';
+ h.record.operation.queuedResumeFence=spent;h.record.queuedResumeFence=current;
  h.record.taskWait={id:'elapsed-wait'};h.record.taskWaitResumeAt=1000;
  h.args.expectedRecord=structuredClone(h.record);
  const before=h.sends.length;assert.equal((await h.store.recoverAcknowledgement(h.args)).ok,true);
  const g=h.data['chatgpt-goal:'+url];
  assert.equal(g.taskWait,null);assert.equal(g.taskWaitResumeAt,null);
+ assert.deepEqual(g.queuedResumeFence,newer?current:null,'historical confirmation clears only the spent wait fence');
  assert.equal(g.continuations,1);assert.equal(g.operation,null);assert.equal(h.sends.length,before);
 }
 console.log('Historical Goal ACK: atomic observation-only recovery, sent clarifications, original limits, duplicate/Stop/Pause/race/deadline fences passed.');

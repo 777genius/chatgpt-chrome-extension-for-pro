@@ -4848,7 +4848,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           ChatGPTGoalPolicy.taskWaitMinutes(message.response)!==null;
         if(goalAnswer.nativeVerified===true&&
             (possibleWait||[ChatGPTGoalPolicy.MARKER,ChatGPTGoalPolicy.BLOCKED_MARKER].some(m=>
-              goalAnswer.response?.startsWith(m)||message.response?.startsWith(m))||goalAnswer.nativeMarkerPending)) {
+              typeof goalAnswer.response==='string'&&goalAnswer.response.startsWith(m)||typeof message.response==='string'&&message.response.startsWith(m))||goalAnswer.nativeMarkerPending)) {
           const [checked]=await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args:[sourceUrl,true]});
           const native=checked?.result;
           goalAnswer.rawExact=false;goalAnswer.nativeMarkerPending=true;

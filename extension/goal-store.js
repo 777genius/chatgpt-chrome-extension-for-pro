@@ -937,6 +937,14 @@
         return {ok:true};
       });
     }
+    // A confirmed wait send consumes the old answer's request fence, not a
+    // later manually bound request. Keep that fence until exact confirmation.
+    function confirmedWaitFields(record,op) {
+      if(!op.waitId)return {};
+      const current=record.queuedResumeFence,spent=op.queuedResumeFence;
+      const same=Boolean(current&&spent&&['requestId','startedAt','requestSequence','userId'].every(key=>current[key]===spent[key]));
+      return {taskWait:null,taskWaitResumeAt:null,...(same?{queuedResumeFence:null}:{})};
+    }
     async function report({url,tabId,id,operationId,status,reason='',newPromptKey='',nativeConfirmed=false}) {
       const result=await serialize(async()=>{
         const record=await read(url);
@@ -967,7 +975,7 @@
           const next={...record,phase:stop?'stopped':pause?'paused':'waiting',resumeRequested:false,
             reason:stop?'Остановлено пользователем':pause?'Приостановлено пользователем':'',
             expectedPromptKey:expected,confirmedPromptBinding:null,handoffPending:false,operation:null,
-            lastConfirmedOperation:{id:operationId,tabId},...(record.operation.waitId?{taskWait:null,taskWaitResumeAt:null}:{}),
+            lastConfirmedOperation:{id:operationId,tabId},...confirmedWaitFields(record,record.operation),
             earlyCompletion:stop?null:early,earlyCompletions:[],
             continuations:record.continuations+(record.operation.kind==='continuation'?1:0)};
           await event('confirmed',next,tabId,{operationId,promptKey:newPromptKey});
@@ -1016,7 +1024,7 @@
         const last=supplements.at(-1),expired=now()>=old.deadlineAt,stopped=old.phase==='stopped';
         const next={...old,phase:expired||stopped?'stopped':'waiting',reason:expired?'Время Goal истекло':stopped?'Остановлено пользователем':'',operation:null,resumeRequested:false,
           ...(stopped?{stoppedReconciliation:{operationId,promptKey:last?.promptKey||promptKey,userId:last?.userId||userId,...(latest?{userText:latest.userText,userSentAtMs:latest.userSentAtMs}:{})}}:{}),
-          lastConfirmedOperation:{id:operationId,tabId:op.tabId},...(op.waitId?{taskWait:null,taskWaitResumeAt:null}:{}),
+          lastConfirmedOperation:{id:operationId,tabId:op.tabId},...confirmedWaitFields(old,op),
           expectedPromptKey:last?.promptKey||promptKey,confirmedPromptBinding:last?null:{operationId,userId},
           continuations:old.continuations+(op.kind==='continuation'?1:0),
           supplements:[...(old.supplements||[]),...supplements],
