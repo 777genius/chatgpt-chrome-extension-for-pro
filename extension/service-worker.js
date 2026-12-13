@@ -1759,14 +1759,27 @@ async function verifySteeringGoalRequest(tabId,url,pending,request,native) {
   if(pending.url!==url||!pending.intent?.baselineKey||request.operationId||
       typeof request.submittedUserId!=='string'||native?.userId!==request.submittedUserId||
       native.nativeUserRequestIdentity!==true||native.userSentAtMs!==null)return false;
+  const saved=pending.request;
+  if(saved?.url!==url||saved.requestId!==request.requestId||saved.startedAt!==request.startedAt||
+      saved.submittedUserId&&saved.submittedUserId!==request.submittedUserId||
+      saved.submission?.userId&&saved.submission.userId!==request.submittedUserId)return false;
+  const proof=goalRecoveryProof([journalIngressSnapshot(tabId,url)],url);
   const observation=goalRequestObservations.get(tabId);
   if(observation){try{await observation;}catch{return false;}}
   const journal=await readJournal();
-  if(!journal.ok||journal.storageError||journal.events.length!==journal.meta?.sequence||
-      journal.events.some((e,i)=>e.sequence!==i+1))return false;
-  const rows=journal.events.filter(e=>e.kind==='request.started'&&(e.tabId===tabId||e.sourceUrl===url));
-  const exact=rows.filter(e=>e.tabId===tabId&&e.sourceUrl===url&&e.requestId===request.requestId&&e.eventAt===request.startedAt);
-  return exact.length===1&&!exact[0].operationId&&rows.at(-1)===exact[0];
+  const events=journal?.events,head=journal?.meta?.sequence;
+  if(!journal?.ok||journal.storageError||!proof()||!Array.isArray(events)||!Number.isSafeInteger(head)||head<1||
+      events.some((e,i)=>!Number.isSafeInteger(e.sequence)||e.sequence<1||e.sequence>head||i>0&&e.sequence<=events[i-1].sequence))return false;
+  const exact=events.filter(e=>e.kind==='request.started'&&e.tabId===tabId&&e.sourceUrl===url&&
+    e.requestId===saved.requestId&&e.eventAt===saved.startedAt);
+  if(exact.length!==1||exact[0].operationId)return false;
+  // The persisted submitted request anchors this proof; missing older history
+  // cannot hide a later request inside its complete, ordered suffix.
+  const suffix=events.filter(e=>e.sequence>=exact[0].sequence);
+  if(suffix.length!==head-exact[0].sequence+1||suffix.some((e,i)=>e.sequence!==exact[0].sequence+i||e.previousWriteError||
+      i>0&&e.kind==='request.started'&&(()=>{const source=ChatGPTGoalPolicy.canonical(e.sourceUrl),observed=ChatGPTGoalPolicy.canonical(e.observedTabUrl);
+        return e.tabId===tabId||source===url||observed===url||!source&&!observed;})()))return false;
+  return proof;
 }
 async function bindNativeComposerGoal(tabId,currentUrl,armId) {
   const pending=await goalController.composerGet({tabId});
@@ -1789,14 +1802,14 @@ async function bindNativeComposerGoal(tabId,currentUrl,armId) {
   if(!canonical)return waiting();
   const [checked]=await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args:[canonical,true]});
   let native=checked?.result;
-  let requestUserIdProof=false;
+  let requestUserIdProof=false,steeringProof=null;
   if(native?.ok&&native.isLatest===true&&native.isReadOnly===false&&
       native.userSentAtMs===null&&native.nativeUserRequestIdentity===true&&
       ChatGPTGoalPolicy.submittedTextMatches(pending.intent.text,native.userText,native.userVisibleText,pending.intent.linkTargets)&&
-      await verifySteeringGoalRequest(tabId,canonical,pending,request,native)) {
+      (steeringProof=await verifySteeringGoalRequest(tabId,canonical,pending,request,native))) {
     const [again]=await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args:[canonical,true]});
     const fresh=again?.result;
-    if(!fresh?.ok||fresh.isLatest!==true||fresh.isReadOnly!==false||fresh.nativeUserRequestIdentity!==true||
+    if(!steeringProof()||!fresh?.ok||fresh.isLatest!==true||fresh.isReadOnly!==false||fresh.nativeUserRequestIdentity!==true||
         fresh.userId!==native.userId||fresh.promptKey!==native.promptKey||fresh.userText!==native.userText||fresh.userSentAtMs!==null)return waiting();
     const saved=await goalController.composerRequest({tabId,armId,requestId:request.requestId,startedAt:request.startedAt,
       url:canonical,submittedUserId:request.submittedUserId});
@@ -1823,7 +1836,7 @@ async function bindNativeComposerGoal(tabId,currentUrl,armId) {
     startedAt:request.startedAt,promptKey:native.promptKey,userId:native.userId,userText:native.userText,
     userSentAtMs:native.userSentAtMs,userVisibleText:native.userVisibleText,firstTurn:native.firstTurn,nativeVerified:true,
     ...(requestUserIdProof?{requestUserIdProof:true,proofStillCurrent:()=>{const value=manualRequestReceiptsByTab.get(tabId);
-      return value?.requestId===request.requestId&&value.startedAt===request.startedAt&&value.url===canonical&&value.submittedUserId===native.userId&&!value.operationId;}}:{} )});
+      return steeringProof()&&value?.requestId===request.requestId&&value.startedAt===request.startedAt&&value.url===canonical&&value.submittedUserId===native.userId&&!value.operationId;}}:{} )});
   // The first answer may have completed before the root chat received its
   // permanent URL. Replay that exact native completion through the coordinator.
   if(result.ok&&native.turnStatus==='complete'&&native.generating===false&&!native.hasError&&

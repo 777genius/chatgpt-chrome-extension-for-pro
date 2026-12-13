@@ -226,12 +226,21 @@
     return Object.freeze({
       async get(keys) {
         await ready;
-        if (!state.degraded) {
+        if (!state.degraded && !state.unknown) {
           // Read-your-writes within this context.
           await tail;
-          if (!state.degraded) return primary.get(keys);
+          if (!state.degraded && !state.unknown) return primary.get(keys);
         }
-        return exclusive(async () => (state.degraded ? mergedGet(keys) : primary.get(keys)));
+        return exclusive(async () => {
+          if (state.unknown) {
+            await refresh();
+            if (state.unknown) throw Object.assign(new Error(`${state.reason}; read refused because saved overlay records may be newer`),
+              { code: 'STORAGE_OVERLAY_UNREADABLE' });
+          }
+          // Learning that the overlay is readable authorizes a merged read,
+          // not a copy-back or a write based on apparently missing records.
+          return state.degraded ? mergedGet(keys) : primary.get(keys);
+        });
       },
       set(items) {
         return ready.then(() => exclusive(() => write(() => primary.set(items), Object.entries(items).map(([key, value]) => [key, { value }]))));

@@ -40,6 +40,51 @@ function fakeOverlay() {
 const sharedLock=()=>{let tail:Promise<unknown>=Promise.resolve();return (fn:()=>Promise<unknown>)=>{const run=tail.then(fn);tail=run.catch(()=>{});return run;};};
 const make=(primary:any,overlay:any,lock?:any)=>lib.create({primary,overlay,probeIntervalMs:0,...(lock?{lock}:{})});
 
+// A startup read cannot present an unknown overlay as an empty Goal store.
+// Otherwise Start can prepare a replacement before its journal write makes
+// the overlay readable and copies the existing Goal back to the primary.
+{
+  const url='https://chatgpt.com/c/preserved-overlay-goal',goalKey='chatgpt-goal:'+url,composerKey='chatgpt-goal-composer:7';
+  const original={schema:1,id:'original-overlay-goal',url,originUrl:url,goal:'Keep the saved objective',phase:'waiting',operation:null,
+    deadlineAt:Date.now()+600000,maxContinuations:30,maxMinutes:1440,continuations:4,supplements:[{userText:'Keep the saved clarification'}]};
+  const composer={id:original.id,phase:'bound',url,binding:{url}};
+  const primary=fakePrimary(),overlay=fakeOverlay();
+  overlay.rows.set(goalKey,{value:original,rev:'saved-goal'});overlay.rows.set(composerKey,{value:composer,rev:'saved-binding'});
+  overlay.unreadable=true;
+  const saved=structuredClone(overlay.rows),storage=make(primary,overlay);let journals=0,dispatches=0;
+  const context=createContext({URL,Date});
+  for(const file of ['goal-policy','goal-store'])runInContext(readFileSync('extension/'+file+'.js','utf8'),context);
+  const goals=context.ChatGPTGoalStore.create({storage,now:()=>Date.now(),uuid:()=> 'replacement-goal',
+    tabs:{sendMessage:async()=>{dispatches++;return {ok:true};}},appendJournal:async()=>{
+      journals++;overlay.unreadable=false;await storage.set({'synthetic-journal-event':{kind:'goal.started'}});return {ok:true};
+    }});
+  await assert.rejects(()=>goals.start({url,tabId:7,goal:'Replacement based on an empty read',maxContinuations:30,maxMinutes:1440}),{code:'STORAGE_OVERLAY_UNREADABLE'});
+  assert.equal(journals,0,'an unknown Goal read cannot reach the journal write that would unblock stale preparation');
+  assert.equal(dispatches,0);assert.deepEqual(primary.data,{});assert.deepEqual(overlay.rows,saved,'the existing objective and binding are untouched');
+  overlay.unreadable=false;
+  assert.deepEqual(structuredClone(await goals.get(url)),original,'a later read sees the saved Goal once its overlay is readable');
+  assert.deepEqual(await goals.composerGet({tabId:7}),composer);
+  await assert.rejects(()=>goals.start({url,tabId:7,goal:'Another replacement',maxContinuations:30,maxMinutes:1440}),/уже запущена цель/);
+  assert.equal(journals,0);assert.equal(dispatches,0);assert.deepEqual(primary.data,{},'recovered reads never copy back or create records');
+  assert.deepEqual(overlay.rows,saved);
+}
+{
+  const goalKey='chatgpt-goal:https://chatgpt.com/c/unknown-overlay-goal',intentKey='chatgpt-goal-composer:8';
+  const goal={id:'saved-goal',phase:'waiting',goal:'Preserve this objective'},intent={id:'saved-arm',phase:'intent',intent:{text:'Already sent objective'}};
+  const primary=fakePrimary({[goalKey]:{id:'stale-primary-goal'}}),overlay=fakeOverlay();
+  overlay.rows.set(goalKey,{value:goal,rev:'goal-revision'});overlay.rows.set(intentKey,{value:intent,rev:'intent-revision'});overlay.unreadable=true;
+  let writes=0,removes=0;const primarySet=primary.set,primaryRemove=primary.remove;
+  primary.set=async(values:any)=>{writes++;return primarySet(values);};primary.remove=async(keys:any)=>{removes++;return primaryRemove(keys);};
+  const store=make(primary,overlay),saved=structuredClone(overlay.rows);
+  for(const keys of [[goalKey,intentKey],{[goalKey]:null},null])
+    await assert.rejects(()=>store.get(keys),{code:'STORAGE_OVERLAY_UNREADABLE'},'unknown reads cannot return stale data or caller defaults');
+  assert.equal(store.status().unknown,true);assert.equal(writes,0);assert.equal(removes,0);assert.deepEqual(overlay.rows,saved);
+  overlay.unreadable=false;
+  assert.deepEqual(await store.get([goalKey,intentKey]),{[goalKey]:goal,[intentKey]:intent});
+  assert.equal(store.status().unknown,false);assert.equal(store.status().degraded,true,'known overlay records remain pending without read-induced copy-back');
+  assert.equal(writes,0);assert.equal(removes,0);assert.deepEqual(overlay.rows,saved);assert.equal(primary.data[goalKey].id,'stale-primary-goal');
+}
+
 // A transient synchronous open failure must not poison the cached connection.
 // Until the overlay can be inspected, preserve the existing write fence.
 {
@@ -60,9 +105,10 @@ const make=(primary:any,overlay:any,lock?:any)=>lib.create({primary,overlay,prob
   const primary=fakePrimary({intent:'previous operation'});
   const overlay=lib.createIndexedDbOverlay({indexedDB}),store=make(primary,overlay);
   assert.deepEqual(await store.get('intent'),{intent:'previous operation'});
-  assert.equal(store.status().unknown,true,'failed startup inspection keeps the overlay unknown');
+  assert.equal(opens,2,'a read retries IndexedDB.open after its synchronous startup failure');
+  assert.equal(store.status().unknown,false,'the read completes only once the overlay is known');
   await store.set({intent:'new persisted operation'});
-  assert.equal(opens,2,'the next write retries IndexedDB.open after its synchronous failure');
+  assert.equal(opens,2,'the recovered connection is reused by the next write');
   assert.equal(store.status().unknown,false);
   assert.deepEqual(await store.get('intent'),{intent:'new persisted operation'});
 }
@@ -188,7 +234,7 @@ assert.equal(lib.isStorageFault(new Error('No SW')),false,'worker lifecycle erro
   const store=make(primary,overlay);
   await assert.rejects(store.set({a:2}),/overlay unreadable/);
   assert.equal(primary.data.a,1,'the primary store is untouched while the overlay state is unknown');
-  assert.deepEqual(await store.get('a'),{a:1},'reads still work');
+  await assert.rejects(()=>store.get('a'),{code:'STORAGE_OVERLAY_UNREADABLE'},'unknown overlay reads cannot return an older primary value');
   overlay.unreadable=false;
   await store.set({a:3});
   assert.equal(primary.data.a,3,'writes resume as soon as the overlay is readable again');
