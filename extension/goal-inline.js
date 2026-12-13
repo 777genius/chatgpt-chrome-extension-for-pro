@@ -106,7 +106,8 @@
     header.append(close);
     panel.append(header);
     const status=node('p',{role:'status','aria-live':'polite',class:'cggi-status'});
-    panel.append(status);
+    const statusCard=node('div',{class:'cggi-status-card'});
+    statusCard.append(node('strong',{class:'cggi-section-label'},'Status'),status);panel.append(statusCard);
     const fields={};
     function field(name,title,tag,attrs={}) {
       const label=node('label',{for:prefix+'-'+name},title);
@@ -116,7 +117,26 @@
       return input;
     }
     const objective=node('p',{'data-goal-objective':'',class:'cggi-status'});
-    objective.hidden=true;panel.append(objective);
+    const objectiveCard=node('section',{'data-goal-objective-card':'',class:'cggi-objective-card'});
+    const objectiveHeader=node('div',{class:'cggi-objective-header'});
+    const objectiveTitle=node('strong',{class:'cggi-section-label'},'Objective');
+    const copyGoal=node('button',{type:'button','data-goal-copy':'',title:'Copy the original objective'},'Copy goal');
+    const copyFeedback=node('span',{role:'status','aria-live':'polite',class:'cggi-note','data-goal-copy-feedback':''});
+    const followups=node('p',{'data-goal-followups':'',class:'cggi-objective-updates'});
+    objectiveHeader.append(objectiveTitle,copyGoal);objectiveCard.append(objectiveHeader,objective,followups,copyFeedback);
+    objectiveCard.hidden=true;panel.append(objectiveCard);
+    listen(copyGoal,'click',async event=>{
+      const text=record?.goal||savedObjective(),url=route,revision=epoch;
+      if(!consent(event,copyGoal)||!text)return;
+      const copyCurrent=()=>valid()&&route===url&&epoch===revision&&(record?.goal||savedObjective())===text;
+      try {
+        if(!root.navigator?.clipboard?.writeText)throw Error('Clipboard unavailable');
+        await root.navigator.clipboard.writeText(text);
+        if(copyCurrent())copyFeedback.textContent='Copied.';
+      } catch {
+        if(copyCurrent())copyFeedback.textContent='Select the objective and press Ctrl/Cmd+C to copy.';
+      }
+    });
     field('rules','Completion criteria (optional)','textarea',{rows:'2',maxlength:'5000'});
     const limits=node('div',{class:'cggi-limits'});
     for(const [name,title,max] of [['maxContinuations','Continuations',100],['maxMinutes','Minutes',1440]]) {
@@ -138,7 +158,9 @@
     panel.append(actions);
     const style=node('style',{'data-chatgpt-goal-inline':'style'});
     style.textContent=`
-[data-cggi-compact-composer][data-composer-body],[data-cggi-compact-composer] [data-composer-body]{padding:6px 10px!important}
+[data-cggi-compact-composer]{box-sizing:border-box;padding:4px 8px!important;min-height:0!important}
+[data-cggi-compact-composer] :is([data-composer-body],[data-composer-surface],[data-composer-layout]){padding:0!important;min-height:0!important}
+[data-cggi-compact-composer] :is(#prompt-textarea,[data-composer-markdown][contenteditable="true"]){padding:0!important;margin:0!important}
 [data-cggi-compact-composer] :is(button[data-testid="send-button"],button#composer-submit-button,button[data-testid="stop-button"],button[data-testid="fruitjuice-stop-button"],button[data-testid="composer-speech-button"],button[data-testid="voice-mode-button"],button:has(use[href$="#codex-icon-voice-regular-20"]),button:has(svg.icon-primary-action path[d^="M4.5 5.75C4.5"])){width:36px!important;height:36px!important;min-width:36px!important;min-height:36px!important}
 .cggi-banner{position:relative;z-index:1;box-sizing:border-box;width:100%;min-width:0;display:flex;align-items:center;gap:8px;padding:5px 12px;border:1px solid rgba(127,127,127,.25);border-radius:18px 18px 0 0;background:#ececec;color:inherit;text-align:left;font:inherit;cursor:pointer}
 html.dark .cggi-banner,[data-theme=dark] .cggi-banner{background:#242424}
@@ -158,7 +180,7 @@ html.dark .cggi-banner,[data-theme=dark] .cggi-banner{background:#242424}
 .cggi-details{padding:4px!important;min-width:24px;min-height:30px;border-radius:12px;font-size:18px!important}
 .cggi-controls button:disabled{opacity:.5;cursor:default}.cggi-controls button:focus-visible,.cggi-panel button:focus-visible{outline:2px solid #358af0;outline-offset:2px}
 .cggi-panel{box-sizing:border-box;position:fixed;z-index:2147483646;width:360px;max-width:calc(100vw - 24px);max-height:calc(100dvh - 24px);overflow:auto;overscroll-behavior:contain;padding:16px;border:1px solid #d3d3d3;border-radius:16px;background:#fff;color:#202123;box-shadow:0 8px 36px #0003;font:13px/1.45 system-ui,sans-serif;color-scheme:light}
-.cggi-panel[hidden]{display:none!important}[data-goal-objective]{white-space:pre-wrap}.cggi-header{display:flex;justify-content:space-between;align-items:center;font-size:16px}.cggi-panel button{font:inherit;cursor:pointer;border:1px solid #ccc;border-radius:8px;padding:7px 10px;background:transparent;color:inherit}.cggi-close{border:0!important;font-size:22px!important;padding:0 5px!important}.cggi-panel label{display:block;font-weight:500;margin-top:10px}.cggi-panel textarea,.cggi-panel input{display:block;box-sizing:border-box;width:100%;margin-top:4px;border:1px solid #b6b6b6;border-radius:8px;padding:8px;background:transparent;color:inherit;font:inherit}.cggi-panel textarea{resize:vertical;min-height:50px;max-height:25vh}.cggi-panel :disabled{opacity:.55;cursor:default}.cggi-limits{display:flex;gap:12px}.cggi-limits>div{flex:1;min-width:0}.cggi-status{overflow-wrap:anywhere;margin:10px 0}.cggi-note{font-size:11px;opacity:.7}.cggi-actions{display:flex;flex-wrap:wrap;gap:8px}
+.cggi-panel[hidden]{display:none!important}[data-goal-objective]{white-space:pre-wrap}.cggi-header{display:flex;justify-content:space-between;align-items:center;font-size:16px}.cggi-panel button{font:inherit;cursor:pointer;border:1px solid #ccc;border-radius:8px;padding:7px 10px;background:transparent;color:inherit}.cggi-close{border:0!important;font-size:22px!important;padding:0 5px!important}.cggi-panel label{display:block;font-weight:500;margin-top:10px}.cggi-panel textarea,.cggi-panel input{display:block;box-sizing:border-box;width:100%;margin-top:4px;border:1px solid #b6b6b6;border-radius:8px;padding:8px;background:transparent;color:inherit;font:inherit}.cggi-panel textarea{resize:vertical;min-height:50px;max-height:25vh}.cggi-panel :disabled{opacity:.55;cursor:default}.cggi-limits{display:flex;gap:12px}.cggi-limits>div{flex:1;min-width:0}.cggi-status{overflow-wrap:anywhere;margin:4px 0 0}.cggi-status-card{margin:12px 0;padding:8px 10px;border-radius:10px;background:rgba(127,127,127,.09)}.cggi-section-label{font-size:11px;opacity:.7}.cggi-objective-card{margin:12px 0}.cggi-objective-header{display:flex;align-items:center;justify-content:space-between;gap:8px}.cggi-objective-card [data-goal-objective],.cggi-objective-updates{white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;cursor:text;max-height:180px;overflow:auto;margin:8px 0;padding:8px 10px;border:1px solid rgba(127,127,127,.25);border-radius:8px}.cggi-objective-updates{font-size:12px}.cggi-note{font-size:11px;opacity:.7}.cggi-actions{display:flex;flex-wrap:wrap;gap:8px}
 html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ececec;border-color:#555;color-scheme:dark}
 @media(prefers-color-scheme:dark){html:not(.light):not([data-theme=light]) .cggi-panel{background:#242424;color:#ececec;border-color:#555;color-scheme:dark}}
 `;
@@ -204,8 +226,13 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
         bannerActions[action].hidden=buttons[action].hidden;
         bannerActions[action].disabled=buttons[action].disabled;
       }
-      objective.hidden=!record?.goal&&!(restorable&&savedObjective());
-      objective.textContent=restorable?'Saved objective: '+savedObjective():record?.goal?'Objective: '+record.goal+(record.supplements||[]).map((item,index)=>'\n\nFollow-up '+(index+1)+': '+item.userText).join(''):'';
+      const objectiveText=record?.goal||(restorable?savedObjective():'');
+      if(objective.textContent!==objectiveText)copyFeedback.textContent='';
+      objectiveCard.hidden=!objectiveText;objective.hidden=!objectiveText;copyGoal.disabled=!objectiveText;
+      objectiveTitle.textContent=restorable?'Saved objective':'Objective';
+      objective.textContent=objectiveText;
+      followups.textContent=(record?.supplements||[]).map((item,index)=>'Update '+(index+1)+': '+item.userText).join('\n\n');
+      followups.hidden=!followups.textContent;
       let message=!route?'Open a ChatGPT chat to use Goal.':!loaded?'Loading Goal…':'Off. Turn Goal on, then write the goal in the message box and send it yourself.';
       if(record) {
         message=phaseLabel(record)+' · '+record.continuations+' / '+record.maxContinuations+' continuations';

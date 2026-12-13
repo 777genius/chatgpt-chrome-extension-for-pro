@@ -678,7 +678,8 @@ for(const opStatus of ['intent','clicked']) {
  f.setRecord({...goal(),goal:original,supplements:[{userText:'First follow-up\nwith URL https://example.test/item'},{userText:'Second follow-up'}]});
  await f.instance.refresh();f.details().click();
  const objective=f.document.querySelector('[data-goal-objective]')!;
- assert.equal(objective.textContent,'Objective: '+original+'\n\nFollow-up 1: First follow-up\nwith URL https://example.test/item\n\nFollow-up 2: Second follow-up');
+ assert.equal(objective.textContent,original);
+ assert.equal(f.document.querySelector('[data-goal-followups]')!.textContent,'Update 1: First follow-up\nwith URL https://example.test/item\n\nUpdate 2: Second follow-up');
  assert.equal(objective.localName,'p');assert.equal(f.state.nativeSends,0);f.instance.dispose();
 }
 console.log('Inline Goal native arming, explicit intent, bounded confirmation, draft isolation, route fences, layout and disposal passed.');
@@ -966,7 +967,23 @@ for(const status of ['intent','reserved','clicked']) {
  form.replaceWith(body);await f.instance.refresh();await tick();
  assert.ok(body.getAttribute('data-cggi-compact-composer'));
  const css=f.document.querySelector('style')!.textContent!;
- const paddingSelector=css.split('\n').find(line=>line.includes('padding:6px 10px!important'))!.split('{')[0]!;
+ const paddingSelector=css.split('\n').find(line=>line.includes('padding:4px 8px!important'))!.split('{')[0]!;
  assert.ok(Array.from(f.document.querySelectorAll(paddingSelector)).includes(body),'self-marked native body receives padding');
  f.instance.dispose();assert.equal(body.hasAttribute('data-cggi-compact-composer'),false);
+}
+
+// Copy preserves the original objective, leaves updates/status separate and never submits.
+{
+ const f=fixture();await tick();const text='Exact objective\n  with spacing';
+ f.setRecord({...goal(),goal:text,supplements:[{userText:'Keep this update'}]});await f.instance.refresh();f.details().click();
+ const copies:string[]=[];
+ f.context.navigator={clipboard:{writeText:async(value:string)=>{copies.push(value);}}};
+ const copy=f.element('[data-goal-copy]');copy.click();await tick();assert.deepEqual(copies,[],'untrusted page click cannot overwrite clipboard');
+ f.click(copy);await tick();assert.deepEqual(copies,[text]);assert.equal(f.element('[data-goal-copy-feedback]').textContent,'Copied.');
+ assert.equal(f.element('[data-goal-objective]').textContent,text);
+ assert.ok(!f.element('.cggi-status-card').contains(f.element('[data-goal-objective]')));
+ assert.match(f.element('[data-goal-followups]').textContent!,/Keep this update/);
+ f.context.navigator={clipboard:{writeText:async()=>{throw Error('denied');}}};
+ f.click(copy);await tick();assert.match(f.element('[data-goal-copy-feedback]').textContent!,/Ctrl\/Cmd\+C/);
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
 }
