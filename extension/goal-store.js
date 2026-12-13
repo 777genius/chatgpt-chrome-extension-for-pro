@@ -1016,7 +1016,7 @@
         const last=supplements.at(-1),expired=now()>=old.deadlineAt,stopped=old.phase==='stopped';
         const next={...old,phase:expired||stopped?'stopped':'waiting',reason:expired?'Время Goal истекло':stopped?'Остановлено пользователем':'',operation:null,resumeRequested:false,
           ...(stopped?{stoppedReconciliation:{operationId,promptKey:last?.promptKey||promptKey,userId:last?.userId||userId,...(latest?{userText:latest.userText,userSentAtMs:latest.userSentAtMs}:{})}}:{}),
-          lastConfirmedOperation:{id:operationId,tabId:op.tabId},
+          lastConfirmedOperation:{id:operationId,tabId:op.tabId},...(op.waitId?{taskWait:null,taskWaitResumeAt:null}:{}),
           expectedPromptKey:last?.promptKey||promptKey,confirmedPromptBinding:last?null:{operationId,userId},
           continuations:old.continuations+(op.kind==='continuation'?1:0),
           supplements:[...(old.supplements||[]),...supplements],

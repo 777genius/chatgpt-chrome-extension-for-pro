@@ -47,11 +47,20 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
   let inputDeliveryError = false,inputDeliveryEntry=null;
   const redEntries=new Map(),boundRedIds=new Set();
   const rowKey=node=>node?.getAttribute('data-content-search-turn-key')||node?.getAttribute('data-testid');
+  const visibleNative=node=>{
+    if(!node?.isConnected||!node.getClientRects?.().length||node.closest('[hidden],[inert],[aria-hidden="true"],[data-app-shell-active-page="false"]'))return false;
+    if(typeof getComputedStyle==='function')for(let current=node;current;current=current.parentElement){
+      const style=getComputedStyle(current);
+      if(style.display==='none'||style.visibility==='hidden'||style.visibility==='collapse')return false;
+    }
+    return true;
+  };
   function boundRow(candidate) {
     if(!candidate?.id)return null;
     const first=candidate.turn?.items?.[0],firstId=first?.type==='user-message'?first.messageId:null;
     const scope=document.querySelector('[data-app-shell-active-page="true"]')||document;
     const rows=Array.from(scope.querySelectorAll('[data-content-search-turn-key],[data-testid^="conversation-turn-"]')).filter(node=>{
+      if(!visibleNative(node))return false;
       if(rowKey(node)===candidate.id)return true;
       if(!firstId||rowKey(node)!==firstId)return false;
       const unit=node.querySelector('[data-chatgpt-search-unit-key$=":user"]');
@@ -126,14 +135,6 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
   // container also offers Retry. Other wording never establishes a length limit.
   const knownButtonlessLengthError='Вы достигли максимальной длины этого обсуждения, но можете продолжить обсуждение, начав новый чат.';
   const root=document.querySelector('[data-app-shell-active-page="true"]')||document;
-  const visibleNative=node=>{
-    if(!node?.isConnected||!node.getClientRects?.().length||node.closest('[hidden],[inert],[aria-hidden="true"],[data-app-shell-active-page="false"]'))return false;
-    if(typeof getComputedStyle==='function')for(let current=node;current;current=current.parentElement){
-      const style=getComputedStyle(current);
-      if(style.display==='none'||style.visibility==='hidden'||style.visibility==='collapse')return false;
-    }
-    return true;
-  };
   const newerUser=Array.from(root.querySelectorAll('[data-chatgpt-search-unit-key$=":user"], [data-message-author-role="user"], [data-turn="user"]'))
     .some(node=>visibleNative(node)&&(alert.contains(node)||Boolean(alert.compareDocumentPosition(node)&4)));
   const matchingRedEntries=[...redEntries.values()].filter(candidate=>boundRedIds.has(candidate.id));

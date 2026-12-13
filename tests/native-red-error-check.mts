@@ -36,7 +36,10 @@ const binding=inspect().recoveryBinding;assert.equal(binding.userId,'native-user
  const conflict=structuredClone(entry);conflict.turn.items[0].messageId='conflicting-first-user';
  fiber.return={memoizedProps:{entry:conflict},return:null};
  assert.equal(inspect().action,'unknown','a mismatched alias copy of the same native aggregate remains a conflict');fiber.return=null;
- const duplicate=row.cloneNode(true);row.after(duplicate);assert.equal(inspect().action,'unknown','duplicate alias rows cannot bind');duplicate.remove();
+ const duplicate=row.cloneNode(true);row.after(duplicate);assert.equal(inspect().action,'unknown','duplicate alias rows cannot bind');
+ (duplicate as HTMLElement).hidden=true;
+ assert.equal(inspect().action,'retry','a retained hidden alias row does not make the current error ambiguous');
+ duplicate.remove();
  const originalItems=entry.turn.items,originalTimes=entry.timestampTurns;
  entry.turn.items=[...originalItems,{type:'user-message',messageId:'later-user',message:'Later sent request',sentAtMs:123000}];
  const later=document.createElement('div');later.setAttribute('data-chatgpt-search-unit-key','native-user:2:user');later.setAttribute('data-chatgpt-search-message-ids','later-user');row.insertBefore(later,alert);

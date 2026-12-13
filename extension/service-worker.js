@@ -609,6 +609,13 @@ async function prepareTaskWait(store,url,tabId,minutes,completionKey,promptKey,l
   if(!Number.isSafeInteger(head)||head<fence.requestSequence||Object.entries(meta.active||{}).some(([owner,value])=>value&&
       (Number(owner)===tabId||[value.chatUrl,value.sourceUrl,meta.tabs?.[owner]?.url].some(x=>ChatGPTGoalPolicy.canonical(x)===url)||
         ![value.chatUrl,value.sourceUrl,meta.tabs?.[owner]?.url].some(x=>ChatGPTGoalPolicy.canonical(x)))))return null;
+  const rootProof=goal.restoredOriginal;
+  const restoredAnchor=goal.restoredIntent?.confirmation==='explicit-root-user'&&goal.url===url&&goal.originUrl===url&&
+    rootProof?.sourceUrl==='https://chatgpt.com/'&&rootProof.allocationUrl===url&&rootProof.tabId===tabId&&
+    rootProof.requestId===goal.restoredIntent.requestId&&rootProof.startedAt===goal.restoredIntent.startedAt&&
+    rootProof.requestSequence===fence.requestSequence&&rootProof.requestId===fence.requestId&&
+    rootProof.startedAt===fence.startedAt&&rootProof.submittedUserId===fence.userId&&
+    Number.isSafeInteger(rootProof.allocationSequence)&&rootProof.allocationSequence>fence.requestSequence;
   // An unsaved ROOT request without the established explicit allocation proof
   // remains pending with a concrete diagnostic; it never becomes a continuation.
   for(let first=fence.requestSequence;first<=head;first+=50) {
@@ -616,11 +623,10 @@ async function prepareTaskWait(store,url,tabId,minutes,completionKey,promptKey,l
     const rows=await chrome.storage.local.get(keys);
     for(let i=0;i<keys.length;i++) {
       const row=rows[keys[i]],sequence=first+i;
-      if(!row||row.sequence!==sequence||row.previousWriteError)return null;
+      if(!row||row.sequence!==sequence||row.previousWriteError&&!(restoredAnchor&&sequence===fence.requestSequence))return null;
       const source=ChatGPTGoalPolicy.canonical(row.sourceUrl),observed=ChatGPTGoalPolicy.canonical(row.observedTabUrl);
       if(sequence===fence.requestSequence) {
-        const root=goal.restoredIntent?.confirmation==='explicit-root-user'&&goal.restoredOriginal?.requestSequence===sequence&&
-          goal.restoredOriginal?.submittedUserId===n.userId&&goal.restoredOriginal?.tabId===tabId;
+        const root=restoredAnchor;
         if(row.kind!=='request.started'||row.tabId!==tabId||row.requestId!==fence.requestId||row.eventAt!==fence.startedAt||
             !(source===url||!source&&observed===url||root&&row.sourceUrl==='https://chatgpt.com/'))return null;
       } else if(row.kind==='request.started'&&(row.tabId===tabId||source===url||observed===url||!source&&!observed))return null;

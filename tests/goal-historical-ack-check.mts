@@ -54,6 +54,16 @@ for(const scenario of ['stop','pause','manual-pending','new-operation','no-nativ
  assert.equal((await h.store.recoverAcknowledgement(h.args)).ok,true);
  assert.equal(h.data['chatgpt-goal:'+url].phase,'stopped','an expired goal acknowledges history without resuming');
 }
+{
+ const h=await fixture();
+ h.record.operation.kind='continuation';h.record.operation.waitId='elapsed-wait';
+ h.record.taskWait={id:'elapsed-wait'};h.record.taskWaitResumeAt=1000;
+ h.args.expectedRecord=structuredClone(h.record);
+ const before=h.sends.length;assert.equal((await h.store.recoverAcknowledgement(h.args)).ok,true);
+ const g=h.data['chatgpt-goal:'+url];
+ assert.equal(g.taskWait,null);assert.equal(g.taskWaitResumeAt,null);
+ assert.equal(g.continuations,1);assert.equal(g.operation,null);assert.equal(h.sends.length,before);
+}
 console.log('Historical Goal ACK: atomic observation-only recovery, sent clarifications, original limits, duplicate/Stop/Pause/race/deadline fences passed.');
 const worker=readFileSync('extension/service-worker.js','utf8');
 const proofFactory=worker.slice(worker.indexOf('function goalRecoveryProof('),worker.indexOf('async function reconcileStoppedGoalPreparation('));
@@ -74,6 +84,11 @@ function nativeHistoryProbe(text:string,extra:V={}) {
   user.setAttribute('data-chatgpt-search-message-ids',entry.turn.items[0].messageId);user.textContent=entry.turn.items[0].message;
   row.append(user);document.querySelector('main')!.append(row);
   (row as any).__reactFiber$fixture={memoizedProps:{entries},return:null};
+ }
+ if(Number.isFinite(extra.itemAt))entries[0].turn.items[0].sentAtMs=extra.itemAt;
+ if(extra.duplicateHistorical){
+  const first=document.querySelector('article')!;
+  first.after(first.cloneNode(true));
  }
  const ctx=createContext({document,URL,location:{origin:'https://chatgpt.com',href:url,pathname:'/c/historical-ack-fixture'}});
  runInContext(readFileSync('extension/completion-probe.js','utf8'),ctx);
@@ -193,6 +208,16 @@ console.log('Historical ACK worker: exact grant/click/native text, all later man
  const native=probe([url,true,null,{...window,notAfter:12700}]);
  assert.equal(native.ok,true);assert.equal(native.userSentAtMs,2700);assert.equal(native.userId,'accepted-id');
  assert.equal(native.recoveryTimeline.at(-1).userId,'manual-id');
+}
+{
+ const probe=nativeHistoryProbe('Submitted representation',{itemAt:2000});
+ const n=probe([url,true,null,{notBefore:2000,notAfter:2000,userText:'Submitted representation'}]);
+ assert.equal(n.ok,true);assert.equal(n.userSentAtMs,2000);
+ assert.equal(n.recoveryTimeline[0].userSentAtMs,2000,'historical selection and timeline use the same per-user timestamp');
+ const ambiguous=nativeHistoryProbe('Submitted representation',{duplicateHistorical:true});
+ assert.equal(ambiguous([url,true,null,2700]).reason,'historical-row-ambiguous');
+ const latest=ambiguous([url,true,null,29900]);
+ assert.equal(latest.ok,true);assert.equal(latest.recoveryTimeline,null,'a duplicate mounted historical row cannot masquerade as virtualization');
 }
 {
  const h=await workerFixture({realProbe:true});h.record.phase='stopped';

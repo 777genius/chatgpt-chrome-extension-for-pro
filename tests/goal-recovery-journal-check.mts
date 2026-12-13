@@ -68,6 +68,15 @@ const rejects=async(storage:Storage,input:Scope=scope,code='GOAL_JOURNAL_EVENT')
   assert.equal(storage.writes,0);
 };
 
+{
+ const storage=fixture();
+ storage.put(creation(110,'current-op',{kind:'goal.wait_elapsed'}));
+ const snapshot=await reader.read(storage,scope);
+ assert.equal(snapshot.verification.anchors.find((a:Row)=>a.operationId==='current-op').eventKind,'goal.wait_elapsed');
+ storage.put(creation(110,'current-op',{kind:'goal.wait_elapsed',phase:'waiting'}));
+ await rejects(storage,scope,'GOAL_JOURNAL_ANCHOR');
+}
+
 // A large foreign prefix and tail cannot become recovery evidence or force a
 // history-wide read. Nonmonotonic wall clocks cannot discard scoped events.
 {

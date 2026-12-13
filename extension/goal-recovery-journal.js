@@ -6,7 +6,7 @@
 // check those fences and the current Goal/native state before any effect.
 globalThis.ChatGPTGoalRecoveryJournal = (() => {
   const metaKey='chatgpt-journal:meta',prefix='chatgpt-journal:event:',batchSize=50;
-  const creations=new Set(['goal.started','goal.answer_continue','goal.preparation_retried','goal.resumed']);
+  const creations=new Set(['goal.started','goal.answer_continue','goal.preparation_retried','goal.resumed','goal.wait_elapsed']);
   const snapshots=new WeakMap();
   const key=sequence=>prefix+String(sequence).padStart(12,'0');
   const fail=(code,message)=>{throw Object.assign(Error(message),{code});};

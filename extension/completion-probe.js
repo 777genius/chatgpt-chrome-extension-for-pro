@@ -72,7 +72,7 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
   };
   const turns=Array.from(root.querySelectorAll('[data-content-search-turn-key],[data-testid^="conversation-turn-"]')).filter(visibleRow);
   const rowKey=node=>node?.getAttribute('data-content-search-turn-key')||node?.getAttribute('data-testid');
-  const rowFor=candidate=>{
+  const rowMatches=candidate=>{
     // Current rows are keyed by their first native user message, while older
     // renderers use the aggregate entry ID. Both need a unique mounted row.
     const first=candidate?.turn?.items?.[0];
@@ -84,8 +84,19 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
       const ids=new Set((unit?.getAttribute('data-chatgpt-search-message-ids')||'').split(/\s+/).filter(Boolean));
       return unit?.getAttribute('data-chatgpt-search-unit-key')===firstId+':0:user'&&ids.size===1&&ids.has(firstId);
     });
+    return matches;
+  };
+  const rowFor=candidate=>{
+    const matches=rowMatches(candidate);
     return matches.length===1?matches[0]:null;
   };
+  // Every observation of a sent user uses the same per-message clock.
+  const usersFor=candidate=>(candidate.turn?.items||[]).filter(item=>item.type==='user-message');
+  function userTime(candidate,index) {
+    const users=usersFor(candidate),times=(candidate.timestampTurns||[]).filter(item=>item.role==='user');
+    return Number.isFinite(users[index]?.sentAtMs)?users[index].sentAtMs:
+      times.length===users.length&&Number.isFinite(times[index]?.sentAtMs)?times[index].sentAtMs:null;
+  }
   let element=turns.at(-1);
   if(!element)return {ok:false,reason:'turn-missing'};
   const fiberKey=Object.keys(element).find(key=>key.startsWith('__reactFiber$'));
@@ -102,7 +113,7 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
     sentAt.notAfter>=sentAt.notBefore&&typeof sentAt.userText==='string'?sentAt:null;
   if((Number.isFinite(sentAt)||sendWindow)&&includeGoalText===true) {
     let candidates=(nativeEntries||[]).flatMap(candidate=>
-      (candidate.timestampTurns||[]).filter(item=>item.role==='user').map((time,index)=>({candidate,index,at:time.sentAtMs})))
+      usersFor(candidate).map((_user,index)=>({candidate,index,at:userTime(candidate,index)})))
       .filter(item=>Number.isFinite(item.at)&&(sendWindow?
         item.at>=sendWindow.notBefore&&item.at<=sendWindow.notAfter&&
           [sendWindow.userText,sendWindow.submittedText].includes((item.candidate.turn?.items||[]).filter(x=>x.type==='user-message')[item.index]?.message):
@@ -112,7 +123,9 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
     if(candidates.length!==1)return {ok:false,reason:'historical-user-ambiguous'};
     entry=candidates[0].candidate;
     historicalUserIndex=candidates[0].index;
-    element=rowFor(entry);
+    const matches=rowMatches(entry);
+    if(matches.length>1)return {ok:false,reason:'historical-row-ambiguous'};
+    element=matches[0]||null;
 
   }
   let recoveryTimeline=null;
@@ -120,25 +133,27 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
     const timeline=[],seenUserIds=new Set();
     let complete=true;
     for(const candidate of nativeEntries) {
-      const items=(candidate.turn?.items||[]).filter(item=>item.type==='user-message');
-      const times=(candidate.timestampTurns||[]).filter(item=>item.role==='user');
-      if(items.length!==times.length||typeof candidate.id!=='string'||!candidate.id||candidate.isReadOnly!==false||typeof entry.conversationId!=='string'||
+      const items=usersFor(candidate);
+      if(typeof candidate.id!=='string'||!candidate.id||candidate.isReadOnly!==false||typeof entry.conversationId!=='string'||
           !entry.conversationId||candidate.conversationId!==entry.conversationId){complete=false;break;}
-      const row=rowFor(candidate);
+      const matches=rowMatches(candidate);
+      if(matches.length>1){complete=false;break;}
+      const row=matches[0]||null;
       const dom=Array.from(row?.querySelectorAll('[data-chatgpt-search-unit-key$=":user"],[data-message-author-role="user"],[data-turn="user"]')||[]);
       // Historical rows can be virtualized while their exact native entries
       // remain in this conversation. This is timeline metadata only; the
       // selected/current user still needs its ordinary mounted DOM binding.
-      const virtualized=!dom.length&&candidate!==nativeEntries.at(-1)&&candidate.isMostRecentTurn!==true;
+      const virtualized=!row&&candidate!==nativeEntries.at(-1)&&candidate.isMostRecentTurn!==true;
       if(!virtualized&&dom.length!==items.length){complete=false;break;}
       for(let i=0;i<items.length;i++) {
         const nativeKey=(rowKey(row)||candidate.id)+':'+candidate.turn.items.indexOf(items[i])+':user';
         const key=virtualized?nativeKey:dom[i]?.getAttribute('data-testid')||dom[i]?.getAttribute('data-chatgpt-search-unit-key');
         const ids=new Set((dom[i]?.getAttribute('data-chatgpt-search-message-ids')||'').split(/\s+/).filter(Boolean));
-        if(key!==nativeKey||typeof items[i].messageId!=='string'||!items[i].messageId||seenUserIds.has(items[i].messageId)||typeof items[i].message!=='string'||!Number.isFinite(times[i]?.sentAtMs)||
+        const at=userTime(candidate,i);
+        if(key!==nativeKey||typeof items[i].messageId!=='string'||!items[i].messageId||seenUserIds.has(items[i].messageId)||typeof items[i].message!=='string'||!Number.isFinite(at)||
             ids.size&&(ids.size!==1||!ids.has(items[i].messageId))) {complete=false;break;}
         seenUserIds.add(items[i].messageId);
-        timeline.push({userId:items[i].messageId,userText:items[i].message,userSentAtMs:times[i].sentAtMs,
+        timeline.push({userId:items[i].messageId,userText:items[i].message,userSentAtMs:at,
           promptKey:location.pathname+'|'+key});
       }
       if(!complete)break;
@@ -163,8 +178,7 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
       nativeEntries.every(candidate=>candidate.isReadOnly===false&&candidate.conversationId===entry.conversationId)) {
     const identity=historicalUserIndex===null?lastUserEntry.turn.items.findLast(item=>item.type==='user-message'):user;
     const owner=historicalUserIndex===null?lastUserEntry:entry;
-    const timestamp=(owner.timestampTurns||[]).filter(item=>item.role==='user')[historicalUserIndex??
-      owner.turn.items.filter(item=>item.type==='user-message').length-1]?.sentAtMs;
+    const timestamp=userTime(owner,historicalUserIndex??usersFor(owner).length-1);
     if(identity?.messageId&&typeof identity.message==='string'&&Number.isFinite(timestamp)&&
         (historicalUserIndex===null||recoveryTimeline))
       return {ok:true,url,isReadOnly:false,isLatest:historicalUserIndex===null,
@@ -184,11 +198,8 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
   const hasError=Boolean(entry.errorMessage)||Array.from(root.querySelectorAll('aside[role="alert"].text-danger,[role="status"]:has(.text-chatgpt-recovery)')).some(alert=>
     visible(alert)&&!alert.closest('.markdown,pre,code,[data-markdown-text-style="assistant-message"]')&&
     !domUser.contains(alert)&&Boolean(domUser.compareDocumentPosition(alert)&4));
-  const userTimes=(entry.timestampTurns||[]).filter(item=>item.role==='user');
-  const userTime=index=>Number.isFinite(users[index]?.sentAtMs)?users[index].sentAtMs:
-    userTimes.length===users.length&&Number.isFinite(userTimes[index]?.sentAtMs)?userTimes[index].sentAtMs:null;
-  const selectedUserTime=userTime(historicalUserIndex===null?users.length-1:historicalUserIndex);
-  const firstUserSentAtMs=entryCount===1&&users.length===1&&userTimes.length===1?userTimes[0].sentAtMs:null;
+  const selectedUserTime=userTime(entry,historicalUserIndex===null?users.length-1:historicalUserIndex);
+  const firstUserSentAtMs=entryCount===1&&users.length===1?userTime(entry,0):null;
   // Native turn aggregation can remain in_progress after an aborted stream,
   // even though the conversation controller has positively become inactive.
   // Bind that controller to this exact latest entry, never another retained page.
@@ -368,7 +379,7 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
   const terminalEmptyResponse=entry.turn.status==='complete'&&inactiveProof&&!generating&&!hasError&&!domAssistant&&users.length>0&&
     entry.turn.items.every(item=>['user-message','chatgpt-reasoning-group'].includes(item.type));
   return {ok:true,url,firstTurnMessageIds:Array.isArray(nativeEntries?.[0]?.turn?.messageIds)?nativeEntries[0].turn.messageIds.filter(id=>typeof id==='string'):[],
-    firstTurnResponseConfirmed:nativeEntries?.[0]?.turn?.items?.some(item=>item.type==='assistant-message'&&item.phase==='final_answer'&&item.completed===true)===true,firstServerMessageId:nativeEntries?.[0]?.turn?.firstServerMessageId||null,firstUserSentAtMs,lastUserSentAtMs:userTime(users.length-1),firstTurn:entryCount===1,promptKey:location.pathname+'|'+userKey,assistantKey:assistantKey||'',userId:user.messageId,
+    firstTurnResponseConfirmed:nativeEntries?.[0]?.turn?.items?.some(item=>item.type==='assistant-message'&&item.phase==='final_answer'&&item.completed===true)===true,firstServerMessageId:nativeEntries?.[0]?.turn?.firstServerMessageId||null,firstUserSentAtMs,lastUserSentAtMs:userTime(entry,users.length-1),firstTurn:entryCount===1,promptKey:location.pathname+'|'+userKey,assistantKey:assistantKey||'',userId:user.messageId,
     assistantId:assistant?.messageId||'',isLatest:entry.isMostRecentTurn===true,isReadOnly:entry.isReadOnly,
     reasoningFailed:entry.turn.status==='cancelled'&&
       entry.turn.items.some(item=>item.type==='chatgpt-reasoning-group')&&

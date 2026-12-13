@@ -67,6 +67,22 @@ const changed=fixture();await changed.setup();await changed.complete();changed.c
 const newer=fixture();await newer.setup();await newer.complete();newer.clock(newer.data[key].taskWait.dueAt);await newer.call("appendJournal({kind:'request.started',sourceUrl:url,requestId:'new',eventAt:2000000},{id:7,url})",{url});await newer.call('pumpTaskWaits()');assert.equal(newer.sent.length,0);
 const stopped=fixture();await stopped.setup();await stopped.complete();await stopped.call('goalController.control(input)',{input:{action:'stop',url,tabId:7,id:stopped.data[key].id}});assert.equal(stopped.data[key].taskWait,null);await stopped.call('pumpTaskWaits()');assert.equal(stopped.sent.length,0);
 const root=fixture();await root.setup();const rootAnchor=root.data['chatgpt-journal:event:'+String(root.checkpoint().requestSequence).padStart(12,'0')];rootAnchor.sourceUrl='https://chatgpt.com/';rootAnchor.observedTabUrl='https://chatgpt.com/';root.data[key].manualStart={sourceUrl:'https://chatgpt.com/'};assert.equal((await root.complete()).errorCode,'TASK_WAIT_REQUEST_UNPROVEN');assert.equal(root.sent.length,0);
+for(const suffixError of [false,true]){
+ const restored=fixture();await restored.setup();const cp=restored.checkpoint();
+ const anchor=restored.data['chatgpt-journal:event:'+String(cp.requestSequence).padStart(12,'0')];
+ anchor.sourceUrl='https://chatgpt.com/';anchor.observedTabUrl='https://chatgpt.com/';
+ anchor.previousWriteError='Failure before exact restored anchor';
+ const allocation=await restored.call("appendJournal({kind:'tab.updated',sourceUrl:url,changes:{url}},{id:7,url})",{url});
+ const goal=restored.data[key];goal.originUrl=url;
+ goal.restoredIntent={confirmation:'explicit-root-user',requestId:cp.requestId,startedAt:cp.startedAt};
+ goal.restoredOriginal={sourceUrl:'https://chatgpt.com/',allocationUrl:url,tabId:7,requestId:cp.requestId,
+  startedAt:cp.startedAt,submittedUserId:'u',submittedText:'Synthetic wait',requestSequence:cp.requestSequence,allocationSequence:allocation.sequence};
+ goal.queuedResumeFence={requestId:cp.requestId,startedAt:cp.startedAt,requestSequence:cp.requestSequence,userId:'u'};
+ if(suffixError)restored.data['chatgpt-journal:event:'+String(allocation.sequence).padStart(12,'0')].previousWriteError='Failure inside suffix';
+ assert.equal((await restored.complete()).ok,!suffixError,'only a verified restored anchor may precede a write error');
+ assert.equal(restored.sent.length,0);
+ assert.equal(Boolean(restored.data[key].taskWait),!suffixError);
+}
 const early=fixture();await early.setup();early.data[key].phase='sending';early.data[key].operation={id:'early-op',kind:'continuation',status:'intent',createdAt:1000000,tabId:7,text:'payload',baselineKey:'/c/task-wait|u'};
 early.native({promptKey:'/c/task-wait|u2',userId:'u2'});Object.assign(early.checkpoint(),{promptKey:'/c/task-wait|u2',nativeUserId:'u2'});early.receipt({requestId:'r',startedAt:1000000,url,submittedUserId:'u2'});
 assert.equal((await early.complete()).ok,true);assert.equal(early.data[key].earlyCompletions[0].response,'TASK_WAIT 2');await early.call('goalController.control(input)',{input:{action:'pause',url,tabId:7,id:early.data[key].id}});
