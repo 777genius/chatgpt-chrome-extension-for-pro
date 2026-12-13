@@ -546,7 +546,7 @@ if(watcherBootstrap)scheduleErrorWatchers();
 // content-side scanner to observe; all retry grants and budgets stay there.
 // A wait carries one exact request fence and a digest, never a second sender.
 const TASK_WAIT_ALARM='chatgpt-goal-task-wait';
-let taskWaitPump=null;
+let taskWaitPump=null,taskWaitPumpAgain=false;
 async function taskWaitDigest(text) {
   const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
   return Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join('');
@@ -562,7 +562,10 @@ function withTaskWaitCompletion(store) {
     // A terminal budget decision does not authorize a wait or a send. Do not
     // strand an exhausted Goal on missing wait-specific evidence. Existing
     // queued and handoff fences still require their normal reconciliation.
-    if(current&&!current.queuedResumeFence&&!current.handoffPending&&
+    const boundHandoff=current?.handoffPending&&typeof input.handoffBinding?.id==='string'&&
+      input.handoffBinding.id===current.handoffId&&input.handoffBinding.acceptedUserId===current.handoffAcceptedUserId&&
+      input.tabId===current.handoffTabId;
+    if(current&&!current.queuedResumeFence&&(!current.handoffPending||boundHandoff)&&
         ChatGPTGoalPolicy.decision(current,input.response,input.rawExact,input.nativeVerified,Date.now())==='budget')
       return store.completion(input);
     const prepared=await prepareTaskWait(store,input.url,input.tabId,minutes,input.completionKey,input.promptKey);
@@ -651,8 +654,10 @@ async function boundedTaskWaitProof(goal,tabId) {
 }
 async function pumpTaskWaits() {
   if(!chrome.alarms?.create||!chrome.alarms?.clear)return;
-  if(taskWaitPump)return taskWaitPump;
+  if(taskWaitPump){taskWaitPumpAgain=true;return taskWaitPump;}
   taskWaitPump=(async()=>{
+    do {
+    taskWaitPumpAgain=false;
     await ensureGoalCoordinatorRecovery();
     const groups=new Map();
     for(const tab of await chrome.tabs.query({url:'https://chatgpt.com/*'})) {
@@ -689,7 +694,11 @@ async function pumpTaskWaits() {
       if(Number.isFinite(wake))await chrome.alarms.create(TASK_WAIT_ALARM,{when:wake});
       else await chrome.alarms.clear(TASK_WAIT_ALARM);
     }catch(error){console.warn('TASK_WAIT alarm pending',String(error).slice(0,180));}
-  })().finally(()=>{taskWaitPump=null;});
+    }while(taskWaitPumpAgain);
+  })().finally(()=>{
+    taskWaitPump=null;
+    if(taskWaitPumpAgain)void pumpTaskWaits().catch(console.error);
+  });
   return taskWaitPump;
 }
 
@@ -4765,10 +4774,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // Capture the conversation before any notification or sound awaits. A
     // later SPA route must not reattribute this event to another chat.
     const receipt=statusReceipt(),eventAt=Date.now();
-    let ownedCompletionKey='',ownedFlightKey='',ownedFlight=null,resolveFlight=null,deliveryBinding=null,deliveryStatus=null;
+    let ownedFlightKey='',ownedFlight=null,ownedCompletionEntry=null,resolveFlight=null,deliveryBinding=null,deliveryStatus=null;
     const finishFlight=outcome=>{
       if(ownedFlight&&pendingCompletionNotifications.get(ownedFlightKey)===ownedFlight)
         pendingCompletionNotifications.delete(ownedFlightKey);
+      if(ownedCompletionEntry&&lastNotificationFingerprintByTab.get(tabId)===ownedCompletionEntry)
+        ownedCompletionEntry.outcome=outcome;
       resolveFlight?.(outcome);
     };
     void (async()=>{
@@ -4810,35 +4821,47 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if(!isError&&!isWarning&&completionKey) {
       const flightKey=tabId+'|'+completionKey,pending=pendingCompletionNotifications.get(flightKey);
       if(pending)return pending;
-      ownedCompletionKey=completionKey;ownedFlightKey=flightKey;
+      ownedFlightKey=flightKey;
     }
-    if (!isError&&!isWarning && completionKey && lastNotificationFingerprintByTab.get(tabId) === completionKey) return;
+    const lastDelivery=lastNotificationFingerprintByTab.get(tabId);
+    if (!isError&&!isWarning && completionKey && lastDelivery?.key===completionKey)
+      return lastDelivery.outcome||{ok:false,retryable:false};
     if (!isError&&!isWarning && completionKey) {
       ownedFlight=new Promise(resolve=>{resolveFlight=resolve;});
       pendingCompletionNotifications.set(ownedFlightKey,ownedFlight);
-      lastNotificationFingerprintByTab.set(tabId, completionKey);
+      ownedCompletionEntry={key:completionKey,outcome:null};
+      lastNotificationFingerprintByTab.set(tabId,ownedCompletionEntry);
     }
 
     let suppressGoalNotice=false,acceptedGoalMarker=false,goalAnswerIncomplete=false,goalBlocked=false;
     if(!isError&&!isWarning) {
       const goalAnswer={url:sourceUrl,tabId,completionKey:rawCompletionKey,
-        promptKey:message.goalPromptKey,response:message.response,nativeVerified:message.goalNativeVerified,
+        promptKey:message.goalPromptKey,response:message.goalNativeVerified===true&&typeof message.goalNativeResponse==='string'?
+          message.goalNativeResponse:message.response,nativeVerified:message.goalNativeVerified,
         rawExact:message.goalRawExact,userId:message.goalNativeUserId,nativeMarkerPending:message.goalNativeMarkerPending===true};
       try {
         await reconcileNativeGoalAcknowledgement(tabId,sourceUrl).catch(()=>null);
         await bindNativeManualSupplement(tabId,sourceUrl).catch(()=>({ok:false,pending:true}));
         const armed=await goalController.composerGet({tabId});
         if(armed?.phase==='intent')await bindNativeComposerGoal(tabId,sourceUrl,armed.id);
-        if(goalAnswer.nativeVerified===true&&typeof message.response==='string'&&
-            ([ChatGPTGoalPolicy.MARKER,ChatGPTGoalPolicy.BLOCKED_MARKER].some(m=>message.response.startsWith(m))||goalAnswer.nativeMarkerPending)) {
+        const possibleWait=ChatGPTGoalPolicy.taskWaitMinutes(goalAnswer.response)!==null||
+          ChatGPTGoalPolicy.taskWaitMinutes(message.response)!==null;
+        if(goalAnswer.nativeVerified===true&&
+            (possibleWait||[ChatGPTGoalPolicy.MARKER,ChatGPTGoalPolicy.BLOCKED_MARKER].some(m=>
+              goalAnswer.response?.startsWith(m)||message.response?.startsWith(m))||goalAnswer.nativeMarkerPending)) {
           const [checked]=await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args:[sourceUrl,true]});
           const native=checked?.result;
           goalAnswer.rawExact=false;goalAnswer.nativeMarkerPending=true;
+          if(possibleWait)goalAnswer.nativeVerified=false;
           if(native?.ok&&native.isLatest===true&&native.isReadOnly===false&&!native.hasError&&!native.generating&&
               native.turnStatus==='complete'&&native.assistantCompleted===true&&native.assistantPhase==='final_answer'&&
               native.userId===goalAnswer.userId&&native.promptKey===goalAnswer.promptKey&&
               native.promptKey+'|'+native.assistantKey===rawCompletionKey) {
             goalAnswer.nativeMarkerPending=native.goalMarkerPending===true;
+            if(typeof native.goalResponse==='string'){
+              goalAnswer.response=native.goalResponse;
+              goalAnswer.nativeVerified=true;
+            }
             if(native.goalRawExact===true&&ChatGPTGoalPolicy.terminalMarker(native.goalResponse,true,true)) {
               goalAnswer.response=native.goalResponse;goalAnswer.rawExact=true;
             }
@@ -4855,7 +4878,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         const goalResult=await goalController.completion(goalAnswer);
         if(goalResult?.pendingMarker){
-          if(lastNotificationFingerprintByTab.get(tabId)===completionKey)lastNotificationFingerprintByTab.delete(tabId);
+          if(lastNotificationFingerprintByTab.get(tabId)===ownedCompletionEntry)lastNotificationFingerprintByTab.delete(tabId);
           return; // The durable marker witness wakes shared Goal observation; no success notice or continuation yet.
         }
         goalAnswerIncomplete=goalResult?.ok===true&&goalResult.record?.phase!=='completed';
@@ -4917,8 +4940,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     });
     // Only a delivered output or intentional Goal silence retires this live
     // observation. A positive failure of both channels may retry this notice.
-    if(deliveryAccepted&&!isWarning&&!isError)
+    if(!isWarning&&!isError){
+      if(!deliveryAccepted)return {ok:false,retryable:false,stale:true};
       await completionCheckpointFinish(tabId,message.completionStartedAt,'complete',completionRequest?.requestId).catch(()=>{});
+    }
     })().then(result=>{
       const outcome=result?.ok===false?result:{ok:true};finishFlight(outcome);sendResponse?.(outcome);
     }).catch(async error=>{
@@ -4926,7 +4951,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       let retryable=error?.code==='NOTIFICATION_DELIVERY_FAILED';
       if(retryable&&deliveryBinding)
         retryable=await completionCheckpointNotificationFailed(tabId,deliveryBinding,deliveryStatus).catch(()=>false);
-      if(retryable&&ownedFlight&&lastNotificationFingerprintByTab.get(tabId)===ownedCompletionKey)
+      if(retryable&&ownedFlight&&lastNotificationFingerprintByTab.get(tabId)===ownedCompletionEntry)
         lastNotificationFingerprintByTab.delete(tabId);
       const outcome={ok:false,retryable};finishFlight(outcome);sendResponse?.(outcome);
     });

@@ -51,14 +51,14 @@ function completionCheckpointNotificationStart(tabId,binding,view) {
     // the worker. An earlier stream error may legitimately precede its final.
     if(prior&&(prior.completionKey!==binding.completionKey||prior.failed!==true||
         !Number.isInteger(prior.attempts)||prior.attempts<1||prior.attempts>=3||
-        prior.failedStatus&&!completionNotificationRetryEvidence(current,view)))return {value:{ok:false}};
+        !completionNotificationRetryEvidence(current,view)))return {value:{ok:false}};
     const attempts=(prior?.attempts||0)+1;
     return {record:{...current,notificationDelivery:{completionKey:binding.completionKey,attempts,failed:false,failedStatus:null}},
       value:{ok:true,attempts}};
   });
 }
 function completionCheckpointNotificationFailed(tabId,binding,view) {
-  if(binding.legacy)return Promise.resolve(true);
+  if(binding.legacy)return Promise.resolve(false);
   return completionCheckpointChange(tabId,current=>{
     const delivery=current?.notificationDelivery,status=view?.status;
     if(!completionNotificationRequestMatches(current,binding)||delivery?.completionKey!==binding.completionKey||
@@ -66,7 +66,7 @@ function completionCheckpointNotificationFailed(tabId,binding,view) {
     const failedStatus=['success','error'].includes(status?.kind)&&Number.isFinite(status.eventAt)&&
       typeof status.receipt?.epoch==='string'&&Number.isSafeInteger(status.receipt?.order)&&status.receipt.order>0?
       {kind:status.kind,eventAt:status.eventAt,receipt:status.receipt}:null;
-    return {record:{...current,notificationDelivery:{...delivery,failed:true,failedStatus}},value:delivery.attempts<3};
+    return {record:{...current,notificationDelivery:{...delivery,failed:true,failedStatus}},value:Boolean(failedStatus)&&delivery.attempts<3};
   });
 }
 function completionCheckpointIntent(tabId,intent){

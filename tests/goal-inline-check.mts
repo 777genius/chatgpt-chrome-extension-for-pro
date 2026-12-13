@@ -773,6 +773,12 @@ console.log('Lag-tolerant Goal confirmation: 30-minute original window, sparse s
  f.click(f.toggle());await tick();assert.equal(f.calls.at(-1)!.action,'stop','the user can cancel a queued resume');f.instance.dispose();
 }
 
+{
+ const f=fixture();await tick();f.setRecord({...goal(chat,'handoff'),preHandoffPhase:'paused',resumeRequested:true});
+ await f.instance.refresh();assert.equal(f.toggle().getAttribute('aria-checked'),'true');
+ f.click(f.toggle());await tick();assert.equal(f.calls.at(-1)!.action,'stop','queued Resume can be cancelled during paused handoff');f.instance.dispose();
+}
+
 // A burst of storage notices must not replace every slow read before it can
 // hydrate the saved Goal. Coalesce observations, then fetch one fresh snapshot.
 {

@@ -32,7 +32,7 @@ function boot({failStatus=false,moved=false,legacy=false,fastAudioTimeout=false,
   const context=createContext({chrome,URL,setTimeout:(fn:()=>void,delay:number)=>setTimeout(fn,fastAudioTimeout&&delay===5000?0:delay),clearTimeout,console:{log(){},warn(){},error(){}}});
   context.importScripts=(file:string)=>runInContext(readFileSync('extension/'+file,'utf8'),context);
   runInContext(readFileSync('extension/service-worker.js','utf8'),context);
-  return {events,context,storage,tab,notices,cleared,delivery,get sounds(){return sounds;},get noticeAttempts(){return noticeAttempts;},get focuses(){return focuses;},
+  return {events,context,storage,tab,native,notices,cleared,delivery,get sounds(){return sounds;},get noticeAttempts(){return noticeAttempts;},get focuses(){return focuses;},
     send(message:any){return new Promise<any>(resolve=>{events.message(message,{frameId:0,tab:{...tab}},resolve);});}};
 }
 const completion={type:'CHATGPT_RESPONSE_COMPLETE',url,attemptId:'111',completionStartedAt:111,
@@ -128,7 +128,7 @@ for(const failed of ['sound','notice','receipt']) {
 {
   const h=boot();bindCompletion(h);h.delivery.unknownSoundAck=true;h.delivery.failNotice=true;
   assert.deepEqual({...await h.send(completion)},{ok:false,retryable:false},'unknown audio delivery cannot authorize a repeat');
-  await h.send(completion);assert.equal(h.sounds,1);assert.equal(h.noticeAttempts,1,'unknown output stays fenced');
+  assert.deepEqual({...await h.send(completion)},{ok:false,retryable:false},'settled duplicates preserve the original failed outcome');assert.equal(h.sounds,1);assert.equal(h.noticeAttempts,1,'unknown output stays fenced');
   assert.equal((await h.send({type:'CHATGPT_COMPLETION_CHECKPOINT',action:'restore',url})).ok,false,'unknown audio never creates a positive failure witness');
   const replacement=boot({savedStorage:h.storage});
   assert.equal((await replacement.send({type:'CHATGPT_COMPLETION_CHECKPOINT',action:'restore',url})).ok,false,'a new worker cannot reopen an unknown output');
@@ -149,6 +149,33 @@ for(const failed of ['sound','notice','receipt']) {
   const result=await h.send({type:'CHATGPT_RESPONSE_COMPLETE',url,attemptId:'111',completionStartedAt:111,completionKey:'bound-final',response:'Done',sessionTitle:'Chat'});
   assert.equal(result.ok,true);assert.equal(h.notices.length,1);assert.equal(h.sounds,1,'storage failure still emits sound and notification once');
   assert.equal(h.storage['chatgpt-status:'+url],undefined,'fallback does not invent durable status');
+}
+{
+  const h=boot({failStatus:true});bindCompletion(h);h.delivery.failSound=true;h.delivery.failNotice=true;
+  assert.deepEqual({...await h.send(completion)},{ok:false,retryable:false},'an unbound fallback cannot authorize another delivery');
+  assert.equal(h.storage['chatgpt-completion-checkpoint:7'].notificationDelivery.failedStatus,null);
+  assert.deepEqual({...await h.send(completion)},{ok:false,retryable:false});
+  assert.equal(h.sounds,1);assert.equal(h.noticeAttempts,1);
+}
+{
+  const h=boot();bindCompletion(h);
+  const receipt=runInContext('statusReceipt()',h.context);
+  h.storage['chatgpt-status:'+url].status={kind:'loading',eventAt:Date.now()+60000,receipt:{...receipt,order:receipt.order+1000}};
+  const result=await h.send(completion);
+  assert.equal(result.ok,false);assert.equal(result.retryable,false);assert.equal(result.stale,true);
+  assert.equal(h.sounds,0);assert.equal(h.noticeAttempts,0);
+  assert.deepEqual({...await h.send(completion)},{...result});
+}
+{
+  const h=boot();bindCompletion(h);
+  Object.assign(h.native,{goalResponse:'TASK_WAIT\n5',goalRawExact:false,goalMarkerPending:false});
+  h.storage['chatgpt-goal:'+url]={schema:1,id:'paused-goal',url,phase:'paused',goal:'Synthetic goal',rules:'',
+    continuations:0,maxContinuations:2,deadlineAt:Date.now()+60000,expectedPromptKey:'prompt',operation:null};
+  const answer={...completion,response:'TASK_WAIT 5',goalNativeVerified:true,goalNativeUserId:'user',goalNativeResponse:'TASK_WAIT\n5'};
+  assert.equal((await h.send(answer)).ok,true);
+  const goal=h.storage['chatgpt-goal:'+url];
+  assert.equal(goal.lastCompletionKey,'prompt|answer','literal newline is not a wait marker');
+  assert.equal(goal.taskWait,null);assert.equal(goal.phase,'paused');assert.equal(goal.pendingCompletion.key,'prompt|answer');
 }
 {
   const h=boot({moved:true});

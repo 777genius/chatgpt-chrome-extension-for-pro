@@ -607,7 +607,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       // A click after a failed read retries that read only. Unknown state is
       // never permission to arm, disarm or stop an existing Goal.
       if(!loaded){void refresh();return;}
-      void act(pausedGoal()?'resume':(active()&&!record.stopRequested)||record?.resumeRequested?'stop':armed()?'disarm':resumableStopped()||resumableUnknown()?'resume':'arm');
+      void act(record?.resumeRequested?'stop':pausedGoal()?'resume':active()&&!record.stopRequested?'stop':armed()?'disarm':resumableStopped()||resumableUnknown()?'resume':'arm');
     });
     listen(details,'click',()=>{if(syncRoute()||!loaded)void refresh();show(!open);});
     listen(close,'click',()=>show(false));

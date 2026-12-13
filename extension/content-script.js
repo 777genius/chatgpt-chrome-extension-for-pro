@@ -2138,6 +2138,7 @@
                 attempt.goalNativeVerified=nativeFinal;
                 attempt.goalNativeUserId=nativeFinal&&typeof native.userId==='string'?native.userId:'';
                 attempt.goalNativeMarkerPending=nativeFinal&&native.goalMarkerPending===true;
+                attempt.goalNativeResponse=nativeFinal&&typeof native.goalResponse==='string'?native.goalResponse:null;
                 void audit('completion.confirmed',{promptKey:attempt.promptKey,assistantKey:latest.assistantKey,startedAt:attempt.startedAt,proof:native?.ok?'native-final':'completed-transport'});
                 sendCompletion(latest,attempt);
                 finish(text);
@@ -2246,6 +2247,7 @@
       sessionTitle: document.title,
       response: snapshot.response,
       goalPromptKey:snapshot.promptKey,goalNativeVerified:attempt.goalNativeVerified===true,
+      goalNativeResponse:attempt.goalNativeResponse??null,
       goalRawExact:snapshot.goalMarkerExact===true,goalNativeMarkerPending:attempt.goalNativeMarkerPending===true,goalNativeUserId:attempt.goalNativeUserId||'',
       fingerprint,
       completionKey: snapshot.assistantKey

@@ -9,9 +9,10 @@ type V=Record<string,any>;
 function fixture() {
  const data:V={},sent:V[]=[],alarms:V[]=[];let clock=1000000,seq=0,native:V,checkpoint:V,receipt:V,ingress=true,unavailable=false,hung=false,delayedIntent=0,probeCount=0,appendOnProbe=0,grantOnProbe=false;
  const storage={get:async(keys:string|string[])=>structuredClone(Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(k=>[k,data[k]]))),set:async(values:V)=>Object.assign(data,structuredClone(values))};
+ let onClear:(()=>Promise<void>)|null=null;
  const chrome={storage:{local:storage},runtime:{getManifest:()=>({version:'fixture'})},
  tabs:{get:async(id:number)=>({id,url}),query:async()=>[{id:8,url,status:'complete'},{id:7,url,status:'complete'}],sendMessage:async(_id:number,m:V)=>{if(unavailable)throw Error('renderer unavailable');if(hung)return new Promise(()=>{});if(delayedIntent){await new Promise(resolve=>setTimeout(resolve,delayedIntent));await call('goalController.intent(input)',{input:{url,tabId:7,id:m.goalId,operationId:m.operationId,text:m.text,baselineKey:native.promptKey}});}sent.push(m);return {ok:true};}},
- scripting:{executeScript:async()=>{if(++probeCount===appendOnProbe)await call(grantOnProbe?"appendJournal({kind:'goal.send_intent',operationId:'unknown-grant',sourceUrl:'https://chatgpt.com/'},{id:99,url:'https://chatgpt.com/'})":"appendJournal({kind:'watcher.started',sourceUrl:'https://chatgpt.com/c/unrelated'},{id:99,url:'https://chatgpt.com/c/unrelated'})");return [{result:structuredClone(native)}];}},alarms:{create:async(name:string,options:V)=>alarms.push({name,...options}),clear:async()=>true}};
+ scripting:{executeScript:async()=>{if(++probeCount===appendOnProbe)await call(grantOnProbe?"appendJournal({kind:'goal.send_intent',operationId:'unknown-grant',sourceUrl:'https://chatgpt.com/'},{id:99,url:'https://chatgpt.com/'})":"appendJournal({kind:'watcher.started',sourceUrl:'https://chatgpt.com/c/unrelated'},{id:99,url:'https://chatgpt.com/c/unrelated'})");return [{result:structuredClone(native)}];}},alarms:{create:async(name:string,options:V)=>alarms.push({name,...options}),clear:async()=>{const hook=onClear;onClear=null;if(hook)await hook();return true;}}};
  const context=createContext({chrome,URL,console,TextEncoder,Uint8Array,setTimeout,clearTimeout,crypto:{subtle:webcrypto.subtle,randomUUID:()=>`wait-${++seq}`},Date:class extends Date{static now(){return clock;}},
  ensureGoalCoordinatorRecovery:async()=>{},goalRecoveryProof:()=>()=>ingress,journalIngressSnapshot:()=>({}),goalRequestObservations:new Map(),
  latestRequestReceipt:async()=>receipt,completionCheckpointRead:async()=>checkpoint,inspectCompletedTurn:()=>{}});
@@ -30,7 +31,7 @@ function fixture() {
   checkpoint={requestId:'r',startedAt:clock,requestSequence:row.sequence,promptKey:native.promptKey,nativeUserId:'u'};receipt={requestId:'r',startedAt:clock,url,submittedUserId:'u'};sent.length=0;
  };
  const complete=()=>call('goalController.completion(input)',{input:{url,tabId:7,completionKey:native.promptKey+'|a',promptKey:native.promptKey,response:native.goalResponse,nativeVerified:true,userId:native.userId,rawExact:false}});
- return {data,sent,alarms,call,setup,complete,restart:()=>call('goalController=withTaskWaitCompletion(ChatGPTGoalStore.create({storage:chrome.storage.local,tabs:chrome.tabs,appendJournal}));'),clock:(v:number)=>clock=v,native:(v:V)=>Object.assign(native,v),checkpoint:()=>checkpoint,ingress:(v:boolean)=>ingress=v,grantBetweenProbes:()=>{grantOnProbe=true;appendOnProbe=probeCount+2;},unrelatedBetweenProbes:()=>appendOnProbe=probeCount+2,delayedIntent:(v:number)=>delayedIntent=v,receipt:(v:V|null)=>receipt=v as V,hung:(v:boolean)=>hung=v,unavailable:(v:boolean)=>unavailable=v};
+ return {data,sent,alarms,call,setup,complete,onAlarmClear:(hook:()=>Promise<void>)=>{onClear=hook;},restart:()=>call('goalController=withTaskWaitCompletion(ChatGPTGoalStore.create({storage:chrome.storage.local,tabs:chrome.tabs,appendJournal}));'),clock:(v:number)=>clock=v,native:(v:V)=>Object.assign(native,v),checkpoint:()=>checkpoint,ingress:(v:boolean)=>ingress=v,grantBetweenProbes:()=>{grantOnProbe=true;appendOnProbe=probeCount+2;},unrelatedBetweenProbes:()=>appendOnProbe=probeCount+2,delayedIntent:(v:number)=>delayedIntent=v,receipt:(v:V|null)=>receipt=v as V,hung:(v:boolean)=>hung=v,unavailable:(v:boolean)=>unavailable=v};
 }
 const f=fixture();await f.setup();
 for(const text of ['TASK_WAIT 5.5','TASK_WAIT 5,5','TASK_WAIT 5/2','TASK_WAIT 01','TASK_WAIT -1','XTASK_WAIT 2','TASK_WAIT 2e3','TASK_WAIT 1441'])assert.equal(f.call('ChatGPTGoalPolicy.taskWaitMinutes(text)',{text}),null,text);
@@ -49,6 +50,10 @@ assert.equal((await f.call('goalController.authorize(input)',{input})).ok,true);
 assert.equal((await f.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId},{id:7,url})",{input,url})).ok,true);
 await assert.rejects(f.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId},{id:7,url})",{input,url}));
 assert.equal(f.data[key].continuations,0);
+const duringScan=fixture();await duringScan.setup();
+duringScan.onAlarmClear(async()=>{assert.equal((await duringScan.complete()).ok,true);});
+await duringScan.call('pumpTaskWaits()');
+assert.equal(duringScan.alarms.at(-1)?.when,duringScan.data[key].taskWait.dueAt,'a wait committed during a scan receives its own due-time alarm');
 const missing=fixture();await missing.setup();delete missing.checkpoint().requestSequence;assert.equal((await missing.complete()).pendingWait,true);assert.equal(missing.sent.length,0);assert.equal(missing.data[key].taskWait,undefined);
 const exhausted=fixture();await exhausted.setup();exhausted.data[key].continuations=exhausted.data[key].maxContinuations;
 delete exhausted.checkpoint().requestSequence;

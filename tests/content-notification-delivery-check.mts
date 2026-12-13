@@ -5,12 +5,12 @@ const source=readFileSync('extension/content-script.js','utf8');
 const code=source.slice(source.indexOf('  function sendCompletion('),source.indexOf('  // Late first-turn allocation'));
 async function fixture(replies:any[],stale=false){
  const snapshot={promptKey:'prompt',assistantKey:'answer',response:'Completed fixture'};
- const attempt={id:'attempt',token:1,path:'/c/test',requestId:'request',startedAt:10};
+ const attempt={id:'attempt',token:1,path:'/c/test',requestId:'request',startedAt:10,goalNativeVerified:true,goalNativeResponse:'TASK_WAIT\n5'};
  let calls=0;const timers:Array<()=>void>=[];
  const world=createContext({completionDelivery:null,lastSentFingerprint:'',completionAttempt:attempt,watchToken:1,
  __chatgptNotifierAttemptId:'attempt',__chatgptNotifierRequestId:'request',runtimeAvailable:()=>true,
  location:{pathname:'/c/test',href:'https://chatgpt.com/c/test'},document:{title:'Fixture'},isGenerating:()=>false,currentErrors:()=>[],latestPromptSnapshot:()=>snapshot,
- audit:async()=>{},consumeDuration:()=>123,runtimeMessage:async()=>{calls++;return replies.shift();},
+ audit:async()=>{},consumeDuration:()=>123,runtimeMessage:async(payload:any)=>{calls++;assert.equal(payload.goalNativeResponse,'TASK_WAIT\n5');return replies.shift();},
  setTimeout:(fn:()=>void)=>{timers.push(fn);return timers.length;},clearTimeout:()=>{},deferredTaskObserver:null,renameHandoff:async()=>{}});
  runInContext(code,world);world.snapshot=snapshot;world.attempt=attempt;
  runInContext('sendCompletion(snapshot,attempt);sendCompletion(snapshot,attempt)',world);
