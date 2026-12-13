@@ -11,6 +11,27 @@ Object.assign(rows[1],{__reactFiber$test:{memoizedProps:{entries},return:null}})
 const g=globalThis as any,old={document:g.document,location:g.location};
 g.document=document;g.location={origin:'https://chatgpt.com',pathname:'/c/probe-recovery'};
 try{
+ const mountOwner=(depth:number,ownerEntries:unknown=entries)=>{
+  type Fiber={memoizedProps:Record<string,unknown>;return:Fiber|null};
+  let fiber:Fiber={memoizedProps:{entries:ownerEntries},return:null};
+  for(let i=0;i<depth;i++)fiber={memoizedProps:{},return:fiber};
+  (rows[1] as any).__reactFiber$test=fiber;
+ };
+ for(const depth of [20,43,63]) {
+  mountOwner(depth);
+  const deep=inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true);
+  assert.equal(deep.ok,true,'native entries owner at depth '+depth+' retains exact latest-row binding');
+  assert.equal(deep.userId,'user-1');assert.equal(deep.isLatest,true);assert.equal(deep.isReadOnly,false);
+ }
+ mountOwner(64);
+ assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true).reason,'native-turn-missing','owners outside the fixed 64-fiber bound remain refused');
+ for(const depth of [20,43]) {
+  mountOwner(depth,[{...entries[0],isMostRecentTurn:true}]);
+  assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true).reason,'native-turn-missing','a foreign latest row at depth '+depth+' cannot bind this mounted row');
+  mountOwner(depth,[{...entries[1],isMostRecentTurn:false}]);
+  assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true).reason,'native-turn-missing','a non-latest native entry remains refused at depth '+depth);
+ }
+ mountOwner(0);
  const n=inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true,null,100000);
  assert.deepEqual(n.recoveryTimeline.map((u:any)=>u.userId),['user-0','user-1']);
  assert.equal(n.userId,'user-0');assert.equal(n.isLatest,false);assert.equal(n.firstTurn,false,'history recovery does not falsify latest-only allocation evidence');

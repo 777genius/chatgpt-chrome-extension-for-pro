@@ -6,15 +6,16 @@ type Value=Record<string,any>;
 const url='https://chatgpt.com/c/captured-steering-fixture',path='/c/captured-steering-fixture',text='Finish the synthetic task';
 const goalKey='chatgpt-goal:'+url,composerKey='chatgpt-goal-composer:7',prefix='chatgpt-journal:event:';
 const worker=readFileSync('extension/service-worker.js','utf8');
-async function fixture(origin=2) {
+async function fixture(origin=2,split=false) {
  const rows=[1000,40000,100100,140100].map((at,i)=>({at,id:'10000000-0000-0000-0000-00000000000'+i,requestId:'manual-request-'+i}));
  let clock=rows[origin].at-100,route=url,probes=0,onProbe:((count:number)=>void|Promise<void>)|null=null,onCommit:(()=>void)|null=null;
  const {document,window}=parseHTML('<html><body><main data-app-shell-active-page="true"></main><button data-testid="stop-button"></button></body></html>');
  Object.defineProperty(window.HTMLElement.prototype,'getClientRects',{value:()=>[{width:10,height:10}],configurable:true});
  Object.defineProperty(window,'getComputedStyle',{value:(node:any)=>({display:node.style?.display||'block',visibility:node.style?.visibility||'visible'}),configurable:true});
  const users:Value[]=rows.map((row,i)=>({type:'user-message',messageId:row.id,serverMessageId:row.id,message:text,...(i>=2?{sentAtMs:null}:{})}));
- const entries:Value[]=rows.slice(0,3).map((row,i)=>({id:row.id,conversationId:'captured-steering-fixture',isReadOnly:false,isMostRecentTurn:i===2,
-  timestampTurns:[{role:'user',sentAtMs:row.at}],turn:{status:i===2?'in_progress':'complete',items:i===2?[users[2],users[3]]:
+ const latestIndex=split?3:2;
+ const entries:Value[]=rows.slice(0,latestIndex+1).map((row,i)=>({id:row.id,conversationId:'captured-steering-fixture',isReadOnly:false,isMostRecentTurn:i===latestIndex,
+  timestampTurns:split&&i>=2?[]:[{role:'user',sentAtMs:row.at}],turn:{status:i===latestIndex?'in_progress':'complete',items:!split&&i===2?[users[2],users[3]]:i===latestIndex?[users[i]]:
    [users[i],{type:'assistant-message',messageId:'older-answer-'+i,message:'Earlier completed answer',phase:'final_answer',completed:true}]}}));
  const article=(entry:Value)=>{
   const node=document.createElement('article');node.setAttribute('data-content-search-turn-key',entry.id);
@@ -59,11 +60,25 @@ async function fixture(origin=2) {
  return {data,rows,users,entries,document,current,context,store,dispatched,receipts,events,origin,journalReads:()=>journalReads,
   bind:()=>context.bindNativeComposerGoal(7,url,arm.record.id),observe:()=>context.reconcileWaitingGoalAnswer(7,url),
   route:(value:string)=>{route=value;},onProbe:(fn:typeof onProbe)=>{onProbe=fn;},onCommit:(fn:()=>void)=>{onCommit=fn;},
-  final:()=>{entries[2].turn.status='complete';entries[2].turn.items.push({type:'assistant-message',messageId:'current-final',message:'More authorized work remains',phase:'final_answer',completed:true});
-   current.insertAdjacentHTML('beforeend','<div data-chatgpt-search-unit-key="'+entries[2].id+':2:assistant" data-chatgpt-search-message-ids="current-final"><div class="markdown">More authorized work remains</div></div>');document.querySelector('[data-testid="stop-button"]')?.remove();}};
+  final:()=>{const latest=entries.at(-1)!,index=latest.turn.items.length;latest.turn.status='complete';latest.turn.items.push({type:'assistant-message',messageId:'current-final',message:'More authorized work remains',phase:'final_answer',completed:true});
+   current.insertAdjacentHTML('beforeend','<div data-chatgpt-search-unit-key="'+latest.id+':'+index+':assistant" data-chatgpt-search-message-ids="current-final"><div class="markdown">More authorized work remains</div></div>');document.querySelector('[data-testid="stop-button"]')?.remove();}};
 }
-for(const origin of [1,2]) {
- const f=await fixture(origin),pending=structuredClone(f.data[composerKey]),result=await f.bind(),goal=f.data[goalKey];
+for(const [origin,virtualized,split,nullOriginal] of [[1,false,false,false],[2,false,false,false],[1,true,false,false],
+ [1,true,false,true],[1,true,true,false],[2,true,true,false]] as const) {
+ const f=await fixture(origin,split),pending=structuredClone(f.data[composerKey]);
+ if(nullOriginal){f.users[origin].sentAtMs=null;f.entries[origin].timestampTurns=[];}
+ if(virtualized) {
+  for(const row of Array.from(f.document.querySelectorAll('article')).slice(origin,-1))row.remove();
+  const selected=f.context.inspectCompletedTurn(url,true,null,null,null,null,false,{userId:f.rows[origin].id,userText:text});
+  assert.equal(selected.ok,true);assert.equal(selected.isLatest,false);assert.equal(selected.userVisibleText,null);
+  assert.equal(selected.userId,f.rows[origin].id);assert.equal(selected.userSentAtMs,origin===2||nullOriginal?null:f.rows[origin].at);
+  assert.equal(selected.promptKey,path+'|'+f.entries[origin].id+':0:user');
+  assert.equal(selected.identityTimeline.length,f.rows.length-origin);
+  assert.equal(selected.identityTimeline[0].nativeUserRequestIdentity,true);
+  for(const key of ['assistantKey','assistantId','assistantPhase','assistantCompleted','turnStatus','nativeTurnStatus','completionProof','goalResponse','goalRawExact','generating'])
+   assert.equal(Object.hasOwn(selected,key),false,'virtualized identity metadata never certifies an old answer: '+key);
+ }
+ const result=await f.bind(),goal=f.data[goalKey];
  assert.equal(result.ok,true);assert.equal(f.data[composerKey].phase,'bound','captured original and every nullable steering user bind together');
  assert.equal(f.journalReads(),2,'the legacy observation and fallback share their initial full journal snapshot');
  assert.equal(goal.phase,'waiting');assert.equal(goal.operation,null);assert.equal(f.dispatched.length,0,'an active response is never interrupted or resent');
@@ -71,10 +86,42 @@ for(const origin of [1,2]) {
  assert.equal(goal.deadlineAt,f.rows[origin].at+60*60000);assert.equal(goal.rules,'Retain the exact criteria');assert.equal(goal.maxContinuations,9);assert.equal(goal.continuations,0);
  assert.deepEqual(goal.supplements.map((s:Value)=>s.userId),f.rows.slice(origin+1).map(row=>row.id),'identical text remains separate ordered user identities');
  for(const supplement of goal.supplements){assert.equal(supplement.userSentAtMs,null);assert.equal(supplement.eventAt,supplement.startedAt,'null is never converted to an artificial zero clock');}
- assert.equal(goal.manualStart.userSentAtMs,origin===2?null:f.rows[origin].at);
+ assert.equal(goal.manualStart.userSentAtMs,origin===2||nullOriginal?null:f.rows[origin].at);
  await f.bind();assert.equal(f.dispatched.length,0);
  f.final();await f.observe();assert.equal(f.dispatched.length,1,'only the latest new final answer can authorize one continuation');
  await f.observe();await f.bind();assert.equal(f.dispatched.length,1,'duplicate recovery and final observation never repeat the dispatch');
+}
+for(const kind of ['missing-server-id','forged-server-id','missing-followup-server-id','duplicate-entry-id','most-recent','readonly','conversation',
+ 'mounted-hidden-row','duplicate-row','hidden-unit','hidden-extra-unit','malformed-alias-row','latest-unmounted','latest-duplicate',
+ 'missing-capture','extra-capture','native-race','Stop']) {
+ const f=await fixture(1,true),composer=f.data[composerKey],original=f.document.querySelectorAll('article')[1];
+ for(const row of Array.from(f.document.querySelectorAll('article')).slice(1,-1))row.remove();
+ if(kind==='missing-server-id')delete f.users[1].serverMessageId;
+ if(kind==='forged-server-id')f.users[1].serverMessageId='forged-historical-user';
+ if(kind==='missing-followup-server-id')delete f.users[2].serverMessageId;
+ if(kind==='duplicate-entry-id')f.entries[2].id=f.entries[1].id;
+ if(kind==='most-recent')f.entries[1].isMostRecentTurn=true;
+ if(kind==='readonly')f.entries[1].isReadOnly=true;
+ if(kind==='conversation')f.entries[1].conversationId='other-conversation';
+ if(['mounted-hidden-row','duplicate-row','hidden-unit','hidden-extra-unit','malformed-alias-row'].includes(kind)) {
+  f.current.before(original);
+  const unit=original.querySelector('[data-chatgpt-search-unit-key$=":user"]')!;
+  if(kind==='mounted-hidden-row')original.setAttribute('hidden','');
+  if(kind==='duplicate-row')f.current.before(original.cloneNode(true));
+  if(kind==='hidden-unit')unit.setAttribute('hidden','');
+  if(kind==='hidden-extra-unit'){const duplicate=unit.cloneNode(true) as any;duplicate.setAttribute('hidden','');original.append(duplicate);}
+  if(kind==='malformed-alias-row'){f.entries[1].id='historical-native-entry';unit.setAttribute('data-chatgpt-search-message-ids','wrong-user');}
+ }
+ if(kind==='latest-unmounted')f.current.remove();
+ if(kind==='latest-duplicate')f.current.before(f.current.cloneNode(true));
+ if(kind==='missing-capture')composer.sentFollowups.shift();
+ if(kind==='extra-capture')composer.sentFollowups.push({...composer.sentFollowups[0]});
+ if(kind==='native-race')f.onProbe(count=>{if(count===3)f.users[1].serverMessageId='changed-after-observation';});
+ if(kind==='Stop')f.onProbe(async count=>{if(count===3)await f.store.composerDisarm({tabId:7,armId:composer.id});});
+ await f.bind().catch(()=>null);
+ assert.equal(f.data[goalKey],undefined,kind+' refuses virtualized historical recovery');
+ assert.equal(f.dispatched.length,0,kind+' never sends');
+ if(kind!=='Stop')assert.equal(f.data[composerKey].phase,'intent',kind+' preserves the captured original and followups');
 }
 for(const kind of ['missing-original','original-id','original-text','missing-followup','extra-capture','reordered-captures','native-id','native-text','native-server-id','native-unit-id','duplicate-original-native',
  'hidden-unit','duplicate-unit','extra-native','journal-gap','journal-error','automatic-request','receipt-id','receipt-time','receipt-user','receipt-url','receipt-operation',
