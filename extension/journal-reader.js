@@ -55,5 +55,20 @@ globalThis.ChatGPTJournalReader = (() => {
     const {sequence,startedAt,journalFloor,journalPrunedCount}=value.meta;
     return {...value,meta:{sequence,startedAt,journalFloor,journalPrunedCount},scope:{chatId:id,relatedOperations:true}};
   }
-  return Object.freeze({snapshot,read,readAvailable,chatScope,matchesChat,operationsForChat,scopedSnapshot});
+  async function chatState(storage,value,id) {
+    if(chatScope('?chat='+encodeURIComponent(id))!==id)throw Error('Invalid chat diagnostics scope');
+    const url='https://chatgpt.com/c/'+id,goalKey='chatgpt-goal:'+url;
+    const tabs=Object.entries(value.meta?.tabs||{}).filter(([tabId,tab])=>/^\d+$/.test(tabId)&&matchesChat({url:tab?.url},id)).map(([tabId])=>Number(tabId));
+    const goal=(await storage.get(goalKey))[goalKey]??null,composers=[];
+    if(goal&&!matchesChat({url:goal.url},id))throw Error('Saved Goal scope does not match this chat');
+    for(let first=0;first<tabs.length;first+=25) {
+      const owners=tabs.slice(first,first+25),keys=owners.map(tabId=>'chatgpt-goal-composer:'+tabId),values=await batch(storage,keys);
+      for(const tabId of owners) {
+        const composer=values['chatgpt-goal-composer:'+tabId];
+        if(composer&&(matchesChat({url:composer.url},id)||composer.url==='https://chatgpt.com/'&&matchesChat({url:composer.binding?.url},id)))composers.push({tabId,record:composer});
+      }
+    }
+    return {ok:true,goal,composers};
+  }
+  return Object.freeze({snapshot,read,readAvailable,chatScope,matchesChat,operationsForChat,scopedSnapshot,chatState});
 })();

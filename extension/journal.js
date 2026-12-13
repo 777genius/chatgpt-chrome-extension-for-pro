@@ -3,6 +3,13 @@ let journal = null;
 let cursor = 0, generation = 0, loading = false;
 let chatId=null,scopeError=null,scopeOperations=new Set();
 try {chatId=ChatGPTJournalReader.chatScope(location.search);}catch(error){scopeError=error.message;}
+const exportSearch=location.search,exportParams=new URLSearchParams(exportSearch);
+// Ordinary log links remain manual; this entry can export only one chat.
+const backgroundDownload=!!chatId&&!scopeError&&exportParams.getAll('download').length===1&&exportParams.get('download')==='1';
+let exporting=false;
+let keepExportOpen=document.visibilityState!=='hidden';
+const preserveExportPage=()=>{if(document.visibilityState==='visible')keepExportOpen=true;};
+if(backgroundDownload)document.addEventListener('visibilitychange',preserveExportPage);
 const inScope=(entry,operations=scopeOperations)=>!chatId||ChatGPTJournalReader.matchesChat(entry,chatId)||operations.has(entry.operationId);
 if(chatId) {
   document.querySelector('h1').textContent='Журнал чата '+chatId;
@@ -90,13 +97,21 @@ async function refresh() {
 document.getElementById('refresh').addEventListener('click', refresh);
 document.getElementById('filter').addEventListener('input', () => { if(!journal){void refresh();return;} generation++;cursor=journal?.meta?.sequence||0;document.getElementById('events').replaceChildren();void loadMore(); });
 document.getElementById('more').addEventListener('click', loadMore);
-document.getElementById('export').addEventListener('click', async () => {
-  if(scopeError)return;
+async function exportJournal() {
+  if(scopeError||exporting)return;
+  exporting=true;
   const button=document.getElementById('export');button.disabled=true;
   try {
     const snapshot=await ChatGPTJournalReader.snapshot(chrome.storage.local),head=snapshot.meta?.sequence||0;
     const operations=chatId?await ChatGPTJournalReader.operationsForChat(chrome.storage.local,head,chatId):new Set();
-    const parts=[JSON.stringify({...ChatGPTJournalReader.scopedSnapshot(snapshot,chatId),storage:globalThis.ChatGPTStorage?.status()||null}).slice(0,-1)+',"events":['];
+    let goalState;
+    if(chatId) {
+      try {goalState=await ChatGPTJournalReader.chatState(chrome.storage.local,snapshot,chatId);}
+      catch(error){goalState={ok:false,error:String(error?.message||error)};}
+    }
+    let extensionVersion=null;try {extensionVersion=chrome.runtime?.getManifest?.()?.version||null;}catch{}
+    const parts=[JSON.stringify({...ChatGPTJournalReader.scopedSnapshot(snapshot,chatId),storage:globalThis.ChatGPTStorage?.status()||null,
+      extensionVersion,...(chatId?{goalState}:{})}).slice(0,-1)+',"events":['];
     const missing=[],damaged=[];let emitted=0;
     for(let first=1;first<=head;first+=25) {
       const entries=await ChatGPTJournalReader.readAvailable(chrome.storage.local,first,Math.min(head,first+24));
@@ -112,9 +127,18 @@ document.getElementById('export').addEventListener('click', async () => {
     const integrity={coverage:chatId?'scoped-events-with-global-journal-gap-check':'full-journal',complete:missing.length===0&&damaged.length===0,missingRanges:missing,damagedRecords:damaged};
     parts.push('],"integrity":',JSON.stringify(integrity),'}');
     const url=URL.createObjectURL(new Blob(parts,{type:'application/json;charset=utf-8'}));
-    const link=document.createElement('a');link.href=url;link.download=`chatgpt-journal-${chatId?chatId+'-':''}${new Date().toISOString().replace(/[:.]/g,'-')}.json`;link.click();setTimeout(()=>URL.revokeObjectURL(url),10000);
+    const link=document.createElement('a');link.href=url;link.download=`chatgpt-journal-${chatId?chatId+'-':''}${new Date().toISOString().replace(/[:.]/g,'-')}.json`;link.click();setTimeout(()=>{
+      URL.revokeObjectURL(url);
+      if(backgroundDownload)document.removeEventListener('visibilitychange',preserveExportPage);
+      // Close only this untouched, still-background helper. No working-chat
+      // tab ID is ever closed, and an inspected log stays open.
+      if(backgroundDownload&&!keepExportOpen&&location.search===exportSearch&&document.visibilityState==='hidden') {
+        try {window.close();}catch{}
+      }
+    },10000);
     document.getElementById('status').textContent=integrity.complete?`Экспорт подготовлен: ${emitted} событий.`:`⚠️ Экспорт неполный: сохранено ${emitted} событий; пропуски и повреждённые записи указаны в integrity.`;
   } catch(error) {document.getElementById('status').textContent=`Не удалось экспортировать журнал: ${error.message}`;}
-  finally {button.disabled=false;}
-});
-void refresh();
+  finally {exporting=false;button.disabled=false;}
+}
+document.getElementById('export').addEventListener('click',()=>void exportJournal());
+if(backgroundDownload)void exportJournal();else void refresh();

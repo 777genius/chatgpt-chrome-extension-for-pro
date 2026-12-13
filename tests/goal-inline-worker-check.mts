@@ -210,3 +210,27 @@ console.log('Goal inline worker: sender-tab ownership, route/frame/action fences
  assert.match(result.error,/earlier sent message/);assert.equal(calls.filter(c=>c.kind==='control').length,before,'a diagnostic refusal does not grant Resume');
  context.goalController.get=get;
 }
+
+// The Goal log button opens only this sender's filtered extension exporter.
+// No journal contents or Goal controller are exposed through runtime messaging.
+{
+ const url='https://chatgpt.com/c/11111111-2222-3333-4444-555555555555';
+ const exports:any[]=[];let live=url,failCreate=false,downloadListener:Listener|undefined;
+ const c=createContext({URL,chrome:{runtime:{id:'fixture-extension',getURL:(path:string)=>'chrome-extension://fixture-extension/'+path,
+  onMessage:{addListener:(fn:Listener)=>{downloadListener=fn;}}},tabs:{get:async()=>({id:7,url:live,windowId:3}),create:async(value:any)=>{
+   if(failCreate)throw Error('Synthetic exporter unavailable');exports.push(value);return {id:88,...value};
+  }}}});
+ runInContext(readFileSync('extension/goal-policy.js','utf8'),c);
+ const end=worker.indexOf("  if(message?.type==='CHATGPT_GOAL_DIAGNOSTICS')",first);
+ runInContext(worker.slice(first,end)+'\n});',c);
+ const sender={id:'fixture-extension',frameId:0,tab:{id:7,url}};
+ const download=(from:any=sender,requested=url)=>new Promise<any>(resolve=>downloadListener!({type:'CHATGPT_JOURNAL_DOWNLOAD',url:requested,tabId:99},from,resolve));
+ assert.equal((await download()).ok,true);assert.equal(exports.length,1);
+ assert.deepEqual(structuredClone(exports[0]),{url:'chrome-extension://fixture-extension/journal.html?chat=11111111-2222-3333-4444-555555555555&download=1',active:false,windowId:3});
+ for(const from of [{...sender,id:'external'}, {...sender,frameId:1}, {...sender,tab:null}, {...sender,tab:{id:7,url:'https://chatgpt.com/'}},
+  {...sender,tab:{id:7,url:'https://untrusted.invalid/c/11111111-2222-3333-4444-555555555555'}}])assert.equal((await download(from)).ok,false);
+ assert.equal((await download(sender,'https://chatgpt.com/c/other')).ok,false);
+ live='https://chatgpt.com/c/another';assert.equal((await download()).ok,false);
+ assert.equal(exports.length,1,'changed routes and forged senders never select an exporter');
+ live=url;failCreate=true;assert.match((await download()).error,/exporter unavailable/);assert.equal(exports.length,1);
+}

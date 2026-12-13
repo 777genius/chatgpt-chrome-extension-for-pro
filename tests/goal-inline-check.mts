@@ -6,7 +6,7 @@ import {parseHTML} from 'linkedom';
 type GoalRecord={stoppedReconciliation?:unknown;id:string;url:string;goal:string;rules:string;phase:string;reason?:string;resumeRequested?:boolean;continuations:number;maxContinuations:number;maxMinutes:number;deadlineAt:number;operation?:unknown;preHandoffPhase?:string;supplements?:{userText:string}[]};
 type Config={rules:string;maxContinuations:number;maxMinutes:number};
 type Composer={id:string;phase:'armed'|'intent'|'bound'|'disabled';url:string;config:Config;eventAt?:number;intent?:{text:string;baselineKey:string;eventAt:number};binding?:{url:string};requestCandidate?:{submission:{userText:string}};requestCandidateAmbiguous?:boolean};
-type Request={type:string;action:string;url:string;armId?:string;goalId?:string;text?:string;baselineKey?:string;eventAt?:number;rules?:string;maxContinuations?:number;maxMinutes?:number};
+type Request={type:string;action?:string;url:string;armId?:string;goalId?:string;text?:string;baselineKey?:string;eventAt?:number;rules?:string;maxContinuations?:number;maxMinutes?:number};
 type Result={ok:boolean;record?:GoalRecord|null;composer?:Composer|null;url?:string;tabId?:number;error?:string;pending?:boolean;refused?:boolean};
 type Instance={refresh:()=>Promise<void>;dispose:()=>void;manualIntent:(value:{text:string;baselineKey:string;eventAt:number})=>Promise<{ok:boolean}>};
 const chat='https://chatgpt.com/c/synthetic-goal-a',other='https://chatgpt.com/c/synthetic-goal-b';
@@ -935,7 +935,7 @@ for(const status of ['intent','reserved','clicked']) {
  assert.match(status.textContent!,/04:59 left/);
  const before=f.calls.length;await f.advance(299000);await f.instance.refresh();
  assert.match(status.textContent!,/Ready to continue/);assert.doesNotMatch(status.textContent!,/-\d/);
- assert.ok(f.calls.slice(before).every(call=>['get','composer-get'].includes(call.action)),'countdown cannot dispatch a message');
+ assert.ok(f.calls.slice(before).every(call=>['get','composer-get'].includes(call.action||'')),'countdown cannot dispatch a message');
  const form=f.document.querySelector('form')!;
  assert.ok(form.getAttribute('data-cggi-compact-composer'));
  const css=f.document.querySelector('style')!.textContent!;
@@ -1022,4 +1022,22 @@ for(const status of ['intent','reserved','clicked']) {
  assert.equal(f.document.querySelectorAll('[data-cggi-compact-surface]').length,1);
  const token=form.getAttribute('data-cggi-compact-surface');f.instance.dispose();assert.equal(form.getAttribute('data-cggi-compact-surface'),token);
  next.dispose();assert.equal(f.document.querySelectorAll('[data-cggi-compact-surface]').length,0);
+}
+
+// Diagnostics must remain usable while Goal is pending, without taking over
+// its busy state, reading the draft or performing a Goal action.
+{
+ const f=fixture(),saved=goal(),beforeGoal=structuredClone(saved);await tick();f.setRecord(saved);await f.instance.refresh();f.details().click();
+ const button=f.element('[data-goal-journal]');
+ const prepared=deferred<Result>();f.respond(value=>value.type==='CHATGPT_JOURNAL_DOWNLOAD'?prepared.promise:{ok:true,url:chat,record:saved});
+ const before=f.calls.length;button.click();await tick();assert.equal(f.calls.length,before,'page-created clicks cannot export private logs');
+ f.click(button);await tick();assert.equal(button.disabled,true);assert.equal(f.calls.at(-1)!.type,'CHATGPT_JOURNAL_DOWNLOAD');
+ assert.equal(f.calls.at(-1)!.url,chat);assert.equal(f.calls.at(-1)!.action,undefined);
+ f.click(button);await tick();assert.equal(f.calls.length,before+1,'a pending export cannot be started twice');
+ assert.equal(f.toggle().disabled,false,'diagnostics do not disable Goal controls');
+ prepared.resolve({ok:true});await tick();assert.equal(button.disabled,false);assert.match(f.element<HTMLElement>('[data-goal-journal-feedback]').textContent!,/background/);
+ assert.deepEqual(saved,beforeGoal);assert.equal(f.calls.filter(call=>call.action&&call.action!=='get').length,0);assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+{
+ const f=fixture('https://chatgpt.com/');await tick();f.details().click();assert.equal(f.element('[data-goal-journal]').disabled,true,'unsaved chats cannot export unrelated logs');f.instance.dispose();
 }

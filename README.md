@@ -6,7 +6,7 @@
 <img width="241" height="438" alt="image" src="https://github.com/user-attachments/assets/3c2c5c2a-9373-4ccf-973d-d5c9daa5b9b0" />
 <img width="351" height="429" alt="image" src="https://github.com/user-attachments/assets/2cbb5d54-ed51-4dbd-8a07-73521bf05262" />
 
-Version **1.8.205** · Chrome / Chromium **116+** · No build required
+Version **1.8.206** · Chrome / Chromium **116+** · No build required
 
 ## Features
 
@@ -55,6 +55,8 @@ For a Goal submitted as the first message of a new chat, explicit restoration ca
 Journal events and provisional Goal/retry rollback do not depend on optional extension-version metadata. If Chrome cannot supply it, the entry explicitly marks it unavailable; a successful version read is cached for that worker. Actual storage failures retain the original error and a bounded operation stage, keep automatic sends fenced, and never cause an uncertain journal transaction to be replayed.
 
 New Goal instructions request **only `GOAL_COMPLETE`**, without Markdown, quotes, explanations or a summary, after the whole objective is complete. While work is incomplete, the model is asked to do all available legitimate work without unusual bypasses. CI queues, runner allocation, running checks and deployment propagation are waiting states: the model must use normal waiting/event tools, keep the goal active, and continue when the result arrives, within the existing limits. `GOAL_BLOCKED` is reserved for a genuine need for user/owner intervention that waiting cannot resolve; the Goal stops with an error indicator. Quoted, negated, formatted, embedded or streaming markers do not count. A transient native terminal marker pauses the continuation decision until the exact final reply settles; it does not trigger another send or an early success alert. For replies already in flight under the previous protocol, a plain first-paragraph marker followed by the previously prescribed `Итог:` bullet summary remains accepted. **The marker is the model's declaration; the extension does not independently check CI, merge or GitHub state.** Goal messages and stop rules are stored locally and retained when a native handoff to a new chat is confirmed.
+
+**Download chat log** in Goal settings saves a local JSON file for that conversation, including its saved Goal state and extension version. The export runs in a background extension page, keeping the chat in view.
 
 **Message queue / Steer is not implemented.** It remains a separate proposal in the [development brief](docs/queue-and-goal.md). See the [Goal protocol and validation gates](docs/goal-protocol.md).
 

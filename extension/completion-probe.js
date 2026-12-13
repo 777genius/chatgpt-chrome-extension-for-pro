@@ -3,7 +3,7 @@
 // Serialized into MAIN. Metadata by default; an armed Goal may explicitly
 // request already-sent message text. Never reads drafts or invokes handlers.
 // The expected attempt is bound by the extension caller.
-function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPromptKey = null, sentAt = null, conversationBinding = null, sentText = null, scheduledRecovery = false) {
+function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPromptKey = null, sentAt = null, conversationBinding = null, sentText = null, scheduledRecovery = false, requestIdentity = null) {
   function plainGoalMarkerDOM(rendered,sourceMessageId='',marker='GOAL_COMPLETE') {
     if(!rendered||rendered.textContent!==marker)return false;
     const plain=node=>{
@@ -109,6 +109,16 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
   }
   if(!entry)return {ok:false,reason:'native-turn-missing'};
   let historicalUserIndex=null;
+  if(requestIdentity!==null) {
+    if(includeGoalText!==true||sentAt!==null||conversationBinding!==null||scheduledRecovery!==false||
+        typeof requestIdentity.userId!=='string'||!requestIdentity.userId||typeof requestIdentity.userText!=='string')
+      return {ok:false,reason:'request-identity-invalid'};
+    const matches=nativeEntries.flatMap(candidate=>usersFor(candidate).map((user,index)=>({candidate,user,index})))
+      .filter(item=>item.user.messageId===requestIdentity.userId);
+    if(matches.length!==1||matches[0].user.message!==requestIdentity.userText)return {ok:false,reason:'request-identity-ambiguous'};
+    entry=matches[0].candidate;historicalUserIndex=matches[0].index;element=rowFor(entry);
+    if(!element)return {ok:false,reason:'request-identity-row-missing'};
+  }
   const sendWindow=sentAt&&typeof sentAt==='object'&&Number.isFinite(sentAt.notBefore)&&Number.isFinite(sentAt.notAfter)&&
     sentAt.notAfter>=sentAt.notBefore&&typeof sentAt.userText==='string'?sentAt:null;
   if((Number.isFinite(sentAt)||sendWindow)&&includeGoalText===true) {
@@ -159,6 +169,26 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
       if(!complete)break;
     }
     if(complete)recoveryTimeline=timeline;
+  }
+  let identityTimeline=null;
+  if(requestIdentity!==null) {
+    const timeline=[],ids=new Set();let complete=true;
+    for(const candidate of nativeEntries.slice(nativeEntries.indexOf(entry))) {
+      const row=rowFor(candidate),items=usersFor(candidate),units=Array.from(row?.querySelectorAll('[data-chatgpt-search-unit-key$=":user"]')||[]).filter(visibleRow);
+      if(!row||candidate.isReadOnly!==false||candidate.conversationId!==entry.conversationId||units.length!==items.length){complete=false;break;}
+      for(let i=candidate===entry?historicalUserIndex:0;i<items.length;i++) {
+        const item=items[i],key=(rowKey(row)||candidate.id)+':'+candidate.turn.items.indexOf(item)+':user';
+        const messages=new Set((units[i]?.getAttribute('data-chatgpt-search-message-ids')||'').split(/\s+/).filter(Boolean));
+        const at=userTime(candidate,i),identity=item.serverMessageId===item.messageId;
+        if(typeof item.messageId!=='string'||!item.messageId||ids.has(item.messageId)||typeof item.message!=='string'||
+            item.message.length>10000||units[i]?.getAttribute('data-chatgpt-search-unit-key')!==key||messages.size!==1||!messages.has(item.messageId)||
+            at===null&&!identity){complete=false;break;}
+        ids.add(item.messageId);timeline.push({userId:item.messageId,userText:item.message,userSentAtMs:at,
+          promptKey:location.pathname+'|'+key,nativeUserRequestIdentity:identity});
+      }
+      if(!complete||timeline.length>101){complete=false;break;}
+    }
+    if(complete)identityTimeline=timeline;
   }
   const users=(entry.turn?.items||[]).filter(item=>item.type==='user-message');
   const user=historicalUserIndex===null?users.at(-1):users[historicalUserIndex];
@@ -389,6 +419,6 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
     turnStatus:inactiveFinalCandidate&&composerIdle&&nativeControllerIdle?'complete':entry.turn.status,
     completionProof:inactiveFinalCandidate&&composerIdle&&nativeControllerIdle?'native-inactive-final':null,
     assistantPhase:assistant?.phase,assistantCompleted:assistant?.completed===true,
-    generating,hasError,...(failedPromptKey?{composerIdle,absentPromptKey}:{}),...goalText};
+    generating,hasError,...(failedPromptKey?{composerIdle,absentPromptKey}:{}),...(requestIdentity!==null?{identityTimeline}:{}),...goalText};
 }
 if(typeof module!=='undefined')module.exports={inspectCompletedTurn};

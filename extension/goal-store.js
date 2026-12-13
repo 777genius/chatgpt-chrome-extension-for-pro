@@ -294,7 +294,7 @@
       });
     }
     async function composerBind({tabId,armId,url,requestId,startedAt,promptKey,userId,userText,userVisibleText,userSentAtMs,firstTurn,nativeVerified,recovery,
-        restoreArmed=false,userConfirmed=false,expectedComposer,requestUserIdProof=false,proofStillCurrent,sameChatRestore=false,expectedGoal,queuedResumeFence}) {
+        restoreArmed=false,userConfirmed=false,expectedComposer,requestUserIdProof=false,proofStillCurrent,sameChatRestore=false,expectedGoal,queuedResumeFence,capturedManualRecovery=false}) {
       requireTab(tabId);
       const target=requireUrl(url);
       return serialize(async()=>{
@@ -314,6 +314,16 @@
             request:candidate,phase:'intent'};
         }
         const intent=current?.intent;
+        const captured=current?.request?.submission;
+        if(capturedManualRecovery&&(userConfirmed||sameChatRestore||restoreArmed||requestUserIdProof||current?.phase!=='intent'||current.url!==target||
+            !intent?.baselineKey?.startsWith(new URL(target).pathname+'|')||JSON.stringify(current)!==JSON.stringify(expectedComposer)||
+            expectedGoal===undefined||typeof proofStillCurrent!=='function'||!proofCurrent(proofStillCurrent)||current.followupOverflow||
+            current.request?.url!==target||current.request.operationId||captured?.userId!==userId||captured?.userText!==userText||
+            current.request.submittedUserId&&current.request.submittedUserId!==userId||
+            recovery?.nativeVerified!==true||recovery.anchor||queuedResumeFence||!Array.isArray(current.sentFollowups)||!current.sentFollowups.length||
+            current.sentFollowups.length!==recovery.supplements?.length||
+            (userSentAtMs===null?recovery.originalNativeRequestIdentity!==true:!policy.nativeTimeMatches(userSentAtMs,startedAt))))
+          throw Error('История отправленных запросов Goal не подтверждена');
         if(sameChatRestore&&(userConfirmed!==true||current?.url!==target||!intent?.baselineKey?.startsWith(new URL(target).pathname+'|')||
             recovery?.nativeVerified!==true||restoreArmed||requestUserIdProof||JSON.stringify(current)!==JSON.stringify(expectedComposer)||
             expectedGoal===undefined||typeof proofStillCurrent!=='function'||!proofCurrent(proofStillCurrent)))
@@ -329,7 +339,7 @@
           recovery===undefined&&!restoreArmed&&typeof proofStillCurrent==='function'&&proofStillCurrent()===true;
         if(nativeVerified!==true||typeof requestId!=='string'||!requestId||typeof userId!=='string'||!userId||
             !Number.isFinite(startedAt)||startedAt<intent.eventAt||startedAt-intent.eventAt>10000||
-            (!identityProof&&(!Number.isFinite(userSentAtMs)||Math.abs(userSentAtMs-startedAt)>10000))||
+            (!identityProof&&!capturedManualRecovery&&(!Number.isFinite(userSentAtMs)||Math.abs(userSentAtMs-startedAt)>10000))||
             typeof userText!=='string'||!userText.trim()||userText.length>10000||
             !(policy.submittedTextMatches(intent.text,userText,userVisibleText,intent.linkTargets)||sameChatRestore&&
               policy.richGoalHistoryMatches(intent.text,userText,intent.linkTargets))||
@@ -342,15 +352,19 @@
             throw Error('История ручной цели не подтверждена');
           let previousAt=startedAt;
           const ids=new Set([userId]),requests=new Set([requestId]);
-          for(const item of recovery.supplements) {
+          for(const [index,item] of recovery.supplements.entries()) {
+            const witness=capturedManualRecovery?current.sentFollowups[index]:null;
+            if(capturedManualRecovery&&(!witness||!item||witness.url!==target||witness.userId!==item.userId||witness.userText!==item.userText||
+                witness.requestId!==item.requestId||witness.startedAt!==item.startedAt))throw Error('Дополнение Goal не связано с сохранённым запросом');
             if(!item||typeof item.userId!=='string'||!item.userId||ids.has(item.userId)||
                 typeof item.requestId!=='string'||!item.requestId||requests.has(item.requestId)||
-                !Number.isFinite(item.startedAt)||item.startedAt<=previousAt||!Number.isFinite(item.userSentAtMs)||
-                Math.abs(item.userSentAtMs-item.startedAt)>10000||typeof item.userText!=='string'||!item.userText.trim()||
+                !Number.isFinite(item.startedAt)||item.startedAt<=previousAt||
+                !(capturedManualRecovery&&item.userSentAtMs===null&&item.nativeUserRequestIdentity===true||
+                  Number.isFinite(item.userSentAtMs)&&Math.abs(item.userSentAtMs-item.startedAt)<=10000)||typeof item.userText!=='string'||!item.userText.trim()||
                 item.userText.length>10000||typeof item.promptKey!=='string'||!item.promptKey.startsWith(new URL(target).pathname+'|'))
               throw Error('Дополнения ручной цели не подтверждены в исходном порядке');
             ids.add(item.userId);requests.add(item.requestId);previousAt=item.startedAt;
-            supplements.push({...item,tabId,text:item.userText,eventAt:Math.min(item.startedAt,item.userSentAtMs)});
+            supplements.push({...item,tabId,text:item.userText,eventAt:Math.min(item.startedAt,item.userSentAtMs??item.startedAt)});
           }
         }
         const anchor=recovery?.anchor;
@@ -381,7 +395,7 @@
           JSON.stringify(value[name])===JSON.stringify(binding[name]):value[name]===binding[name]);
         const name=composerBindingKey(armId),prior=(await storage.get(name))[name];
         const previous=await read(target);
-        if(sameChatRestore&&JSON.stringify(previous?view(previous):null)!==JSON.stringify(expectedGoal))
+        if((sameChatRestore||capturedManualRecovery)&&JSON.stringify(previous?view(previous):null)!==JSON.stringify(expectedGoal))
           throw Error('Предыдущая цель изменилась во время восстановления');
         if(current.phase==='bound') {
           if(!sameBinding(current.binding)||!sameBinding(prior)||prior.tabId!==tabId||previous?.id!==armId||previous.goal!==userText)
@@ -400,13 +414,18 @@
           ...(recovery?{supplements}:{}),
           ...(sameChatRestore?{queuedResumeFence}:{}),
           handoffPending:false,handoffId:null,operation:null,manualStart:{...binding,tabId,sourceUrl:current.url}};
-        if((identityProof||sameChatRestore)&&!proofCurrent(proofStillCurrent))throw Error('Запрос изменился до записи Goal');
+        if((identityProof||sameChatRestore||capturedManualRecovery)&&!proofCurrent(proofStillCurrent))throw Error('Запрос изменился до записи Goal');
         await event('manual_started',next,tabId,{text:userText,intentText:intent.text,userVisibleText:binding.userVisibleText,rules:next.rules,
           maxContinuations:next.maxContinuations,maxMinutes:next.maxMinutes,deadlineAt:next.deadlineAt,
           requestId,startedAt,promptKey,userId,userSentAtMs,composerSourceUrl:current.url,
           ...(identityProof?{bindingProof:'request-user-id'}:{}),
           ...(recovery?{recoveredSupplements:supplements}: {})});
-        if((identityProof||sameChatRestore)&&!proofCurrent(proofStillCurrent))throw Error('Запрос изменился до сохранения Goal');
+        if(capturedManualRecovery) {
+          const currentComposer=await readComposer(tabId),currentGoal=await read(target);
+          if(JSON.stringify(currentComposer)!==JSON.stringify(expectedComposer)||JSON.stringify(currentGoal?view(currentGoal):null)!==JSON.stringify(expectedGoal))
+            throw Error('Goal изменился до сохранения истории');
+        }
+        if((identityProof||sameChatRestore||capturedManualRecovery)&&!proofCurrent(proofStillCurrent))throw Error('Запрос изменился до сохранения Goal');
         await storage.set({[key(target)]:next,[composerKey(tabId)]:record,[name]:{...binding,tabId}});
         return {ok:true,record,goal:view(next)};
       });

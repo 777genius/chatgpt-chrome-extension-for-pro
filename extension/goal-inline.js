@@ -12,7 +12,7 @@
     const ownerAttribute='data-chatgpt-goal-inline-owner';
     let ownsDOM=false;
     let disposed=false,route=null,epoch=0,sequence=0,record=null,composer=null,loaded=false,loading=false,ownTabId=null;
-    let busy=false,arming=null,pendingRefresh=false,error='',armFailure='',open=false,anchor=null,editor=null,layoutItem=null,hydrated=null;
+    let busy=false,journalBusy=false,arming=null,pendingRefresh=false,error='',armFailure='',open=false,anchor=null,editor=null,layoutItem=null,hydrated=null;
     const cleanups=[];
     let observer=null,binding=null,bindTimer=null,bindGeneration=0,failedBinding=null,readObservation=null;
     const ROOT_URL='https://chatgpt.com/';
@@ -156,6 +156,23 @@
       listen(button,'click',event=>{if(consent(event,button))void act(action);});
     }
     panel.append(actions);
+    const journalButton=node('button',{type:'button','data-goal-journal':'',title:'Download the activity log for this chat'},'Download chat log');
+    const journalFeedback=node('p',{role:'status','aria-live':'polite',class:'cggi-note','data-goal-journal-feedback':''});
+    journalFeedback.hidden=true;
+    statusCard.append(journalButton,journalFeedback);
+    listen(journalButton,'click',async event=>{
+      if(!consent(event,journalButton)||journalBusy||!policy.canonical(route))return;
+      const url=route,revision=epoch;
+      journalBusy=true;journalButton.disabled=true;journalFeedback.hidden=false;journalFeedback.textContent='Preparing chat log…';
+      try {
+        const result=await request({type:'CHATGPT_JOURNAL_DOWNLOAD',url});
+        if(!valid()||route!==url||epoch!==revision)return;
+        if(!result?.ok)throw Error(result?.error||'Could not prepare the chat log.');
+        journalFeedback.textContent='Preparing your file in the background. Check browser downloads.';
+      } catch(cause) {
+        if(valid()&&route===url&&epoch===revision)journalFeedback.textContent=String(cause?.message||cause);
+      } finally {journalBusy=false;if(valid())journalButton.disabled=!policy.canonical(route);}
+    });
     const style=node('style',{'data-chatgpt-goal-inline':'style'});
     style.textContent=`
 [data-cggi-compact-composer]{box-sizing:border-box;width:100%!important;max-width:100%!important;padding:0!important;margin:0!important;min-height:0!important}
@@ -198,6 +215,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       value.operation?.status==='reserved'?'Send paused':'Needs review';
     function render() {
       if(!valid())return;
+      journalButton.disabled=journalBusy||!policy.canonical(route);
       const goalText=record?.goal||savedObjective();
       banner.hidden=!goalText||record?.phase==='moved';
       bannerStatus.textContent='◎ '+(record?phaseLabel(record):'Goal pending');
@@ -316,6 +334,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       if(temporaryAllocation())return false;
       const allocation=binding&&binding.origin===ROOT_URL&&route===ROOT_URL&&!!policy.canonical(next)&&
         (!binding.allocated||binding.allocated===next);
+      journalFeedback.textContent='';journalFeedback.hidden=true;
       route=next;epoch++;sequence++;clearActionDiagnostics();
       readObservation?.cancel();
       if(allocation) {
