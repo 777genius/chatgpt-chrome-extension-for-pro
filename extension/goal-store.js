@@ -1324,7 +1324,7 @@
         if(queuedResumeFence&&(queuedResumeFence.requestId!==requestId||queuedResumeFence.startedAt!==startedAt||
             queuedResumeFence.userId!==userId||!Number.isSafeInteger(queuedResumeFence.requestSequence)||queuedResumeFence.requestSequence<1))return {ok:false};
         if((old.supplements||[]).some(item=>item.userId===userId||item.requestId===requestId))return {ok:false};
-        const supplement={...binding,text:pending.text,eventAt:pending.eventAt,baselineKey:pending.baselineKey};
+        const supplement={...binding,sourceUrl:target,text:pending.text,eventAt:pending.eventAt,baselineKey:pending.baselineKey};
         const remaining=pendingManuals(old).slice(1);
         const early=remaining.length?null:buffered(old,'manualEarlyCompletions','manualEarlyCompletion').find(item=>item.userId===userId&&item.promptKey===promptKey)||null;
         const fenced=!!old.operation||old.phase==='blocked',paused=old.phase==='paused'||old.pauseRequested;

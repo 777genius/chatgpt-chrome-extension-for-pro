@@ -55,7 +55,7 @@ globalThis.ChatGPTJournalReader = (() => {
     const {sequence,startedAt,journalFloor,journalPrunedCount}=value.meta;
     return {...value,meta:{sequence,startedAt,journalFloor,journalPrunedCount},scope:{chatId:id,relatedOperations:true}};
   }
-  async function chatState(storage,value,id,{sessionStorage=storage,sessionStorageArea='local-fallback',now=()=>Date.now(),observeClosedUnspentHandoff=null,readOpenTabIds=null}={}) {
+  async function chatState(storage,value,id,{sessionStorage=storage,sessionStorageArea='local-fallback',now=()=>Date.now(),observeClosedUnspentHandoff=null,readOpenTabIds=null,waitSuffix=false}={}) {
     if(chatScope('?chat='+encodeURIComponent(id))!==id)throw Error('Invalid chat diagnostics scope');
     const url='https://chatgpt.com/c/'+id,goalKey='chatgpt-goal:'+url;
     const tabs=Object.entries(value.meta?.tabs||{}).filter(([tabId,tab])=>/^\d+$/.test(tabId)&&matchesChat({url:tab?.url},id)).map(([tabId])=>Number(tabId));
@@ -78,6 +78,57 @@ globalThis.ChatGPTJournalReader = (() => {
       const receipts=(Array.isArray(saved)?saved:[]).filter(entry=>Number.isFinite(entry?.cachedAt)&&now()-entry.cachedAt<86400000);
       const pick=(entry,keys)=>Object.fromEntries(keys.filter(key=>typeof entry[key]==='string'||Number.isFinite(entry[key])).map(key=>[key,entry[key]]));
       const canonical=source=>{try {const parsed=new URL(source);return parsed.origin==='https://chatgpt.com'&&/^\/c\/[a-z0-9-]+\/?$/.test(parsed.pathname)?parsed.origin+parsed.pathname.replace(/\/$/,''):'';}catch{return '';}};
+      const suffixDeadline=Date.now()+30000;
+      let suffixMeta=proofMeta;
+      if(waitSuffix){let timer;try{suffixMeta=await Promise.race([storage.get(metaKey).then(saved=>saved[metaKey]),new Promise((_,reject)=>{timer=setTimeout(()=>reject({code:'WAIT_SUFFIX_TIMEOUT'}),Math.max(0,suffixDeadline-Date.now()));})]);}finally{clearTimeout(timer);}}
+      const suffix=async(checkpoint,tabId)=>{
+        const firstSequence=checkpoint?.requestSequence,head=suffixMeta?.sequence;
+        const out={status:'refused',code:'WAIT_SUFFIX_CHECKPOINT',firstSequence:Number.isSafeInteger(firstSequence)?firstSequence:null,head:Number.isSafeInteger(head)?head:null,
+          counts:{missing:0,corrupt:0,writeError:0,sameTabRequests:0,sameChatRequests:0,unknownSourceRequests:0},anchor:{matchesCP:false,manual:false},firstConflict:null,firstWriteError:null,unknownRootManualBindings:{foreignResolved:0,currentResolved:0,unresolved:0,conflicting:0}};
+        if(canonical(checkpoint?.url)!==url||!Number.isSafeInteger(firstSequence)||firstSequence<1||!Number.isSafeInteger(head)||head<firstSequence)return out;
+        if(head-firstSequence+1>4096)return {...out,code:'WAIT_SUFFIX_LIMIT'};
+        const category=source=>canonical(source)===url?'same':canonical(source)?'foreign':source===undefined||source===null||source===''?'missing':(()=>{try{return new URL(source).origin==='https://chatgpt.com'&&new URL(source).pathname==='/'?'root':'noncanonical';}catch{return 'noncanonical';}})();
+        const check=()=>{if(Date.now()>=suffixDeadline)throw {code:'WAIT_SUFFIX_TIMEOUT'};};
+        const boundedStorage={get:async keys=>{check();const values=await storage.get(keys);check();return values;}};
+        const unknownRoots=[];
+        const descriptor=(row,sequence,kind)=>({sequence,kind,ownerCategory:Number.isSafeInteger(row?.tabId)&&row.tabId>=0?(row.tabId===tabId?'same':'other'):'invalid',sourceCategory:category(row?.sourceUrl),observedCategory:category(row?.observedTabUrl),recordedCurrentRouteCategory:category(suffixMeta?.tabs?.[row?.tabId]?.url)});
+        const conflict=(row,sequence,kind)=>{out.firstConflict||=descriptor(row,sequence,kind);};
+        try {
+          for(let first=firstSequence;first<=head;first+=25) {
+            check();let timer;
+            const rows=await Promise.race([readAvailable(boundedStorage,first,Math.min(head,first+24)),new Promise((_,reject)=>{timer=setTimeout(()=>reject({code:'WAIT_SUFFIX_TIMEOUT'}),Math.max(0,suffixDeadline-Date.now()));})]).finally(()=>clearTimeout(timer));
+            for(const {expectedSequence:sequence,event:row} of rows) {
+              if(row===undefined){out.counts.missing++;conflict(null,sequence,'missing');continue;}
+              if(!row||row.sequence!==sequence){out.counts.corrupt++;conflict(null,sequence,'corrupt');continue;}
+              const source=canonical(row.sourceUrl),observed=canonical(row.observedTabUrl),kind=['request.started','goal.send_intent','send.authorized','send.dispatched'].includes(row.kind)?row.kind:'other';
+              if(row.previousWriteError){
+                out.counts.writeError++;conflict(row,sequence,kind);
+                if(!out.firstWriteError)out.firstWriteError={...descriptor(row,sequence,kind),
+                  previousWriteErrorCategory:/\bNoSW\b|no service worker/i.test(String(row.previousWriteError))?'NoSW':/\bIO\b|I\/O|leveldb|ENOSPC|disk is full/i.test(String(row.previousWriteError))?'IO':'other',
+                  previousWriteContextPresent:row.previousWriteContext!=null||Array.isArray(row.previousWriteContexts)&&row.previousWriteContexts.length>0,
+                  ...(['queued','read-meta','read-receipts','validate-event','commit-event','cleanup-retry','cleanup-goal'].includes(row.journalStage)?{journalStage:row.journalStage}:{})};
+              }
+              if(row.kind==='goal.manual_started'&&source&&typeof row.userId==='string'&&row.userId.trim()&&
+                  typeof row.promptKey==='string'&&row.promptKey.startsWith(new URL(source).pathname+'|')&&
+                  (row.bindingProof==='request-user-id'||Number.isFinite(row.userSentAtMs)&&Number.isFinite(row.startedAt)&&Math.abs(row.userSentAtMs-row.startedAt)<=10000))
+                for(const request of unknownRoots)if(Number.isSafeInteger(request.owner)&&request.owner>=0&&request.owner===row.tabId&&typeof request.requestId==='string'&&request.requestId&&request.requestId===row.requestId&&Number.isFinite(request.eventAt)&&request.eventAt===row.startedAt&&sequence>request.sequence)
+                  request.bindings.add(JSON.stringify([source,row.userId,row.promptKey]));
+              if(sequence===firstSequence) {
+                out.anchor.matchesCP=row.kind==='request.started'&&row.tabId===tabId&&row.requestId===checkpoint.requestId&&row.eventAt===checkpoint.startedAt&&(source===url||!source&&observed===url);
+                out.anchor.manual=row.operationId===null||row.operationId===undefined;
+                if(!out.anchor.matchesCP)conflict(row,sequence,kind);
+              } else if(row.kind==='request.started') {
+                const sameTab=row.tabId===tabId,sameChat=source===url||observed===url,unknown=!source&&!observed;
+                if(unknown&&(category(row.sourceUrl)==='root'||category(row.observedTabUrl)==='root'))unknownRoots.push({owner:row.tabId,requestId:row.requestId,eventAt:row.eventAt,sequence,bindings:new Set()});
+                if(sameTab)out.counts.sameTabRequests++;if(sameChat)out.counts.sameChatRequests++;if(unknown)out.counts.unknownSourceRequests++;
+                if(sameTab||sameChat||unknown)conflict(row,sequence,kind);
+              }
+            }
+          }
+          for(const request of unknownRoots){const bindings=[...request.bindings];if(bindings.length>1)out.unknownRootManualBindings.conflicting++;else if(!bindings.length)out.unknownRootManualBindings.unresolved++;else if(JSON.parse(bindings[0])[0]===url)out.unknownRootManualBindings.currentResolved++;else out.unknownRootManualBindings.foreignResolved++;}
+          return {...out,status:'observed',code:out.firstConflict?'WAIT_SUFFIX_CONFLICT':'WAIT_SUFFIX_CLEAR'};
+        }catch(error){return {...out,status:'unavailable',code:error?.code==='WAIT_SUFFIX_TIMEOUT'?error.code:'WAIT_SUFFIX_READ_UNAVAILABLE'};}
+      };
       const sourceCategory=source=>{
         if(source===undefined||source===null||source==='')return 'missing';
         try {const parsed=new URL(source);if(parsed.origin==='https://chatgpt.com'&&parsed.pathname==='/')return 'root';}catch{}
@@ -165,7 +216,7 @@ globalThis.ChatGPTJournalReader = (() => {
                 hits:joined?.indexHits||{retrySendClaims:0,retryPreparingByChat:0,requests:0,handoffSourceClaims:0,handoffNavigationClaims:0},
                 consumedOperationIndexed:typeof grant.operationId==='string'&&Object.hasOwn(proofMeta.retryConsumedOperations||{},grant.operationId)}};
           });
-          tabMetadata.push({tabId,completionCheckpoint,sessionReceipt,activeGrantCounts,unknownSourceBlockers,
+          tabMetadata.push({tabId,completionCheckpoint,sessionReceipt,activeGrantCounts,unknownSourceBlockers,...(waitSuffix?{waitSuffix:await suffix(checkpoint,tabId)}:{}),
             unknownSourceBlockersTruncated:unknownGrants.length>25});
         }
       }

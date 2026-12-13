@@ -1,6 +1,6 @@
 'use strict';
-// Read only the submitted user message, never headers, credentials or raw body
-// storage. An ambiguous/large/non-text request cannot witness Goal consent.
+// Read bounded submitted consent or identity metadata, never headers, credentials
+// or raw-body storage. Identity-only metadata cannot witness Goal consent.
 globalThis.ChatGPTGoalRequestProof=(()=>{
   function hasFileMetadata(body) {
     const pending=[body],fileKeys=new Set(['assetpointer','imageurl','imageurls','imageassetpointer','audiourl','audioassetpointer']);
@@ -16,7 +16,7 @@ globalThis.ChatGPTGoalRequestProof=(()=>{
     }
     return false;
   }
-  function read(details,maxText,rejectFiles=false) {
+  function decode(details) {
     const chunks=details?.requestBody?.raw;
     if(!Array.isArray(chunks)||!chunks.length||chunks.some(p=>!p?.bytes))return null;
     const size=chunks.reduce((n,p)=>n+p.bytes.byteLength,0);
@@ -24,12 +24,20 @@ globalThis.ChatGPTGoalRequestProof=(()=>{
     try {
       const bytes=new Uint8Array(size);let offset=0;
       for(const p of chunks){bytes.set(new Uint8Array(p.bytes),offset);offset+=p.bytes.byteLength;}
-      const body=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
-      if(body.action!=='next'||!Array.isArray(body.messages))return null;
-      const users=body.messages.filter(m=>m?.author?.role==='user');
-      if(users.length!==1)return null;
-      const user=users[0],parts=user.content?.parts;
-      if(!/^[a-z0-9-]{16,64}$/i.test(user.id||'')||user.content?.content_type!=='text'||
+      return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+    }catch{return null;}
+  }
+  function userFrom(body) {
+    if(body?.action!=='next'||!Array.isArray(body.messages))return null;
+    const users=body.messages.filter(m=>m?.author?.role==='user');
+    return users.length===1&&/^[a-z0-9-]{16,64}$/i.test(users[0].id||'')?users[0]:null;
+  }
+  function read(details,maxText,rejectFiles=false) {
+    try {
+      const body=decode(details),user=userFrom(body);
+      if(!user)return null;
+      const parts=user.content?.parts;
+      if(user.content?.content_type!=='text'||
           !Array.isArray(parts)||parts.length!==1||typeof parts[0]!=='string'||!parts[0].trim()||parts[0].length>maxText||
           rejectFiles&&hasFileMetadata(body))return null;
       return {userId:user.id,userText:parts[0]};
@@ -37,5 +45,7 @@ globalThis.ChatGPTGoalRequestProof=(()=>{
   }
   // Larger handoff text is observation of an existing automatic payload only;
   // it must never expand the manual Goal-consent parser's original limit.
-  return Object.freeze({read:details=>read(details,10000),readHandoff:details=>read(details,48000,true)});
+  return Object.freeze({read:details=>read(details,10000),readHandoff:details=>read(details,48000,true),
+    // Identity metadata is not text/file consent and cannot authorize a Goal.
+    readUserIdentity:details=>{const user=userFrom(decode(details));return user&&typeof user.id==='string'?{userId:user.id}:null;}});
 })();

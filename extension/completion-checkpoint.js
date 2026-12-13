@@ -9,7 +9,7 @@ function completionCheckpointChange(tabId,change){
   const prior=completionCheckpointWrites.get(tabId)||Promise.resolve();
   const next=prior.catch(()=>{}).then(async()=>{
     const key=completionCheckpointKey(tabId),record=(await chrome.storage.local.get(key))[key]||null;
-    const result=change(record);
+    const result=await change(record);
     if(result.record)await chrome.storage.local.set({[key]:result.record});
     return result.value;
   });
@@ -79,7 +79,9 @@ function completionCheckpointStart(tabId,request){
     const intent=current?.pendingIntent;
     const matches=intent&&intent.url===request.url&&request.startedAt>=intent.at&&request.startedAt-intent.at<=10000;
     const record={schema:1,state:'active',url:request.url,startedAt:request.startedAt,attemptId:String(request.startedAt),requestId:request.requestId||null,
-      baselineKey:matches?intent.baselineKey:null,promptKey:'',httpCompleted:false};
+      baselineKey:matches?intent.baselineKey:null,promptKey:'',httpCompleted:false,
+      ...(completionCheckpointUrl(request.requestSourceUrl)?{requestSourceUrl:completionCheckpointUrl(request.requestSourceUrl)}:{}),
+      ...(typeof request.submittedUserId==='string'&&/^[a-z0-9-]{16,64}$/i.test(request.submittedUserId)?{submittedUserId:request.submittedUserId}:{})};
     return {record,value:record};
   });
 }

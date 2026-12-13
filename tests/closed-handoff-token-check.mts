@@ -19,7 +19,7 @@ async function fixture() {
  },set:async(values:Value)=>{await beforeWrite?.(values);writes.push(structuredClone(values));Object.assign(data,structuredClone(values));}};
  let context:ReturnType<typeof createContext>;
  const boot=()=>{
-  context=createContext({URL,console,Date:class extends Date{static now(){return 100000;}},chrome:{runtime:{getManifest:()=>({version:'synthetic'})},storage:{local:storage},
+  context=createContext({URL,console:{...console,error(){},warn(){}},Date:class extends Date{static now(){return 100000;}},chrome:{runtime:{getManifest:()=>({version:'synthetic'})},storage:{local:storage},
    tabs:{query:async()=>{const snapshot=structuredClone(open);await afterQuery?.(++queries);return snapshot;}}}});
   runInContext(core,context);runInContext(writer,context);
  };
@@ -147,3 +147,110 @@ for(const committed of [false,true]) {
  assert.equal(f.data[metaKey].active[9].operationId,'known-source');assert.equal(f.data[metaKey].active[8].consumed,true);
 }
 console.log('Closed handoff token: atomic unused-capability revocation, authorization orderings, retained context, strict races and bounded maintenance passed.');
+
+// Error contexts belong to failed enqueues, not the later successful carrier.
+{
+ const f=await fixture(),a='https://chatgpt.com/c/failure-a',b='https://chatgpt.com/c/failure-b';
+ f.onWrite(values=>{if(Object.values(values).some(row=>row?.kind==='watcher.failed-write'))throw Error('Synthetic failed journal write');});
+ await Promise.allSettled([f.append('watcher.failed-write',{sourceUrl:a,operationId:'failed-a'},{id:90,url:a}),
+  f.append('watcher.failed-write',{sourceUrl:b,operationId:'failed-b'},{id:91,url:b})]);
+ f.onWrite(null);await f.append('watcher.carrier');const row=f.rows().find(row=>row.kind==='watcher.carrier')!;
+ assert.equal(row.previousWriteContexts.length,2);assert.deepEqual(row.previousWriteContexts.map((value:Value)=>value.routes),[[a],[b]]);
+ assert.ok(row.previousWriteContexts.every((value:Value)=>value.schema===1&&value.unknown===false));
+ await f.append('watcher.after-carrier');assert.equal(f.rows().find(row=>row.kind==='watcher.after-carrier')!.previousWriteContexts,undefined);
+}
+for(const kind of ['legacy','root','missing-observed','missing-goal','overflow','revoke-error']) {
+ const f=await fixture();
+ if(kind==='legacy')runInContext("journalFailure='Legacy unscoped failure'",f.context());
+ f.onWrite(()=>{throw Error('Synthetic scoped-write failure');});
+ if(kind==='revoke-error')await assert.rejects(()=>f.revoke());
+ else for(let i=0;i<(kind==='overflow'?17:1);i++)await assert.rejects(()=>f.append(kind==='missing-goal'?'goal.failed-write':'watcher.failed-write',
+  {sourceUrl:kind==='root'?'https://chatgpt.com/':other,operationId:'foreign-failed-'+i},kind==='missing-observed'?{id:90}:{id:90,url:other}));
+ f.onWrite(null);await f.append('watcher.carrier');const row=f.rows().find(row=>row.kind==='watcher.carrier')!;
+ assert.equal(row.previousWriteContexts.length,1);assert.equal(row.previousWriteContexts[0].unknown,true,kind+' cannot acquire scope from the carrier');
+}
+
+async function sourceFixture() {
+ const f=await fixture(),tabId=32,uid='captured-native-user-0001',url='https://chatgpt.com/c/canonical-source';
+ const request=await f.append('request.started',{sourceUrl:'https://chatgpt.com/',operationId:null,requestId:'source-request',eventAt:90000},{id:tabId,url:'https://chatgpt.com/'});
+ const key='chatgpt-completion-checkpoint:'+tabId;
+ const cp={schema:1,state:'active',url,requestSourceUrl:'https://chatgpt.com/',submittedUserId:uid,requestId:'source-request',startedAt:90000,
+  requestSequence:request.sequence,baselineKey:'',promptKey:'/c/canonical-source|'+uid,httpCompleted:false};
+ f.data[key]=cp;f.context().chrome.tabs.get=async()=>({id:tabId,url});
+ const input={tabId,url,expectedCheckpoint:structuredClone(cp),nextCheckpoint:{...cp,nativeUserId:uid,nativeUserSentAtMs:90003},submittedUserId:uid,proofStillCurrent:()=>true};
+ return {...f,key,input,stamp:()=>f.context().recordCanonicalRequestSource(input)};
+}
+{
+ const f=await sourceFixture(),before=structuredClone(f.data),result=await f.stamp(),event=f.rows().find(row=>row.kind==='request.source_bound')!;
+ assert.equal(result.ok,true);assert.equal(f.data[f.key].sourceBindingSequence,result.sequence);assert.equal(event.userId,f.input.submittedUserId);
+ assert.equal(event.requestSequence,f.input.expectedCheckpoint.requestSequence);assert.equal(event.sourceUrl,f.input.url);assert.equal(event.operationId,null);
+ assert.equal(event.proof,'captured-native-user');assert.equal(event.nativeUserSentAtMs,90003);
+ const writes=f.writes.length;await f.stamp();assert.equal(f.writes.length,writes,'exact CP/event replay does not append another source binding');
+ assert.deepEqual(f.data['chatgpt-handoff:'+owner],before['chatgpt-handoff:'+owner]);assert.deepEqual(f.data['chatgpt-goal:'+other],before['chatgpt-goal:'+other]);
+ assert.deepEqual(f.data[metaKey].active,before[metaKey].active,'typed source observation grants or consumes no send');
+ await assert.rejects(()=>f.append('request.source_bound'));
+}
+for(const kind of ['uid','time','request','cp','mutation','route','proof','ingress','provisional']) {
+ const f=await sourceFixture();
+ if(kind==='uid')f.input.submittedUserId='different-native-user';
+ if(kind==='time')f.input.nextCheckpoint.nativeUserSentAtMs+=10001;
+ if(kind==='request')f.data[prefix+String(f.input.expectedCheckpoint.requestSequence).padStart(12,'0')].requestId='different-request';
+ if(kind==='cp')f.data[f.key].httpCompleted=true;
+ if(kind==='mutation')f.input.nextCheckpoint.httpCompleted=true;
+ if(kind==='route')f.context().chrome.tabs.get=async()=>({id:32,url:other});
+ if(kind==='proof')f.input.proofStillCurrent=()=>false;
+ if(kind==='ingress')f.onRead((_keys,count)=>{if(count===2)f.context().recordJournalIngress({kind:'request.started'},{id:32,url:'https://chatgpt.com/'});});
+ if(kind==='provisional')f.data['chatgpt-goal-cas:provisional']=false;
+ const before=structuredClone(f.data);await assert.rejects(()=>f.stamp(),kind+' cannot create a typed native source binding');
+ assert.deepEqual(f.data,before);assert.equal(f.rows().some(row=>row.kind==='request.source_bound'),false);
+}
+{
+ const f=await sourceFixture();f.onWrite(values=>{Object.assign(f.data,structuredClone(values));throw Error('Synthetic source-binding ACK lost');});
+ await assert.rejects(()=>f.stamp());f.onWrite(null);f.boot();await f.stamp();
+ assert.equal(f.rows().filter(row=>row.kind==='request.source_bound').length,1,'atomic CP flag identifies a committed write after restart/ACK loss');
+}
+
+// Real coordinator/typed producers must agree with the atomic Goal fence.
+for(const lane of ['goal','typed','missing-binding'])for(const error of ['none','foreign','current','unknown','legacy']) {
+ const f=await fixture(),url='https://chatgpt.com/c/fence-current',foreign='https://chatgpt.com/c/fence-foreign',goalId='current-fence-goal';
+ const own=await f.append('request.started',{sourceUrl:url,operationId:null,requestId:'current-manual',eventAt:80000},{id:31,url});
+ const fence={requestId:'current-manual',startedAt:80000,requestSequence:own.sequence,userId:'current-native-user'};
+ const expected={id:goalId,url,phase:'waiting',operation:null,queuedResumeFence:fence};f.data['chatgpt-goal:'+url]=expected;
+ runInContext(readFileSync('extension/goal-policy.js','utf8'),f.context());
+ runInContext(readFileSync('extension/goal-store.js','utf8'),f.context());
+ const store=f.context().ChatGPTGoalStore.create({storage:f.storage,tabs:{},appendJournal:f.context().appendJournal,now:()=>100000,uuid:()=> 'foreign-binding-goal'});
+ if(lane!=='typed') {
+  await store.composerArm({tabId:32,url:'https://chatgpt.com/'});
+  await store.composerIntent({tabId:32,url:'https://chatgpt.com/',armId:'foreign-binding-goal',eventAt:100000,text:'Foreign objective',baselineKey:''});
+ }
+ const userId='foreign-native-user-0001',promptKey='/c/fence-foreign|'+userId;
+ const request=await f.append('request.started',{sourceUrl:'https://chatgpt.com/',operationId:null,requestId:'foreign-manual',eventAt:100001},{id:32,url:'https://chatgpt.com/'});
+ if(lane==='typed') {
+  const cp={schema:1,state:'active',url:foreign,requestSourceUrl:'https://chatgpt.com/',submittedUserId:userId,requestId:'foreign-manual',startedAt:100001,
+   requestSequence:request.sequence,baselineKey:'',promptKey};f.data['chatgpt-completion-checkpoint:32']=cp;
+  f.context().chrome.tabs.get=async()=>({id:32,url:foreign});
+  await f.context().recordCanonicalRequestSource({tabId:32,url:foreign,expectedCheckpoint:cp,nextCheckpoint:{...cp,nativeUserId:userId,nativeUserSentAtMs:100001},submittedUserId:userId,proofStillCurrent:()=>true});
+ } else {
+  await store.composerRequest({tabId:32,url:'https://chatgpt.com/',armId:'foreign-binding-goal',requestId:'foreign-manual',startedAt:100001,submission:{userId,userText:'Foreign objective'}});
+  await store.composerBind({tabId:32,armId:'foreign-binding-goal',url:foreign,requestId:'foreign-manual',startedAt:100001,promptKey,userId,userText:'Foreign objective',userSentAtMs:100001,firstTurn:true,nativeVerified:true});
+  if(lane==='missing-binding')delete f.data['chatgpt-goal-composer-binding:foreign-binding-goal'];
+ }
+ if(error!=='none') {
+  if(error==='legacy')runInContext("journalFailure='Legacy unscoped write failure'",f.context());
+  else {
+   const failedUrl=error==='foreign'?foreign:error==='current'?url:'https://chatgpt.com/',failedOwner=error==='current'?31:32;
+   f.onWrite(()=>{throw Error('Synthetic actual producer failure');});
+   await assert.rejects(()=>f.append('watcher.loss',{sourceUrl:failedUrl,operationId:'failed-watcher'},{id:failedOwner,url:failedUrl}));f.onWrite(null);
+  }
+  await f.append('watcher.carrier',{sourceUrl:url,operationId:null},{id:31,url});
+ }
+ const next={...expected,phase:'completed',queuedResumeFence:null};
+ const commit=()=>f.context().appendJournal({kind:'goal.answer_complete',sourceUrl:url,goalId,operationId:goalId},{id:31,url},{goalCAS:{url,expected,next,fence}});
+ if(lane!=='missing-binding'&&['none','foreign'].includes(error)){
+  const resolved=await f.context().ChatGPTGoalRecoveryJournal.foreignSuffixEvents({storage:f.storage,url,tabId:31,fence,meta:f.data[metaKey],goalId,operationId:goalId});
+  assert.ok(resolved.requestSequences.includes(request.sequence),lane+'/'+error+' must resolve the actual committed producer binding');
+  await assert.doesNotReject(commit,lane+'/'+error+' must pass the atomic writer fence');assert.equal(f.data['chatgpt-goal:'+url].phase,'completed');
+ }
+ else {await assert.rejects(commit);assert.equal(f.data['chatgpt-goal:'+url].phase,'waiting');}
+}
+console.log('Scoped future errors and native ROOT source binding: actual producers, atomic checkpoint/Goal CAS, strict legacy/current/unknown and race refusals passed.');

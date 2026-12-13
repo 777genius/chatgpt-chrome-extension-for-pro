@@ -3,7 +3,7 @@ import {readFileSync} from 'node:fs';
 import {createContext,runInContext} from 'node:vm';
 import {parseHTML} from 'linkedom';
 const id='11111111-1111-1111-1111-111111111111',other='22222222-2222-2222-2222-222222222222';
-async function fixture(search:string,automatic=false) {
+async function fixture(search:string,automatic=false,withProof:boolean|'bindings'=false) {
  const {document,window}=parseHTML(readFileSync('extension/journal.html','utf8'));
  const rows=[{sourceUrl:'https://chatgpt.com/c/'+other,text:'other private payload'},
   {sourceUrl:'https://chatgpt.com/c/'+id+'?model=pro',operationId:'op',text:'selected'},
@@ -17,6 +17,20 @@ async function fixture(search:string,automatic=false) {
   'chatgpt-goal-composer:8':{url:'https://chatgpt.com/c/'+other,intent:{text:'other private payload'}},
   'chatgpt-goal-composer:9':{url:'https://chatgpt.com/c/'+other,intent:{text:'other private payload'}}};
  rows.forEach(row=>data['chatgpt-journal:event:'+String(row.sequence).padStart(12,'0')]=row);
+ if(withProof) {
+  data['chatgpt-completion-checkpoint:7']={schema:1,state:'complete',url:'https://chatgpt.com/c/'+id,requestId:'anchor-request',startedAt:123,requestSequence:2,promptKey:'/c/'+id+'|native-user'};
+  data['chatgpt-completion-checkpoint:9']={url:'https://chatgpt.com/c/'+other,requestSequence:1};
+  data['chatgpt-journal:event:000000000002']={sequence:2,kind:'request.started',tabId:7,requestId:'anchor-request',eventAt:123,sourceUrl:'https://chatgpt.com/c/'+id,operationId:null,text:'private-anchor-text'};
+  data['chatgpt-journal:event:000000000003']={sequence:3,kind:'request.started',tabId:7,sourceUrl:'https://chatgpt.com/',previousWriteError:'private-write-error',payload:'private-request-body'};
+  delete data['chatgpt-journal:event:000000000004'];data['chatgpt-journal:event:000000000005']={sequence:99,payload:'private-corrupt-body'};
+ }
+ if(withProof==='bindings') {
+  const root=(sequence:number,owner:number)=>({sequence,kind:'request.started',tabId:owner,requestId:'private-request-'+owner,eventAt:1000+owner,sourceUrl:'https://chatgpt.com/'});
+  const manual=(sequence:number,owner:number,foreign=false)=>({sequence,kind:'goal.manual_started',tabId:owner,requestId:'private-request-'+owner,startedAt:1000+owner,sourceUrl:'https://chatgpt.com/c/'+(foreign?other:id),promptKey:'/c/'+(foreign?other:id)+'|private-prompt',userId:'private-user-'+owner,userSentAtMs:1000+owner});
+  const extra=[{...root(3,20),previousWriteError:'Error: NoSW private-error-text',previousWriteContext:{body:'private-write-context'},journalStage:'commit-event'},manual(4,20,true),root(5,21),{...manual(6,21),bindingProof:'request-user-id',userSentAtMs:null},root(7,22),{...manual(8,22,true),requestId:'wrong-request'},root(9,23),manual(10,23,true),manual(11,23),{...manual(12,22,true),userSentAtMs:999999}];
+  for(const row of extra)data['chatgpt-journal:event:'+String(row.sequence).padStart(12,'0')]=row;
+  data['chatgpt-journal:meta'].sequence=12;
+ }
  let downloads=0,blob:Blob|undefined,filename='',closed=0;
  const timers:(()=>void)[]=[];
  Object.defineProperty(document,'visibilityState',{value:'hidden',writable:true,configurable:true});
@@ -27,7 +41,7 @@ async function fixture(search:string,automatic=false) {
  const storage={get:async(keys:string|string[])=>{readKeys.push(...(Array.isArray(keys)?keys:[keys]));if(stateFailure&&typeof keys==='string'&&keys.startsWith('chatgpt-goal:'))throw Error('Synthetic saved-state read unavailable');
   return Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(k=>[k,structuredClone(data[k])]))}};
  const location={search};
- const context=createContext({document,window,URL:TestURL,URLSearchParams,location,Blob,setTimeout:(fn:()=>void)=>{timers.push(fn);return timers.length;},chrome:{runtime:{getManifest:()=>({version:'fixture-version'})},storage:{local:storage}}});
+ const context=createContext({document,window,URL:TestURL,URLSearchParams,location,Blob,clearTimeout:()=>{},setTimeout:(fn:()=>void)=>{timers.push(fn);return timers.length;},chrome:{runtime:{getManifest:()=>({version:'fixture-version'})},storage:{local:storage}}});
  for(const file of ['goal-recovery-journal.js','journal-reader.js','journal.js'])runInContext(readFileSync('extension/'+file,'utf8'),context);
  const settle=async()=>{for(let i=0;i<20;i++)await new Promise(r=>setImmediate(r));};
  await settle();assert.equal(downloads,automatic?1:0,'only the explicit filtered download entry exports automatically');
@@ -153,6 +167,15 @@ for(const search of ['?download=1','?chat=bad&download=1','?chat='+id+'&download
  assert.equal(bounded.proofMetadata.tabs[0].activeGrantCounts.unknownSource,31);
  assert.equal(bounded.proofMetadata.tabs[0].unknownSourceBlockers[1].kind,'unknown');
  assert.equal(writes,0,'additional evidence joins never repair grants or write storage');
+ data['chatgpt-journal:meta']={...meta,sequence:5000};const readsBefore=reads.length;
+ const limited=await reader.chatState(storage,{meta},id,{sessionStorage,now:()=>now,waitSuffix:true});
+ assert.equal(limited.proofMetadata.tabs[0].waitSuffix.code,'WAIT_SUFFIX_LIMIT');assert.ok(!reads.slice(readsBefore).flat().some(key=>key.startsWith('chatgpt-journal:event:')),'oversized suffix is refused without scanning');
+ data['chatgpt-journal:meta']={...meta,sequence:43};let suffixReads=0,suffixTimers=0;
+ const stalledStorage={get:async(keys:string|string[])=>{if((Array.isArray(keys)?keys:[keys]).some(key=>key.startsWith('chatgpt-journal:event:'))){suffixReads++;return new Promise(()=>{});}return storage.get(keys);}};
+ c.setTimeout=(run:()=>void)=>{suffixTimers++;if(suffixTimers===2)queueMicrotask(run);return suffixTimers;};c.clearTimeout=()=>{};
+ const stalled=await reader.chatState(stalledStorage,{meta},id,{sessionStorage,waitSuffix:true});
+ assert.equal(stalled.ok,true);assert.equal(stalled.proofMetadata.tabs[0].waitSuffix.code,'WAIT_SUFFIX_TIMEOUT');assert.equal(suffixReads,1,'time budget prevents another pending read batch');
+ c.setTimeout=setTimeout;c.clearTimeout=clearTimeout;
  const serialized=JSON.stringify(result.proofMetadata);
  for(const secret of ['checkpoint-secret','draft-secret','receipt-secret','submission-secret','foreign-latest-secret','foreign-request-secret',foreign,'grant-secret','older-matching','local-only'])assert.ok(!serialized.includes(secret),secret+' cannot leak into metadata');
  assert.ok(!reads.flat().some(key=>key.endsWith(':8')),'foreign tab keys are not read');assert.equal(writes,0);
@@ -176,4 +199,34 @@ for(const search of ['?download=1','?chat=bad&download=1','?chat='+id+'&download
 }
 for(const query of ['?chat='+id+'&download=1&state=1&state=1','?chat='+id+'&download=1&state=bad','?chat='+id+'&state=1','?download=1&state=1']) {
  const invalid=await fixture(query);assert.equal(invalid.downloads(),0);assert.equal(await invalid.export(),null,'ambiguous or unscoped state links must not fall back to full history');
+}
+
+// Optional proof diagnostics read only the bounded current-checkpoint suffix.
+{
+ const proof=await fixture('?chat='+id+'&download=1&state=1&proof=1',true,true),log=await proof.result();
+ const suffix=log.goalState.proofMetadata.tabs[0].waitSuffix;
+ assert.equal(suffix.status,'observed');assert.equal(suffix.code,'WAIT_SUFFIX_CONFLICT');assert.equal(suffix.firstSequence,2);assert.equal(suffix.head,5);
+ assert.deepEqual(suffix.counts,{missing:1,corrupt:1,writeError:1,sameTabRequests:1,sameChatRequests:0,unknownSourceRequests:1});
+ assert.deepEqual(suffix.anchor,{matchesCP:true,manual:true});
+ assert.deepEqual(suffix.firstConflict,{sequence:3,kind:'request.started',ownerCategory:'same',sourceCategory:'root',observedCategory:'missing',recordedCurrentRouteCategory:'same'});
+ assert.equal(log.goalState.proofMetadata.tabs[1].waitSuffix.code,'WAIT_SUFFIX_CHECKPOINT');
+ assert.ok(proof.readKeys.filter(key=>key.startsWith('chatgpt-journal:event:')).every(key=>Number(key.split(':').at(-1))>=2),'no scan before current checkpoint');
+ assert.ok(proof.readKeys.filter(key=>key.startsWith('chatgpt-journal:event:')).length<=4);
+ for(const secret of ['private-anchor-text','private-write-error','private-request-body','private-corrupt-body',other])assert.ok(!JSON.stringify(suffix).includes(secret));
+ assert.deepEqual(log.events,[]);assert.equal(log.goalState.ok,true);
+}
+for(const query of ['?chat='+id+'&download=1&state=1&proof=1&proof=1','?chat='+id+'&download=1&state=1&proof=bad','?chat='+id+'&download=1&proof=1','?proof=1']) {
+ const invalid=await fixture(query);assert.equal(invalid.downloads(),0);assert.equal(await invalid.export(),null);
+}
+
+{
+ const proof=await fixture('?chat='+id+'&download=1&state=1&proof=1',true,'bindings');
+ const log=await proof.result(),suffix=log.goalState.proofMetadata.tabs[0].waitSuffix;
+ assert.deepEqual(suffix.unknownRootManualBindings,{foreignResolved:1,currentResolved:1,unresolved:1,conflicting:1});
+ assert.equal(suffix.firstWriteError.sequence,3);assert.equal(suffix.firstWriteError.previousWriteErrorCategory,'NoSW');assert.equal(suffix.firstWriteError.previousWriteContextPresent,true);assert.equal(suffix.firstWriteError.journalStage,'commit-event');
+ for(const secret of ['private-request','private-prompt','private-user','private-error-text','private-write-context',other])assert.ok(!JSON.stringify(suffix).includes(secret));
+ proof.data['chatgpt-journal:event:000000000003'].previousWriteError='IO error private message';
+ proof.data['chatgpt-journal:event:000000000003'].journalStage='private-stage-text';
+ const refreshed=await proof.export();assert.equal(refreshed.goalState.proofMetadata.tabs[0].waitSuffix.firstWriteError.previousWriteErrorCategory,'IO');
+ assert.equal(refreshed.goalState.proofMetadata.tabs[0].waitSuffix.firstWriteError.journalStage,undefined);
 }

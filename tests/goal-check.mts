@@ -754,6 +754,7 @@ console.log('Terminal marker render-settle: persisted pending, no continuation, 
  await env.store.completion(payload);
  assert.equal(state(env).manualEarlyCompletions[0].nativeMarkerPending,true);
  await env.store.manualBind({url:URL_A,tabId:7,id:state(env).id,requestId,startedAt,promptKey,userId:payload.userId,userText:'Clarify existing goal',userSentAtMs:startedAt,nativeVerified:true});
+ assert.equal(state(env).manualSupplementBinding.sourceUrl,URL_A,'new verified clarifications retain their exact source for reload recovery');
  assert.equal(state(env).phase,'waiting');assert.ok(state(env).markerPending);assert.equal(env.messages.length,1);
  await env.store.completion({...payload,rawExact:true,nativeMarkerPending:false});
  assert.equal(state(env).phase,'blocked');assert.equal(env.messages.length,1);

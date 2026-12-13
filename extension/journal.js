@@ -8,6 +8,8 @@ const exportSearch=location.search,exportParams=new URLSearchParams(exportSearch
 const backgroundDownload=!!chatId&&!scopeError&&exportParams.getAll('download').length===1&&exportParams.get('download')==='1';
 const stateOnly=exportParams.has('state');
 if(stateOnly&&(!backgroundDownload||exportParams.getAll('state').length!==1||exportParams.get('state')!=='1'))scopeError='Invalid Goal diagnostics export link.';
+const waitSuffix=exportParams.has('proof');
+if(waitSuffix&&(!stateOnly||scopeError||exportParams.getAll('proof').length!==1||exportParams.get('proof')!=='1'))scopeError='Invalid Goal proof diagnostics link.';
 let exporting=false;
 let keepExportOpen=document.visibilityState!=='hidden';
 const preserveExportPage=()=>{if(document.visibilityState==='visible')keepExportOpen=true;};
@@ -110,7 +112,7 @@ async function exportJournal() {
     const operations=chatId&&!stateOnly?await ChatGPTJournalReader.operationsForChat(chrome.storage.local,head,chatId):new Set();
     let goalState;
     if(chatId) {
-      try {goalState=await ChatGPTJournalReader.chatState(chrome.storage.local,snapshot,chatId,{sessionStorage:chrome.storage.session||chrome.storage.local,sessionStorageArea:chrome.storage.session?'session':'local-fallback',observeClosedUnspentHandoff:globalThis.ChatGPTGoalRecoveryJournal?.observeClosedUnspentHandoff,readOpenTabIds:async()=>(await chrome.tabs.query({})).map(tab=>tab.id)});}
+      try {goalState=await ChatGPTJournalReader.chatState(chrome.storage.local,snapshot,chatId,{waitSuffix,sessionStorage:chrome.storage.session||chrome.storage.local,sessionStorageArea:chrome.storage.session?'session':'local-fallback',observeClosedUnspentHandoff:globalThis.ChatGPTGoalRecoveryJournal?.observeClosedUnspentHandoff,readOpenTabIds:async()=>(await chrome.tabs.query({})).map(tab=>tab.id)});}
       catch(error){goalState={ok:false,error:String(error?.message||error)};}
     }
     let extensionVersion=null;try {extensionVersion=chrome.runtime?.getManifest?.()?.version||null;}catch{}

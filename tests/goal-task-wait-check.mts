@@ -182,6 +182,27 @@ const grant=fixture();await grant.setup();grant.data['chatgpt-journal:meta'].act
  const delivered=closed.sent.length;await closed.call('pumpTaskWaits()');assert.equal(closed.sent.length,delivered);
  await assert.rejects(closed.call("appendJournal({kind:'send.authorized',operationId:op},{id:99})",{op}));
 }
+// Foreign ROOT ingress must have exact immutable native-source evidence.
+// A legacy/unscoped failure remains a veto; carrier ownership is not evidence.
+for(const conflict of ['', 'missing-proof','current-route','wrong-user-time','legacy-error','current-error']) {
+ const other=fixture();await other.setup();
+ const row=await other.call("appendJournal({kind:'request.started',sourceUrl:'https://chatgpt.com/',requestId:'foreign-r',eventAt:1000000},{id:99,url:'https://chatgpt.com/'})");
+ const meta=other.data['chatgpt-journal:meta'],foreign='https://chatgpt.com/c/foreign-wait';
+ const sequence=++meta.sequence;
+ other.data['chatgpt-journal:event:'+String(sequence).padStart(12,'0')]={schema:1,sequence,kind:'request.source_bound',tabId:99,
+  operationId:null,requestSequence:row.sequence,requestId:'foreign-r',startedAt:1000000,userId:'foreign-u',
+  promptKey:'/c/foreign-wait|foreign-u',sourceUrl:foreign,nativeUserSentAtMs:1000000,proof:'captured-native-user'};
+ if(conflict==='missing-proof')other.data['chatgpt-journal:event:'+String(sequence).padStart(12,'0')].proof='unproven';
+ if(conflict==='current-route')other.data['chatgpt-journal:event:'+String(sequence).padStart(12,'0')].sourceUrl=url;
+ if(conflict==='wrong-user-time')other.data['chatgpt-journal:event:'+String(sequence).padStart(12,'0')].nativeUserSentAtMs=1;
+ const flag=++meta.sequence;
+ other.data['chatgpt-journal:event:'+String(flag).padStart(12,'0')]={schema:1,sequence:flag,kind:'watcher.started',tabId:99,sourceUrl:foreign,
+  previousWriteError:'Synthetic foreign IO',previousWriteContexts:[{schema:1,tabId:99,kind:'watcher.started',routes:[foreign],unknown:false}]};
+ if(conflict==='legacy-error')delete other.data['chatgpt-journal:event:'+String(flag).padStart(12,'0')].previousWriteContexts;
+ if(conflict==='current-error')other.data['chatgpt-journal:event:'+String(flag).padStart(12,'0')].previousWriteContexts[0].routes=[url];
+ const result=await other.complete();assert.equal(result.ok,!conflict,conflict||'foreign proven suffix');
+ assert.equal(Boolean(other.data[key].taskWait),!conflict);assert.equal(other.sent.length,0);
+}
 const hanging=fixture();await hanging.setup();await hanging.complete();hanging.hung(true);hanging.clock(hanging.data[key].taskWait.dueAt);await hanging.call('pumpTaskWaits()');const hangingOp=hanging.data[key].operation;
 assert.equal((await hanging.call('goalController.check(input)',{input:{url,tabId:7,id:hanging.data[key].id,operationId:hangingOp.id}})).ok,true);assert.equal(hanging.data[key].operation.status,'reserved');assert.ok(hanging.alarms.length>0);
 hanging.hung(false);await hanging.call('pumpTaskWaits()');assert.equal(hanging.data[key].operation.id,hangingOp.id);assert.equal(hanging.sent.length,1);
