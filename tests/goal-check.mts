@@ -491,6 +491,32 @@ for(const phase of ['sending','clicked']) {
   assert.equal(env.messages.length,1);
 }
 
+// An accepted successor must not inherit a request fence from the source.
+{
+ const env=fixture();await begin(env);await confirm(env);
+ const oldFence={requestId:'source-request',startedAt:env.time,requestSequence:1,userId:'source-user'};
+ state(env).queuedResumeFence=oldFence;
+ state(env).taskWait={id:'source-wait',minutes:2};
+ const original=structuredClone(state(env)),handoffId='fenced-source-transfer';
+ await env.store.handoffBegin({sourceUrl:URL_A,handoffId,tabId:7});
+ assert.deepEqual(state(env).queuedResumeFence,oldFence,'source retains its proof until exact target acceptance');
+ await env.store.handoffConfirm({sourceUrl:URL_A,targetUrl:URL_B,handoffId,tabId:7,
+   acceptedUserId:'accepted-target-user',deferEarlyCompletion:true});
+ assert.equal(state(env).phase,'moved');assert.deepEqual(state(env).queuedResumeFence,oldFence);
+ const target=state(env,URL_B);
+ assert.equal(target.queuedResumeFence,null);assert.equal(target.taskWait,null);
+ for(const field of ['id','goal','rules','startedAt','deadlineAt','maxContinuations','continuations'])
+  assert.equal(target[field],original[field],field+' remains unchanged');
+ assert.equal(env.messages.length,1,'transfer does not dispatch a continuation');
+ env.tabs[7]=URL_B;
+ const input={url:URL_B,tabId:7,completionKey:'/c/goal-fixture-b|accepted|answer',
+   promptKey:'/c/goal-fixture-b|accepted',response:'GOAL_COMPLETE',nativeVerified:true,rawExact:true,userId:'accepted-target-user'};
+ assert.equal((await env.store.completion(input)).ok,false,'a cached reply without the target acceptance proof stays fenced');
+ assert.equal((await env.store.completion({...input,handoffBinding:{id:'wrong',acceptedUserId:input.userId},proofStillCurrent:()=>true})).ok,false);
+ assert.equal((await env.store.completion({...input,handoffBinding:{id:handoffId,acceptedUserId:input.userId},proofStillCurrent:()=>true})).ok,true);
+ assert.equal(state(env,URL_B).phase,'completed');assert.equal(env.messages.length,1);
+}
+
 // A native-final response arriving before a handoff is confirmed is durable
 // and accepted only when its userId matches the native accepted handoff turn.
 {
