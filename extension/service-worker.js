@@ -559,6 +559,12 @@ function withTaskWaitCompletion(store) {
     const current=await store.get(input.url);
     if(current?.manualPending||['sending','clicked'].includes(current?.phase))
       return store.completion({...input,response:'TASK_WAIT '+minutes});
+    // A terminal budget decision does not authorize a wait or a send. Do not
+    // strand an exhausted Goal on missing wait-specific evidence. Existing
+    // queued and handoff fences still require their normal reconciliation.
+    if(current&&!current.queuedResumeFence&&!current.handoffPending&&
+        ChatGPTGoalPolicy.decision(current,input.response,input.rawExact,input.nativeVerified,Date.now())==='budget')
+      return store.completion(input);
     const prepared=await prepareTaskWait(store,input.url,input.tabId,minutes,input.completionKey,input.promptKey);
     if(!prepared)return {ok:false,pendingWait:true,errorCode:'TASK_WAIT_REQUEST_UNPROVEN',record:await store.get(input.url)};
     const prior=input.proofStillCurrent;

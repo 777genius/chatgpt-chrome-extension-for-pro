@@ -50,6 +50,14 @@ assert.equal((await f.call("appendJournal({kind:'send.authorized',sourceUrl:url,
 await assert.rejects(f.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId},{id:7,url})",{input,url}));
 assert.equal(f.data[key].continuations,0);
 const missing=fixture();await missing.setup();delete missing.checkpoint().requestSequence;assert.equal((await missing.complete()).pendingWait,true);assert.equal(missing.sent.length,0);assert.equal(missing.data[key].taskWait,undefined);
+const exhausted=fixture();await exhausted.setup();exhausted.data[key].continuations=exhausted.data[key].maxContinuations;
+delete exhausted.checkpoint().requestSequence;
+const staleBudget=await exhausted.call('goalController.completion(input)',{input:{url,tabId:7,completionKey:'/c/task-wait|other|a',promptKey:'/c/task-wait|other',response:'TASK_WAIT 2',nativeVerified:true,userId:'other',rawExact:false}});
+assert.equal(staleBudget.ok,false,'an unrelated completion cannot stop the current Goal');
+assert.equal(exhausted.data[key].phase,'waiting');
+assert.equal((await exhausted.complete()).ok,true,'exhausted budget takes precedence over missing wait evidence');
+assert.equal(exhausted.data[key].phase,'stopped');assert.equal(exhausted.data[key].taskWait,null);
+assert.equal(exhausted.data[key].operation,null);assert.equal(exhausted.sent.length,0);
 const forged=fixture();await forged.setup();const old=structuredClone(forged.data[key]);
 await assert.rejects(forged.call('appendJournal(event,{id:7,url},options)',{url,event:{kind:'goal.answer_wait',sourceUrl:url,goalId:old.id},options:{goalCAS:{url,expected:old,next:{...old,taskWait:{minutes:2}},waitAcceptance:true}}}),{code:'GOAL_FENCE_CHANGED'});
 const paused=fixture();await paused.setup();await paused.complete();await paused.call('goalController.control(input)',{input:{action:'pause',url,tabId:7,id:paused.data[key].id}});paused.clock(paused.data[key].taskWait.dueAt);await paused.call('pumpTaskWaits()');assert.equal(paused.sent.length,0);
