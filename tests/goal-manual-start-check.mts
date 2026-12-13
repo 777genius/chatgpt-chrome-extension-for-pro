@@ -73,6 +73,71 @@ for (const status of ['intent','clicked']) {
   assert.equal(late.events.length,0);assert.equal(late.messages.length,0);
 }
 
+// Explicit cross-route Arm changes only the tab-local composer pointer.
+// Canonical Goal evidence and unresolved sends remain independent of that UI.
+for(const phase of ['waiting','paused','blocked'])for(const expired of [false,true]) {
+  const env=fixture(),id=await env.intent();
+  await env.store.composerBind(env.proof(id));
+  const goal=env.data[goalKey(saved)];goal.phase=phase;
+  const original=structuredClone(goal),before=structuredClone(env.data),events=env.events.length;
+  env.clock(goal.deadlineAt+(expired?1:-1));
+  await assert.rejects(()=>env.store.composerArm({tabId:7,url:saved}),/Предыдущая ручная цель ещё активна/);
+  assert.deepEqual(env.data,before,'same-chat binding is not superseded by this exception');
+  const armed=await env.store.composerArm({tabId:7,url:other});
+  assert.equal(armed.record.phase,'armed');assert.equal(armed.record.url,other);assert.notEqual(armed.record.id,id);
+  assert.deepEqual(env.data[goalKey(saved)],original,'Goal and original deadline remain byte-for-byte unchanged');
+  assert.equal(env.data[goalKey(other)],undefined);assert.equal(env.events.length,events);assert.equal(env.messages.length,0);
+}
+for(const status of ['reserved','intent','clicked']) {
+  const env=fixture(),id=await env.intent();await env.store.composerBind(env.proof(id));
+  const goal=env.data[goalKey(saved)];goal.phase='blocked';
+  goal.operation={id:'unresolved-'+status,status,tabId:7,createdAt:goal.startedAt};
+  env.clock(goal.deadlineAt+1);const before=structuredClone(env.data);
+  for(const url of [saved,other])await assert.rejects(()=>env.store.composerArm({tabId:7,url}),/другой чат в другой вкладке/);
+  assert.deepEqual(env.data,before,'expiry never releases a reserved or unknown send');assert.equal(env.messages.length,0);
+}
+{
+  const env=fixture(),id=await env.intent();await env.store.composerBind(env.proof(id));
+  const goal=env.data[goalKey(saved)];env.clock(goal.deadlineAt+1);
+  env.data[composerKey(7)].id='mismatched-owner';const before=structuredClone(env.data);
+  await assert.rejects(()=>env.store.composerArm({tabId:7,url:other}),/Предыдущая ручная цель ещё активна/);
+  assert.deepEqual(env.data,before,'an expired mismatched Goal cannot retire another binding');
+}
+
+// A single tab can Arm/bind B, then observe and manually clarify canonical A.
+// Switching the pointer never transfers either Goal's consent or sends text.
+for(const phase of ['waiting','paused','blocked']) {
+  const env=fixture(),idA=await env.intent();env.clock(1000300);
+  await env.store.composerBind(env.proof(idA));
+  const a=env.data[goalKey(saved)];a.phase=phase;
+  if(phase==='blocked')a.reason='Восстановление запроса завершилось ошибкой';
+  const beforeA=structuredClone(a),indexA=structuredClone(env.data['chatgpt-goal-composer-binding:'+idA]);
+  const armB=await env.store.composerArm({tabId:7,url:other});
+  await env.store.composerIntent({tabId:7,url:other,armId:armB.record.id,eventAt:1000300,text:'Independent Goal B',
+    baselineKey:new URL(other).pathname+'|old-b'});
+  await env.store.composerBind({...env.proof(armB.record.id,7,other),requestId:'request-b',userId:'native-b',
+    userText:'Independent Goal B',startedAt:1000600,userSentAtMs:1000650});
+  assert.deepEqual(env.data[goalKey(saved)],beforeA);
+  assert.deepEqual(env.data['chatgpt-goal-composer-binding:'+idA],indexA);
+  const beforeB=structuredClone(env.data[goalKey(other)]),indexB=structuredClone(env.data['chatgpt-goal-composer-binding:'+armB.record.id]);
+  assert.equal((await env.store.get(saved)).id,idA,'returning to A reads its original canonical Goal');
+  env.clock(1001100);
+  assert.equal((await env.store.manual({url:saved,tabId:7,requestId:'follow-a',startedAt:1001000,eventAt:1000900,
+    text:'Clarification A',baselineKey:beforeA.expectedPromptKey,submittedUserId:'follow-user-a'})).ok,true);
+  assert.equal((await env.store.manualBind({url:saved,tabId:7,id:idA,requestId:'follow-a',startedAt:1001000,
+    promptKey:new URL(saved).pathname+'|follow-a',userId:'follow-user-a',userText:'Clarification A',
+    userSentAtMs:1001050,nativeVerified:true})).ok,true);
+  const afterA=env.data[goalKey(saved)];
+  assert.equal(afterA.supplements.at(-1).text,'Clarification A');
+  // Existing explicit manual recovery can unblock this recovery-error reason.
+  assert.equal(afterA.phase,phase==='blocked'?'waiting':phase);
+  for(const field of ['id','goal','rules','startedAt','deadlineAt','maxContinuations','continuations'])assert.equal(afterA[field],beforeA[field]);
+  assert.deepEqual(env.data[goalKey(other)],beforeB);assert.deepEqual(env.data['chatgpt-goal-composer-binding:'+idA],indexA);
+  assert.deepEqual(env.data['chatgpt-goal-composer-binding:'+armB.record.id],indexB);
+  assert.equal(env.data[composerKey(7)].id,armB.record.id,'canonical A follow-up does not steal B composer pointer');
+  assert.equal(env.messages.length,0,'Arm, binding, return and manual adoption never dispatch');
+}
+
 // Arming and exact send intent are durable authorization only, with no draft
 // reads, page calls or automated initial send. Defaults are finite and shared.
 {
@@ -180,9 +245,11 @@ for(const target of [root,other]) {
 }
 {
   const env=fixture(),armId=await env.intent();await env.store.composerBind(env.proof(armId));
-  const before=structuredClone(env.data);
-  await assert.rejects(()=>env.store.composerArm({tabId:7,url:other}));
-  assert.deepEqual(env.data,before,'cross-route arming cannot supersede an already adopted active Goal');
+  const goal=structuredClone(env.data[goalKey(saved)]),index=structuredClone(env.data['chatgpt-goal-composer-binding:'+armId]);
+  const armed=await env.store.composerArm({tabId:7,url:other});
+  assert.equal(armed.record.url,other);assert.notEqual(armed.record.id,armId);
+  assert.deepEqual(env.data[goalKey(saved)],goal,'cross-route Arm preserves the active canonical Goal');
+  assert.deepEqual(env.data['chatgpt-goal-composer-binding:'+armId],index);
 }
 {
   const env=fixture();await env.intent(7,saved);const before=structuredClone(env.data);

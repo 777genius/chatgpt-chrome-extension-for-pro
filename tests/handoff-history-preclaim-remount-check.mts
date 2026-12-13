@@ -140,4 +140,56 @@ for(const change of ['Stop','token','request','remount'] as const) {
   await f.fire();assert.equal(f.records.length,1);assert.equal(f.counts().navigations,1,'fresh native proof may recover the unchanged late remount once');
  } else assert.equal(f.timers.size,0,'late Stop/token/request cancellation cannot be retried');
 }
+// A terminal red surface can precede removal of the native stop control.
+// Remounts during that settling branch are preclaim observations too.
+for(const stage of ['before-goal','wait','after-goal','fresh-error'] as const) {
+ for(const activeGoal of [false,true]) {
+  const f=await fixture();let generating=true,goalReads=0,errorReads=0,remounted=false;
+  const goal:Value|null=activeGoal?{id:'original-goal',phase:'waiting',deadlineAt:900000,continuations:3,maxContinuations:7}:null;
+  const original=f.context.runtimeMessage;
+  f.context.isGenerating=()=>generating;
+  f.context.composerActivity=()=>stage==='wait'&&generating?'generating':'idle';
+  f.context.runtimeMessage=async(message:Value)=>{
+   const result=await original(message);
+   if(message.type==='CHATGPT_GOAL_INLINE') {
+    goalReads++;
+    if(!remounted&&(stage==='before-goal'&&goalReads===1||stage==='after-goal'&&goalReads===2)){f.remount();remounted=true;}
+    return {ok:true,record:structuredClone(goal)};
+   }
+   if(message.type==='CHATGPT_WAIT'&&stage==='wait'&&!remounted){f.remount();remounted=true;generating=false;}
+   if(message.type==='CHATGPT_INSPECT_ERROR'&&++errorReads===2&&stage==='fresh-error'&&!remounted){f.remount();remounted=true;}
+   if(message.type==='CHATGPT_GOAL_CONTEXT')return {ok:true,text:goal?'Original immutable objective':'',goalId:goal?.id||null,goalRequired:!!goal};
+   return result;
+  };
+  await f.route();assert.equal(f.records.length,0);assert.equal(f.timers.size,1,stage+' settling remount must stay observable');
+  generating=false;f.ready();await f.fire();assert.equal(f.records.length,1);assert.equal(f.counts().navigations,1);
+  assert.equal(f.records[0].contextGoalId,goal?.id||null,'Goal snapshot remains exact through generation-settle recovery');
+  if(goal){assert.equal(goal.continuations,3);assert.equal(goal.maxContinuations,7);assert.equal(goal.phase,'waiting');}
+ }
+}
+for(const change of ['Stop','Pause','Goal-replaced','Goal-created','request','token','late-Goal-stop'] as const) {
+ const f=await fixture();let generating=true,remounted=false;
+ let goal:Value|null=change==='Goal-created'?null:{id:'original-goal',phase:'waiting',deadlineAt:900000};
+ const original=f.context.runtimeMessage;
+ f.context.isGenerating=()=>generating;
+ f.context.runtimeMessage=async(message:Value)=>{
+  const result=await original(message);
+  if(message.type==='CHATGPT_GOAL_INLINE'){
+   if(!remounted){f.remount();remounted=true;}
+   return {ok:true,record:structuredClone(goal)};
+  }
+  if(message.type==='CHATGPT_GOAL_CONTEXT')return {ok:true,text:'Saved objective',goalId:goal?.id||null,goalRequired:!!goal};
+  return result;
+ };
+ await f.route();assert.equal(f.timers.size,1);generating=false;f.ready();
+ if(change==='Stop')goal!.phase='stopped';
+ if(change==='Pause')goal!.phase='paused';
+ if(change==='Goal-replaced')goal!.id='replacement-goal';
+ if(change==='Goal-created')goal={id:'new-goal',phase:'waiting'};
+ if(change==='request')f.context.__chatgptNotifierRequestId='replacement-request';
+ if(change==='token')f.context.watchToken++;
+ if(change==='late-Goal-stop')f.reasoningRace(()=>{goal!.phase='stopped';});
+ await f.fire();assert.equal(f.records.length,0,change+' during generation settling cannot create a handoff');
+ assert.equal(f.counts().navigations,0);assert.equal(f.timers.size,0);assert.equal(f.editor.value,draft);
+}
 console.log('History preclaim: initial/later native banner remounts recover once; exact request/Stop/token/URL/draft/mode/budget and unknown-BEGIN fences remain intact.');

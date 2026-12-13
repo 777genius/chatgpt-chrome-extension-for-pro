@@ -12,7 +12,7 @@
     const ownerAttribute='data-chatgpt-goal-inline-owner';
     let ownsDOM=false;
     let disposed=false,route=null,epoch=0,sequence=0,record=null,composer=null,loaded=false,loading=false,ownTabId=null;
-    let busy=false,arming=null,pendingRefresh=false,error='',open=false,anchor=null,editor=null,layoutItem=null,hydrated=null;
+    let busy=false,arming=null,pendingRefresh=false,error='',armFailure='',open=false,anchor=null,editor=null,layoutItem=null,hydrated=null;
     const cleanups=[];
     let observer=null,binding=null,bindTimer=null,bindGeneration=0,failedBinding=null,readObservation=null;
     const ROOT_URL='https://chatgpt.com/';
@@ -158,8 +158,9 @@
     panel.append(actions);
     const style=node('style',{'data-chatgpt-goal-inline':'style'});
     style.textContent=`
-[data-cggi-compact-composer]{box-sizing:border-box;padding:4px 8px!important;min-height:0!important}
-[data-cggi-compact-composer] :is([data-cggi-compact-padding],[data-composer-body],[data-composer-surface],[data-composer-layout]){padding:0!important;min-height:0!important}
+[data-cggi-compact-composer]{box-sizing:border-box;width:100%!important;max-width:100%!important;padding:0!important;margin:0!important;min-height:0!important}
+[data-cggi-compact-composer] :is([data-cggi-compact-padding],[data-composer-body],[data-composer-surface],[data-composer-layout]){padding:0!important;margin:0!important;min-height:0!important}
+[data-cggi-compact-composer][data-cggi-compact-surface],[data-cggi-compact-composer] [data-cggi-compact-surface]{width:100%!important;max-width:100%!important;padding:4px 8px!important;margin:0!important}
 [data-cggi-compact-composer] :is(#prompt-textarea,[data-composer-markdown][contenteditable="true"]){padding:0!important;margin:0!important}
 [data-cggi-compact-composer] :is(button[data-testid="send-button"],button#composer-submit-button,button[data-testid="stop-button"],button[data-testid="fruitjuice-stop-button"],button[data-testid="composer-speech-button"],button[data-testid="voice-mode-button"],button:has(use[href$="#codex-icon-voice-regular-20"]),button:has(svg.icon-primary-action path[d^="M4.5 5.75C4.5"])){width:36px!important;height:36px!important;min-width:36px!important;min-height:36px!important}
 .cggi-banner{position:relative;z-index:1;box-sizing:border-box;width:100%;min-width:0;display:flex;align-items:center;gap:8px;padding:5px 12px;border:1px solid rgba(127,127,127,.25);border-radius:18px 18px 0 0;background:#ececec;color:inherit;text-align:left;font:inherit;cursor:pointer}
@@ -168,7 +169,7 @@ html.dark .cggi-banner,[data-theme=dark] .cggi-banner{background:#242424}
 .cggi-banner[hidden],.cggi-banner button[hidden]{display:none}
 .cggi-banner button{display:grid;place-items:center;flex:none;width:28px;height:28px;padding:0;border:0;border-radius:7px;background:none;color:inherit;opacity:.65;cursor:pointer}
 .cggi-banner button:hover{background:rgba(127,127,127,.17);opacity:1}.cggi-banner button:disabled{opacity:.3;cursor:default}
-.cggi-banner:not([hidden])+form,.cggi-banner:not([hidden])+form [data-composer-body],.cggi-banner:not([hidden])+form [data-composer-surface],.cggi-banner:not([hidden])+form [data-composer-layout],.cggi-banner:not([hidden])+[data-composer-body]{border-top-left-radius:0!important;border-top-right-radius:0!important}
+.cggi-banner:not([hidden])+[data-cggi-compact-composer] [data-cggi-compact-surface],.cggi-banner:not([hidden])+form,.cggi-banner:not([hidden])+form [data-composer-body],.cggi-banner:not([hidden])+form [data-composer-surface],.cggi-banner:not([hidden])+form [data-composer-layout],.cggi-banner:not([hidden])+[data-composer-body]{border-top-left-radius:0!important;border-top-right-radius:0!important}
 .cggi-banner strong,.cggi-banner span:nth-child(3){white-space:nowrap;font-size:12px}.cggi-banner .cggi-summary{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.78}
 .cggi-controls{display:inline-flex;align-items:center;gap:1px;flex-shrink:0;margin-inline-start:6px;color:inherit;font:500 12px/1.2 system-ui,sans-serif}
 .cggi-controls button{box-sizing:border-box;color:inherit;font:inherit;cursor:pointer;background:transparent;border:0}
@@ -325,7 +326,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
         if(record&&policy.canonical(record.url)!==next)record=null;
         return true;
       }
-      stopBinding();arming=null;record=null;composer=null;loaded=false;loading=false;busy=false;pendingRefresh=false;error='';failedBinding=null;
+      stopBinding();arming=null;record=null;composer=null;loaded=false;loading=false;busy=false;pendingRefresh=false;error='';armFailure='';failedBinding=null;
       open=false;panel.hidden=true;resetFields();render();
       return true;
     }
@@ -351,7 +352,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       }
       return reasoning;
     }
-    let compactComposer=null,compactPaddingNodes=[];
+    let compactComposer=null,compactSurface=null,compactPaddingNodes=[];
     function compactPathMatches() {
       let current=editor,index=0;
       for(;current&&current!==compactComposer;current=current.parentElement,index++)
@@ -362,7 +363,8 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       if(compactComposer?.getAttribute('data-cggi-compact-composer')===ownerToken)compactComposer.removeAttribute('data-cggi-compact-composer');
       for(const element of compactPaddingNodes)
         if(element.getAttribute('data-cggi-compact-padding')===ownerToken)element.removeAttribute('data-cggi-compact-padding');
-      compactPaddingNodes=[];compactComposer=null;
+      if(compactSurface?.getAttribute('data-cggi-compact-surface')===ownerToken)compactSurface.removeAttribute('data-cggi-compact-surface');
+      compactPaddingNodes=[];compactSurface=null;compactComposer=null;
     }
     function attach() {
       // Streaming mutations do not rescan the conversation while our anchor lives.
@@ -381,6 +383,19 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
         for(let element=candidate;element&&element!==composer;element=element.parentElement) {
           element.setAttribute('data-cggi-compact-padding',ownerToken);compactPaddingNodes.push(element);
         }
+        // Put spacing inside the native rounded box, rather than outside it.
+        // Its outer width then remains aligned with the Goal banner.
+        for(let element=candidate.parentElement;element;element=element.parentElement) {
+          const computed=win.getComputedStyle?.(element);
+          const rounded=Number.parseFloat(computed?.borderBottomLeftRadius)>0||Number.parseFloat(computed?.borderBottomRightRadius)>0;
+          const background=computed?.backgroundColor;
+          const painted=background&&background!=='transparent'&&!/rgba\([^)]*,\s*0(?:\.0+)?\s*\)$/.test(background)||
+            computed?.backgroundImage&&computed.backgroundImage!=='none'||Number.parseFloat(computed?.borderBottomWidth)>0;
+          if(rounded&&painted)compactSurface=element;
+          if(element===composer)break;
+        }
+        compactSurface=compactSurface||candidate.closest('[data-composer-body]')||composer;
+        compactSurface.setAttribute('data-cggi-compact-surface',ownerToken);
         layoutItem=inlineItem(reasoning,composer);
         layoutItem.after(controls);composer.before?.(banner);break;
       }
@@ -396,6 +411,10 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       // Extension reloads can replace the isolated world while leaving its DOM.
       // Acquire one shared UI slot before removing only extension-owned nodes.
       target.setAttribute(ownerAttribute,ownerToken);ownsDOM=true;
+      // A replaced isolated world may leave its native-node markers behind.
+      for(const attribute of ['data-cggi-compact-composer','data-cggi-compact-padding','data-cggi-compact-surface'])
+        for(const element of document.querySelectorAll('['+attribute+']'))
+          if(element.getAttribute(attribute)!==ownerToken)element.removeAttribute(attribute);
       for(const stale of document.querySelectorAll('[data-chatgpt-goal-inline]'))stale.remove();
       (document.head||target).append(style);
       observer=new win.MutationObserver(()=>{
@@ -530,11 +549,13 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
         if(!result?.ok)throw Error(result?.error||result?.reason||'Could not load Goal');
         if(deferAllocation(result)){render();return;}
         validateResult(result,url);
-        const keepError=!!binding?.stopped||failedBinding&&error===failedBinding.message;
+        const keepError=!!binding?.stopped||failedBinding&&error===failedBinding.message||!!armFailure;
         apply(result);
         const adopted=failedBinding&&(!binding||binding.id===failedBinding.id)&&composer?.phase==='bound'&&
           composer.id===failedBinding.id&&record?.id===failedBinding.id;
         if(adopted&&error===failedBinding.message){error='';failedBinding=null;}
+        else if(armFailure&&(armed()||active()&&!record.stopRequested)){error='';armFailure='';}
+        else if(armFailure)error=armFailure;
         else if(!keepError)error='';
         resumeBinding();render();
       } catch(cause) {
@@ -579,7 +600,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       const currentAction=()=>accepts(url,revision,serial)||arm?.token!=null&&contextMatches(arm.token);
       // A user action supersedes a read-only background snapshot. The sequence
       // above rejects its late reply; only the worker validates the mutation.
-      loading=false;busy=true;error='';failedBinding=null;
+      loading=false;busy=true;error='';armFailure='';failedBinding=null;
       clearActionDiagnostics();render();
       try {
         const result=await request({type:'CHATGPT_GOAL_INLINE',action,url,...input});
@@ -601,6 +622,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       } catch(cause) {
         if(!currentAction())return;
         acknowledgedId=null;error='Goal: '+String(cause?.message||cause);
+        if(arm)armFailure=error;
         if(controls.isConnected)show(true,false);
       } finally {
         if(currentAction()) {

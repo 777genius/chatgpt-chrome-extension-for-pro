@@ -1000,3 +1000,26 @@ for(const status of ['intent','reserved','clicked']) {
  f.instance.dispose();assert.equal(wrapper.hasAttribute('data-cggi-compact-padding'),false);assert.equal(previous.hasAttribute('data-cggi-compact-padding'),false);
  assert.equal(wrapper.style.padding,'24px','original inline styles survive disposal');
 }
+
+// Ambient GET notices cannot erase a refusal and make Arm silently fall back Off.
+{
+ const f=fixture();await tick();f.respond(value=>value.action==='arm'?{ok:false,error:'Arm refused by saved Goal'}:{ok:true,url:chat,record:null,composer:null});
+ f.click(f.toggle());await tick();assert.match(f.panel().textContent!,/Arm refused/);
+ f.notify();await tick();assert.match(f.panel().textContent!,/Arm refused/,'read-only refresh retains the actionable reason');
+ assert.equal(f.toggle().getAttribute('aria-checked'),'false');
+ f.respond(null);f.click(f.toggle());await tick();assert.equal(f.toggle().getAttribute('aria-checked'),'true');
+ assert.doesNotMatch(f.panel().textContent!,/Arm refused/);assert.equal(f.state.nativeSends,0);f.instance.dispose();
+}
+
+// Reconnection can select a different painted surface; stale markers cannot stack.
+{
+ const f=fixture();await tick();const form=f.document.querySelector('form')!,body=form.querySelector('[data-composer-body]')!;
+ assert.ok(body.hasAttribute('data-cggi-compact-surface'));
+ Object.defineProperty(f.document.defaultView!,'getComputedStyle',{configurable:true,value:(el:Element)=>({display:'block',visibility:'visible',borderBottomLeftRadius:el===form?'24px':'0px',backgroundColor:el===form?'rgb(36, 36, 36)':'transparent'})});
+ runInContext(source,f.context);
+ const next:Instance=runInContext('ChatGPTGoalInline',f.context).create({document:f.document,getUrl:()=>chat,alive:()=>true,request:async()=>({ok:true,url:chat,record:null,composer:null})});
+ await tick();assert.equal(body.hasAttribute('data-cggi-compact-surface'),false);assert.ok(form.hasAttribute('data-cggi-compact-surface'));
+ assert.equal(f.document.querySelectorAll('[data-cggi-compact-surface]').length,1);
+ const token=form.getAttribute('data-cggi-compact-surface');f.instance.dispose();assert.equal(form.getAttribute('data-cggi-compact-surface'),token);
+ next.dispose();assert.equal(f.document.querySelectorAll('[data-cggi-compact-surface]').length,0);
+}
