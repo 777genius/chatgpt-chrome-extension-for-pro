@@ -226,19 +226,14 @@
     return Object.freeze({
       async get(keys) {
         await ready;
-        if (!state.degraded && !state.unknown) {
-          // Read-your-writes within this context.
-          await tail;
-          if (!state.degraded && !state.unknown) return primary.get(keys);
-        }
         return exclusive(async () => {
-          if (state.unknown) {
-            await refresh();
-            if (state.unknown) throw Object.assign(new Error(`${state.reason}; read refused because saved overlay records may be newer`),
-              { code: 'STORAGE_OVERLAY_UNREADABLE' });
-          }
-          // Learning that the overlay is readable authorizes a merged read,
-          // not a copy-back or a write based on apparently missing records.
+          // BroadcastChannel is a wake-up hint, not proof that another context
+          // has not committed newer overlay records. Verify under the same lock
+          // as writers even when this context last observed a healthy store.
+          await refresh();
+          if (state.unknown) throw Object.assign(new Error(`${state.reason}; read refused because saved overlay records may be newer`),
+            { code: 'STORAGE_OVERLAY_UNREADABLE' });
+          // A read never copies back the overlay.
           return state.degraded ? mergedGet(keys) : primary.get(keys);
         });
       },

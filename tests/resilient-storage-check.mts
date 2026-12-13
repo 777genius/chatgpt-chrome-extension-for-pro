@@ -190,6 +190,31 @@ assert.equal(lib.isStorageFault(new Error('No SW')),false,'worker lifecycle erro
 }
 // Several contexts (service worker, popup) each own a wrapper over the same stores.
 {
+  // A successful older read and a delayed/missing broadcast do not establish
+  // that the primary still contains the latest durable Goal or journal state.
+  const key='chatgpt-goal:https://chatgpt.com/c/shared-read';
+  const primary=fakePrimary({[key]:{id:'existing',phase:'waiting'}}),overlay=fakeOverlay(),lock=sharedLock();
+  const popup=make(primary,overlay,lock),worker=make(primary,overlay,lock);
+  assert.deepEqual(await popup.get(key),{[key]:{id:'existing',phase:'waiting'}});
+  primary.broken=true;
+  await worker.set({[key]:{id:'existing',phase:'paused'},intent:'pending'});
+  await worker.remove('obsolete');
+  assert.equal(popup.status().degraded,false,'this reader has not received a broadcast');
+  assert.deepEqual(await popup.get([key,'intent']),{[key]:{id:'existing',phase:'paused'},intent:'pending'});
+  const saved=structuredClone(overlay.rows);
+  primary.broken=false;
+  assert.deepEqual(await popup.get(key),{[key]:{id:'existing',phase:'paused'}});
+  assert.deepEqual(overlay.rows,saved,'read observation does not copy back');
+  await worker.recover();
+  assert.equal(popup.status().degraded,true,'the reader still remembers the old overlay');
+  assert.deepEqual(await popup.get(key),{[key]:{id:'existing',phase:'paused'}});
+  assert.equal(popup.status().degraded,false);
+  overlay.unreadable=true;
+  await assert.rejects(()=>popup.get(key),{code:'STORAGE_OVERLAY_UNREADABLE'},'a previously healthy context must not hide a later unknown overlay');
+  overlay.unreadable=false;
+  assert.deepEqual(await popup.get(key),{[key]:{id:'existing',phase:'paused'}});
+}
+{
   // A context that never heard about the overlay must not write past it and be overwritten by the copy-back.
   const primary=fakePrimary(),overlay=fakeOverlay(),lock=sharedLock();
   const popup=make(primary,overlay,lock),worker=make(primary,overlay,lock);
