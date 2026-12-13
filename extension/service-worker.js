@@ -58,7 +58,10 @@ const goalController=withTaskWaitCompletion(ChatGPTGoalStore.create({storage:chr
       await renameSavedHandoff(tabId,handoff.id,{goalOperationId:goal.operation.id});
   }}));
 
-void ensureJournalStartupRecovery().then(()=>pumpTaskWaits()).catch(console.error);
+void ensureJournalStartupRecovery().then(async()=>{
+  await revokeClosedHandoffTokens();
+  return pumpTaskWaits();
+}).catch(console.error);
 
 const OFFSCREEN_DOCUMENT = 'offscreen.html';
 const RESPONSE_PREVIEW_MAX_CHARS = 260;
@@ -546,7 +549,26 @@ if(watcherBootstrap)scheduleErrorWatchers();
 // content-side scanner to observe; all retry grants and budgets stay there.
 // A wait carries one exact request fence and a digest, never a second sender.
 const TASK_WAIT_ALARM='chatgpt-goal-task-wait';
-let taskWaitPump=null,taskWaitPumpAgain=false;
+let taskWaitPump=null,taskWaitPumpAgain=false,closedHandoffSweep=null;
+// A missed tab-close event must not leave an unused, unrouteable send token
+// blocking every Goal. This cancels only that current capability; it does not
+// declare the historical transfer unsent, delete its context or replay it.
+function revokeClosedHandoffTokens() {
+  if(closedHandoffSweep)return closedHandoffSweep;
+  closedHandoffSweep=(async()=>{
+    if(typeof revokeClosedUnspentHandoff!=='function')return;
+    await ensureJournalStartupRecovery();
+    const meta=(await chrome.storage.local.get(JOURNAL_META))[JOURNAL_META];
+    for(const [owner,token] of Object.entries(meta?.active||{})) {
+      if(!/^\d+$/.test(owner)||!Number.isSafeInteger(Number(owner))||token?.kind!=='handoff.sending'||
+          token.consumed!==undefined&&token.consumed!==false||
+          [token.chatUrl,token.sourceUrl,meta.tabs?.[owner]?.url].some(url=>ChatGPTGoalPolicy.canonical(url)))continue;
+      try {await revokeClosedUnspentHandoff(Number(owner),token.operationId,token);}
+      catch(error) {console.warn('Closed handoff token retained',error?.code||'HANDOFF_TOKEN_UNPROVEN');}
+    }
+  })().finally(()=>{closedHandoffSweep=null;});
+  return closedHandoffSweep;
+}
 async function taskWaitDigest(text) {
   const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
   return Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join('');
@@ -727,7 +749,8 @@ async function recheckOpenChatErrors() {
 function installPeriodicErrorRechecks() {
   if(!chrome.alarms?.onAlarm?.addListener)return;
   chrome.alarms.onAlarm.addListener(alarm=>{
-    if(alarm.name===TASK_WAIT_ALARM||alarm.name===ERROR_RECHECK_ALARM)void pumpTaskWaits().catch(console.error);
+    if(alarm.name===TASK_WAIT_ALARM)void pumpTaskWaits().catch(console.error);
+    if(alarm.name===ERROR_RECHECK_ALARM)void revokeClosedHandoffTokens().then(()=>pumpTaskWaits()).catch(console.error);
     if(alarm.name===ERROR_RECHECK_ALARM)void recheckOpenChatErrors().catch(()=>{});
   });
   void chrome.alarms.get(ERROR_RECHECK_ALARM).then(alarm=>{
@@ -4484,7 +4507,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!sender.tab?.url?.startsWith('https://chatgpt.com/') || sender.frameId > 0) return;
     if (!message.event || typeof message.event.kind !== 'string') return;
     const {retryUserId:untrustedRetryUserId,legacyRetryProof:untrustedLegacyRetryProof,...event}=message.event;
-    if(['draft.restore_intent','retry.manual_reset','retry.preparation_superseded','retry.preparation_recovered','retry.cancelled_recovered','retry.late_recovered','handoff.superseded','goal.unsent_release'].includes(event.kind)) {
+    if(['draft.restore_intent','retry.manual_reset','retry.preparation_superseded','retry.preparation_recovered','retry.cancelled_recovered','retry.late_recovered','handoff.superseded','handoff.unspent_token_revoked','goal.unsent_release'].includes(event.kind)) {
       sendResponse({ok:false,error:'Сброс требует подтверждённой ручной отправки'});return false;
     }
     const prepareEvent=async()=>{

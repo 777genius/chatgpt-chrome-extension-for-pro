@@ -23,15 +23,15 @@ async function fixture(search:string,automatic=false) {
  window.close=()=>{closed++;};
  Object.defineProperty(window.HTMLElement.prototype,'click',{configurable:true,value(){if(this.tagName==='A'){downloads++;filename=this.download;}else this.dispatchEvent(new window.Event('click'));}});
  class TestURL extends URL {static override createObjectURL(value:Blob){blob=value;return 'blob:test';}static override revokeObjectURL(){}}
- let stateFailure=false;
- const storage={get:async(keys:string|string[])=>{if(stateFailure&&typeof keys==='string'&&keys.startsWith('chatgpt-goal:'))throw Error('Synthetic saved-state read unavailable');
+ let stateFailure=false;const readKeys:string[]=[];
+ const storage={get:async(keys:string|string[])=>{readKeys.push(...(Array.isArray(keys)?keys:[keys]));if(stateFailure&&typeof keys==='string'&&keys.startsWith('chatgpt-goal:'))throw Error('Synthetic saved-state read unavailable');
   return Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(k=>[k,structuredClone(data[k])]))}};
  const location={search};
  const context=createContext({document,window,URL:TestURL,URLSearchParams,location,Blob,setTimeout:(fn:()=>void)=>{timers.push(fn);return timers.length;},chrome:{runtime:{getManifest:()=>({version:'fixture-version'})},storage:{local:storage}}});
- for(const file of ['journal-reader.js','journal.js'])runInContext(readFileSync('extension/'+file,'utf8'),context);
+ for(const file of ['goal-recovery-journal.js','journal-reader.js','journal.js'])runInContext(readFileSync('extension/'+file,'utf8'),context);
  const settle=async()=>{for(let i=0;i<20;i++)await new Promise(r=>setImmediate(r));};
  await settle();assert.equal(downloads,automatic?1:0,'only the explicit filtered download entry exports automatically');
- return {document,data,settle,location,failState:()=>{stateFailure=true;},close:()=>{for(const timer of timers.splice(0))timer();},closed:()=>closed,
+ return {document,data,settle,location,readKeys,failState:()=>{stateFailure=true;},close:()=>{for(const timer of timers.splice(0))timer();},closed:()=>closed,
   result:async()=>blob?JSON.parse(await blob.text()):null,
   export:async()=>{document.getElementById('export')!.click();await settle();return blob?JSON.parse(await blob.text()):null;},downloads:()=>downloads,filename:()=>filename};
 }
@@ -73,4 +73,107 @@ for(const kind of ['background','foreground','visited','navigated']) {
 }
 for(const search of ['?download=1','?chat=bad&download=1','?chat='+id+'&download=1&download=1']) {
  const invalid=await fixture(search);assert.equal(invalid.downloads(),0,'download flags cannot export an unscoped or ambiguous journal');
+}
+
+// Product-export runtime evidence remains metadata-only and per-chat. A
+// foreign latest receipt must stay a conflict, never fall back to older proof.
+{
+ const c=createContext({URL,URLSearchParams,Date,setTimeout,clearTimeout});runInContext(readFileSync('extension/journal-reader.js','utf8'),c);
+ const reader=runInContext('ChatGPTJournalReader',c),url='https://chatgpt.com/c/'+id,foreign='https://chatgpt.com/c/'+other,now=1800000000000;
+ const meta={tabs:{7:{url},8:{url:foreign},9:{url}},active:{
+  7:{chatUrl:url,payload:'grant-secret'},8:{chatUrl:foreign,operationId:'foreign-grant-secret'},
+  10:{sourceUrl:url},unknown:{payload:'unknown-grant-secret'}}};
+ const data:any={['chatgpt-goal:'+url]:{url,goal:'Own saved goal'},
+  'chatgpt-completion-checkpoint:7':{schema:1,state:'active',url,startedAt:123,requestId:'own-request',requestSequence:42,promptKey:'/c/'+id+'|native-turn',nativeUserId:'own-user',userText:'checkpoint-secret',pendingIntent:{text:'draft-secret'}},
+  'chatgpt-completion-checkpoint:9':{url:foreign,requestId:'foreign-request-secret'},
+  'chatgpt-request-receipts':[{tabId:7,url,requestId:'local-only',cachedAt:now}]};
+ const sessionData:any={'chatgpt-request-receipts':[
+  {tabId:7,url,requestId:'expired',cachedAt:now-86400000},
+  {tabId:7,url,requestId:'own-request',startedAt:123,submittedUserId:'own-user',operationId:'own-op',cachedAt:now,userText:'receipt-secret',submission:{userText:'submission-secret'}},
+  {tabId:9,url,requestId:'older-matching',cachedAt:now-1},
+  {tabId:9,url:foreign,requestId:'foreign-latest-secret',cachedAt:now}]};
+ let writes=0;const reads:string[][]=[];
+ const storage={get:async(keys:string|string[])=>{const list=Array.isArray(keys)?keys:[keys];reads.push(list);assert.ok(list.length<=25);return Object.fromEntries(list.map(key=>[key,data[key]]));},set:()=>writes++};
+ const sessionStorage={get:async(key:string)=>({[key]:sessionData[key]}),set:()=>writes++};
+ const result=await reader.chatState(storage,{meta},id,{sessionStorage,sessionStorageArea:'session',now:()=>now});
+ assert.equal(result.ok,true);assert.equal(result.proofMetadataVersion,1);assert.equal(result.proofMetadata.ok,true);
+ const [own,conflict]=result.proofMetadata.tabs;
+ assert.equal(own.tabId,7);assert.equal(own.completionCheckpoint.requestSequence,42);assert.equal(own.completionCheckpoint.nativeUserId,'own-user');
+ assert.equal(own.sessionReceipt.requestId,'own-request');assert.equal(own.sessionReceipt.storageArea,'session');
+ assert.deepEqual({...own.activeGrantCounts},{sameTab:1,sameChat:2,unknownSource:1,blocking:3});
+ assert.equal(conflict.completionCheckpoint.status,'foreign');assert.equal(conflict.sessionReceipt.status,'foreign');assert.equal(conflict.sessionReceipt.requestId,undefined);
+ const diagnosticMeta:any=structuredClone(meta);
+ diagnosticMeta.tabs.unknown={url:'https://chatgpt.com/'};
+ diagnosticMeta.active.unknown={kind:'retry.send_intent',consumed:true,at:456,operationId:'private-operation-key',chatUrl:'https://chatgpt.com/',sourceUrl:'not-a-canonical-route',payload:'never-export-grant-body'};
+ diagnosticMeta.retrySendClaims={privateClaim:{operationId:'private-operation-key',sourceUrl:url,payload:'never-export-index-body'},otherClaim:{operationId:'unrelated-op-secret',sourceUrl:foreign}};
+ diagnosticMeta.retryPreparingByChat={[url]:{operationId:'private-operation-key'}};
+ diagnosticMeta.requests={privateRequest:{operationId:'private-operation-key',sourceUrl:foreign}};
+ diagnosticMeta.handoffSourceClaims={[foreign]:{operationId:'private-operation-key'}};
+ diagnosticMeta.handoffNavigationClaims={'private-operation-key':{sourceUrl:url}};
+ diagnosticMeta.retryConsumedOperations={'private-operation-key':42};
+ const diagnostic=await reader.chatState(storage,{meta:diagnosticMeta},id,{sessionStorage,now:()=>now});
+ const blocker=diagnostic.proofMetadata.tabs[0].unknownSourceBlockers[0];
+ assert.equal(blocker.kind,'retry.send_intent');assert.equal(blocker.consumed,true);assert.equal(blocker.at,456);
+ assert.equal(blocker.ownerIsCurrentTab,false);assert.equal(blocker.ownerHasRecordedTab,true);
+ assert.equal(blocker.ownerTabIdValid,false);assert.equal(blocker.consumedState,'true');
+ assert.deepEqual({...blocker.sources},{chatUrl:'root',sourceUrl:'noncanonical',recordedTabUrl:'root'});
+ assert.equal(blocker.indexEvidence.uniqueCanonicalCandidates,2);assert.equal(blocker.indexEvidence.currentChatCandidates,1);assert.equal(blocker.indexEvidence.foreignChatCandidates,1);
+ assert.deepEqual({...blocker.indexEvidence.hits},{retrySendClaims:1,retryPreparingByChat:1,requests:1,handoffSourceClaims:1,handoffNavigationClaims:1});
+ assert.equal(blocker.indexEvidence.consumedOperationIndexed,true);
+ for(const secret of ['private-operation-key','privateClaim','privateRequest','never-export-grant-body','never-export-index-body','unrelated-op-secret',foreign,'not-a-canonical-route'])assert.ok(!JSON.stringify(diagnostic.proofMetadata).includes(secret),secret+' must remain private');
+ const shapeMeta:any=structuredClone(diagnosticMeta);
+ shapeMeta.active={'12':{consumed:false,requestBindingSchema:1},'-1':{consumed:true},undefined:{requestBindingSchema:'1'},'9007199254740992':{consumed:'false',requestBindingSchema:null}};
+ const shapes=(await reader.chatState(storage,{meta:shapeMeta},id,{sessionStorage,now:()=>now})).proofMetadata.tabs[0].unknownSourceBlockers;
+ assert.deepEqual(Array.from(shapes,(item:any)=>[item.ownerTabIdValid,item.consumedState]),[[true,'false'],[false,'true'],[false,'absent'],[false,'malformed']]);
+ assert.deepEqual(Array.from(shapes,(item:any)=>item.requestBindingSchema),[1,'absent','malformed','malformed']);
+ const observedMeta:any=structuredClone(diagnosticMeta);
+ observedMeta.active={'99':{kind:'handoff.sending',operationId:'private-operation-key'}};
+ let queried=0,observed=0,lastLive:(()=>boolean)|null=null;
+ const observe=async(input:any)=>{observed++;lastLive=input.live;assert.equal(input.live(),true);assert.equal(input.owner,99);assert.equal(input.storage,storage);assert.deepEqual(Array.from(input.openTabIds),[7]);return {ok:true,code:'HANDOFF_UNSPENT_TOKEN_OBSERVED',plan:'never-export-plan',operationId:'private-operation-key',url:foreign};};
+ const readOpenTabIds=async()=>{queried++;return [7];};
+ const preflight=(await reader.chatState(storage,{meta:observedMeta},id,{sessionStorage,now:()=>now,observeClosedUnspentHandoff:observe,readOpenTabIds})).proofMetadata;
+ assert.equal(queried,1);assert.equal(observed,1);assert.equal((lastLive as unknown as ()=>boolean)(),false,'completed observation cannot retain live authority');
+ assert.deepEqual({...preflight.tabs[0].unknownSourceBlockers[0].preflight},{ok:true,code:'HANDOFF_UNSPENT_TOKEN_OBSERVED'});
+ assert.ok(!JSON.stringify(preflight).includes('never-export-plan'));assert.ok(!JSON.stringify(preflight).includes('private-operation-key'));
+ const refusal=(await reader.chatState(storage,{meta:observedMeta},id,{sessionStorage,readOpenTabIds,observeClosedUnspentHandoff:async()=>{throw Object.assign(Error('private raw refusal'),{code:'HANDOFF_UNSPENT_OWNER_OPEN'});}})).proofMetadata.tabs[0].unknownSourceBlockers[0].preflight;
+ assert.deepEqual({...refusal},{ok:false,code:'HANDOFF_UNSPENT_OWNER_OPEN'});
+ const unavailable=(await reader.chatState(storage,{meta:observedMeta},id,{sessionStorage,observeClosedUnspentHandoff:observe,readOpenTabIds:async()=>{throw Error('private tabs error');}})).proofMetadata.tabs[0].unknownSourceBlockers[0].preflight;
+ assert.deepEqual({...unavailable},{ok:false,code:'HANDOFF_UNSPENT_TABS_UNAVAILABLE'});
+ let timerCalls=0,timeoutLive:(()=>boolean)|null=null;
+ c.setTimeout=(run:()=>void)=>{timerCalls++;if(timerCalls===2)queueMicrotask(run);return timerCalls;};c.clearTimeout=()=>{};
+ const timedOut=(await reader.chatState(storage,{meta:observedMeta},id,{sessionStorage,readOpenTabIds,observeClosedUnspentHandoff:async(input:any)=>{timeoutLive=input.live;return new Promise(()=>{});}})).proofMetadata.tabs[0].unknownSourceBlockers[0].preflight;
+ assert.deepEqual({...timedOut},{ok:false,code:'HANDOFF_UNSPENT_OBSERVATION_TIMEOUT'});
+ assert.equal((timeoutLive as unknown as ()=>boolean)(),false,'timeout cancels observation before further journal batches');
+ c.setTimeout=setTimeout;c.clearTimeout=clearTimeout;
+ assert.equal(writes,0,'preflight never invokes a journal writer');
+ const html=readFileSync('extension/journal.html','utf8');assert.ok(html.indexOf('goal-recovery-journal.js')<html.indexOf('journal-reader.js'));
+ for(let i=0;i<30;i++)diagnosticMeta.active['unknown-'+i]={kind:'private content with spaces',sourceUrl:'https://untrusted.invalid/private'};
+ const bounded=await reader.chatState(storage,{meta:diagnosticMeta},id,{sessionStorage,now:()=>now});
+ assert.equal(bounded.proofMetadata.tabs[0].unknownSourceBlockers.length,25);assert.equal(bounded.proofMetadata.tabs[0].unknownSourceBlockersTruncated,true);
+ assert.equal(bounded.proofMetadata.tabs[0].activeGrantCounts.unknownSource,31);
+ assert.equal(bounded.proofMetadata.tabs[0].unknownSourceBlockers[1].kind,'unknown');
+ assert.equal(writes,0,'additional evidence joins never repair grants or write storage');
+ const serialized=JSON.stringify(result.proofMetadata);
+ for(const secret of ['checkpoint-secret','draft-secret','receipt-secret','submission-secret','foreign-latest-secret','foreign-request-secret',foreign,'grant-secret','older-matching','local-only'])assert.ok(!serialized.includes(secret),secret+' cannot leak into metadata');
+ assert.ok(!reads.flat().some(key=>key.endsWith(':8')),'foreign tab keys are not read');assert.equal(writes,0);
+ sessionData['chatgpt-request-receipts']=[{tabId:7,url,requestId:'expired',cachedAt:now-86400000}];
+ assert.equal((await reader.chatState(storage,{meta},id,{sessionStorage,now:()=>now})).proofMetadata.tabs[0].sessionReceipt.status,'missing','exact TTL expiry is excluded');
+ const fallback=await reader.chatState(storage,{meta},id);assert.equal(fallback.proofMetadata.tabs[0].sessionReceipt.storageArea,'local-fallback','three-argument API remains valid');
+ const failed=await reader.chatState(storage,{meta},id,{sessionStorage:{get:async()=>{throw Error('private raw failure');}}});
+ assert.equal(failed.ok,true);assert.equal(failed.goal.goal,'Own saved goal');assert.equal(failed.proofMetadata.ok,false);assert.equal(failed.proofMetadata.errorCode,'PROOF_METADATA_READ_UNAVAILABLE');assert.ok(!JSON.stringify(failed).includes('private raw failure'));
+}
+
+// State-only product exports never scan journal event keys or claim full history.
+{
+ const state=await fixture('?chat='+id+'&download=1&state=1',true),log=await state.result();
+ assert.equal(log.goalState.goal.goal,'Saved objective');assert.equal(log.goalState.proofMetadataVersion,1);
+ assert.deepEqual(log.events,[]);assert.equal(log.integrity.coverage,'saved-goal-state-only');assert.equal(log.integrity.complete,false);assert.equal(log.integrity.journalIncluded,false);
+ assert.ok(state.filename().startsWith('chatgpt-goal-state-'+id));
+ assert.equal(state.document.getElementById('export')!.textContent,'Download Goal diagnostics');
+ assert.ok(!state.readKeys.some(key=>key.startsWith('chatgpt-journal:event:')),'diagnostics must not enumerate journal history');
+ assert.ok(!JSON.stringify(log).includes('other private payload'));
+ state.document.getElementById('refresh')!.click();await state.settle();assert.ok(!state.readKeys.some(key=>key.startsWith('chatgpt-journal:event:')));
+}
+for(const query of ['?chat='+id+'&download=1&state=1&state=1','?chat='+id+'&download=1&state=bad','?chat='+id+'&state=1','?download=1&state=1']) {
+ const invalid=await fixture(query);assert.equal(invalid.downloads(),0);assert.equal(await invalid.export(),null,'ambiguous or unscoped state links must not fall back to full history');
 }

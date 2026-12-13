@@ -14,9 +14,9 @@ function fixture() {
  tabs:{get:async(id:number)=>({id,url}),query:async()=>[{id:8,url,status:'complete'},{id:7,url,status:'complete'}],sendMessage:async(_id:number,m:V)=>{if(unavailable)throw Error('renderer unavailable');if(hung)return new Promise(()=>{});if(delayedIntent){await new Promise(resolve=>setTimeout(resolve,delayedIntent));await call('goalController.intent(input)',{input:{url,tabId:7,id:m.goalId,operationId:m.operationId,text:m.text,baselineKey:native.promptKey}});}sent.push(m);return {ok:true};}},
  scripting:{executeScript:async()=>{if(++probeCount===appendOnProbe)await call(grantOnProbe?"appendJournal({kind:'goal.send_intent',operationId:'unknown-grant',sourceUrl:'https://chatgpt.com/'},{id:99,url:'https://chatgpt.com/'})":"appendJournal({kind:'watcher.started',sourceUrl:'https://chatgpt.com/c/unrelated'},{id:99,url:'https://chatgpt.com/c/unrelated'})");return [{result:structuredClone(native)}];}},alarms:{create:async(name:string,options:V)=>alarms.push({name,...options}),clear:async()=>{const hook=onClear;onClear=null;if(hook)await hook();return true;}}};
  const context=createContext({chrome,URL,console,TextEncoder,Uint8Array,setTimeout,clearTimeout,crypto:{subtle:webcrypto.subtle,randomUUID:()=>`wait-${++seq}`},Date:class extends Date{static now(){return clock;}},
- ensureGoalCoordinatorRecovery:async()=>{},goalRecoveryProof:()=>()=>ingress,journalIngressSnapshot:()=>({}),goalRequestObservations:new Map(),
+ ensureGoalCoordinatorRecovery:async()=>{},ensureJournalStartupRecovery:async()=>{},goalRecoveryProof:()=>()=>ingress,journalIngressSnapshot:()=>({}),goalRequestObservations:new Map(),
  latestRequestReceipt:async()=>receipt,completionCheckpointRead:async()=>checkpoint,inspectCompletedTurn:()=>{}});
- for(const name of ['journal-store','goal-policy','goal-store'])runInContext(readFileSync('extension/'+name+'.js','utf8'),context);
+ for(const name of ['journal-store','goal-policy','goal-store','goal-recovery-journal'])runInContext(readFileSync('extension/'+name+'.js','utf8'),context);
  runInContext(helpers,context);
  runInContext(source.slice(source.indexOf('async function reconcileWaitingGoalAnswer('),source.indexOf('// Recover only the old pre-navigation false block')),context);
  runInContext('let goalController=withTaskWaitCompletion(ChatGPTGoalStore.create({storage:chrome.storage.local,tabs:chrome.tabs,appendJournal}));',context);
@@ -111,6 +111,42 @@ assert.equal((await early.complete()).ok,true);assert.equal(early.data[key].earl
 await early.call('goalController.report(input)',{input:{url,tabId:7,id:early.data[key].id,operationId:'early-op',status:'confirmed',newPromptKey:'/c/task-wait|u2'}});
 await early.call('reconcileStagedTaskWait(goalController,url,7)',{url});assert.equal(early.data[key].phase,'paused');assert.ok(early.data[key].taskWait,JSON.stringify(early.data[key]));assert.equal(early.data[key].taskWait.minutes,2);assert.equal(early.sent.length,0);
 const grant=fixture();await grant.setup();grant.data['chatgpt-journal:meta'].active[99]={kind:'goal.send_intent',operationId:'unknown'};assert.equal((await grant.complete()).pendingWait,true);assert.equal(grant.sent.length,0);
+// A missed close leaves an unrelated unused ROOT handoff token. The real
+// maintenance/writer path revokes only that capability, allowing this same
+// Goal to persist its wait and later reserve exactly one continuation.
+{
+ const closed=fixture();await closed.setup();
+ const meta=closed.data['chatgpt-journal:meta'],foreign='https://chatgpt.com/c/closed-wait-fixture',op='closed-wait-transfer';
+ meta.active[99]={kind:'handoff.sending',operationId:op,at:900000,requestBindingSchema:1,requestBinding:null};
+ delete meta.tabs[99];
+ meta.handoffSourceClaims[foreign]={operationId:op,tabId:99,at:899999};
+ meta.handoffNavigationClaims[op]={sourceUrl:foreign,tabId:99,at:899999};
+ const savedHandoff={id:op,sourceUrl:foreign,stage:'sending',prompt:'Exact saved transfer context\n  kept intact'};
+ closed.data['chatgpt-handoff:99']=structuredClone(savedHandoff);
+ const original=structuredClone(closed.data[key]),claims=structuredClone(meta.handoffSourceClaims);
+ assert.equal((await closed.complete()).pendingWait,true,'unknown token reproduces the absent countdown');
+ assert.equal(closed.data[key].taskWait,undefined);assert.equal(closed.sent.length,0);
+ await closed.call('revokeClosedHandoffTokens()');
+ assert.deepEqual(closed.data[key],original,'revocation cannot rewrite the Goal or its settings');
+ assert.deepEqual(closed.data['chatgpt-handoff:99'],savedHandoff);assert.deepEqual(closed.data['chatgpt-journal:meta'].handoffSourceClaims,claims);
+ assert.equal(closed.data['chatgpt-journal:meta'].active[99],undefined);
+ assert.equal((await closed.complete()).ok,true);
+ const savedWait=structuredClone(closed.data[key].taskWait);assert.equal(savedWait.minutes,2);
+ await closed.complete();await closed.call('revokeClosedHandoffTokens()');
+ assert.deepEqual(closed.data[key].taskWait,savedWait,'repeated observations cannot restart the countdown');
+ closed.restart();closed.clock(savedWait.dueAt);await closed.call('pumpTaskWaits()');
+ assert.ok(closed.sent.length>0);assert.equal(new Set(closed.sent.map(message=>message.operationId)).size,1);
+ assert.match(closed.sent[0].text,/At least 2 minutes have elapsed/);
+ const reserved=closed.data[key].operation,input={url,tabId:7,id:original.id,operationId:reserved.id,text:reserved.text};
+ assert.equal((await closed.call('goalController.intent(input)',{input})).ok,true);
+ assert.equal((await closed.call('goalController.authorize(input)',{input})).ok,true);
+ await closed.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId},{id:7,url})",{input,url});
+ await assert.rejects(closed.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId},{id:7,url})",{input,url}));
+ assert.equal((await closed.call('goalController.report(input)',{input:{...input,status:'confirmed',newPromptKey:'/c/task-wait|next'}})).ok,true);
+ assert.equal(closed.data[key].continuations,1);assert.equal(closed.data[key].taskWait,null);
+ const delivered=closed.sent.length;await closed.call('pumpTaskWaits()');assert.equal(closed.sent.length,delivered);
+ await assert.rejects(closed.call("appendJournal({kind:'send.authorized',operationId:op},{id:99})",{op}));
+}
 const hanging=fixture();await hanging.setup();await hanging.complete();hanging.hung(true);hanging.clock(hanging.data[key].taskWait.dueAt);await hanging.call('pumpTaskWaits()');const hangingOp=hanging.data[key].operation;
 assert.equal((await hanging.call('goalController.check(input)',{input:{url,tabId:7,id:hanging.data[key].id,operationId:hangingOp.id}})).ok,true);assert.equal(hanging.data[key].operation.status,'reserved');assert.ok(hanging.alarms.length>0);
 hanging.hung(false);await hanging.call('pumpTaskWaits()');assert.equal(hanging.data[key].operation.id,hangingOp.id);assert.equal(hanging.sent.length,1);

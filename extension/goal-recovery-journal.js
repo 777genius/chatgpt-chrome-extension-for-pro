@@ -8,6 +8,7 @@ globalThis.ChatGPTGoalRecoveryJournal = (() => {
   const metaKey='chatgpt-journal:meta',prefix='chatgpt-journal:event:',batchSize=50;
   const creations=new Set(['goal.started','goal.answer_continue','goal.preparation_retried','goal.resumed','goal.wait_elapsed']);
   const snapshots=new WeakMap();
+  const closedHandoffs=new WeakMap();
   const key=sequence=>prefix+String(sequence).padStart(12,'0');
   const fail=(code,message)=>{throw Object.assign(Error(message),{code});};
   const nonempty=value=>typeof value==='string'&&value.length>0;
@@ -190,5 +191,88 @@ globalThis.ChatGPTGoalRecoveryJournal = (() => {
     }
     return finish(meta,prior.scope,events,snapshot.firstSequence,anchors,owners);
   }
-  return Object.freeze({read,refresh});
+  const validOwner=value=>Number.isSafeInteger(value)&&value>=0;
+  function observationStorage(storage,live) {
+    const check=()=>{
+      let current=false;try{current=typeof live==='function'&&live()===true;}catch{}
+      if(!current)fail('HANDOFF_UNSPENT_OBSERVATION_CANCELLED','The read-only observation was cancelled');
+    };
+    check();
+    return {get:async keys=>{check();const values=await storage.get(keys);check();return values;}};
+  }
+  function closedOwner(owner,openTabIds,journalError) {
+    if(!validOwner(owner)||!Array.isArray(openTabIds)||openTabIds.some(id=>!validOwner(id)))
+      fail('HANDOFF_UNSPENT_SCOPE','A complete valid owner observation is required');
+    if(openTabIds.includes(owner))fail('HANDOFF_UNSPENT_OWNER_OPEN','The handoff owner is still open');
+    if(journalError!==undefined&&journalError!=='')fail('HANDOFF_UNSPENT_JOURNAL','Journal health is not established');
+  }
+  async function closedHandoffState(storage,meta,owner) {
+    const active=meta.active?.[owner],operationId=active?.operationId;
+    if(!meta.active||Array.isArray(meta.active)||!active||active.kind!=='handoff.sending'||!nonempty(operationId)||!Number.isFinite(active.at)||active.at<=0||
+        active.consumed!==undefined&&active.consumed!==false||active.requestBinding!=null||
+        active.requestBindingSchema!==undefined&&active.requestBindingSchema!==1||
+        Object.entries(meta.active||{}).some(([id,value])=>Number(id)!==owner&&value?.operationId===operationId))
+      fail('HANDOFF_UNSPENT_ACTIVE','The exact unconsumed handoff grant is not established');
+    const sources=Object.entries(meta.handoffSourceClaims||{}).filter(([,claim])=>claim?.operationId===operationId);
+    const sourceUrl=sources.length===1&&chat(sources[0][0]),sourceClaim=sources[0]?.[1],navigation=meta.handoffNavigationClaims?.[operationId];
+    if(!sourceUrl||sources[0][0]!==sourceUrl||sourceClaim.tabId!==owner||!navigation||navigation.tabId!==owner||navigation.sourceUrl!==sourceUrl)
+      fail('HANDOFF_UNSPENT_CLAIM','The original handoff source claims are missing or conflicting');
+    if(Object.values(meta.requests||{}).some(value=>value?.operationId===operationId)||
+        Object.values(meta.retrySendClaims||{}).some(value=>value?.operationId===operationId)||
+        Object.values(meta.retryPreparingByChat||{}).some(value=>value?.operationId===operationId)||
+        Object.hasOwn(meta.retryConsumedOperations||{},operationId)||Object.hasOwn(meta.retryReleasedOperations||{},operationId))
+      fail('HANDOFF_UNSPENT_REQUEST','The operation has a conflicting request or send index');
+    const recordKey='chatgpt-handoff:'+owner,goalReceipt='chatgpt-goal-cas:provisional',retryReceipt='chatgpt-retry-cas:provisional';
+    const values=await storage.get([recordKey,goalReceipt,retryReceipt]);
+    if(!values||typeof values!=='object')fail('HANDOFF_UNSPENT_STATE','Invalid handoff storage response');
+    if(values[goalReceipt]!=null||values[retryReceipt]!=null)fail('HANDOFF_UNSPENT_PROVISIONAL','A provisional transaction is unresolved');
+    const record=values[recordKey];
+    if(!record||record.id!==operationId||record.sourceUrl!==sourceUrl||record.tabId!==undefined&&record.tabId!==owner||
+        !['navigating','sending','failed'].includes(record.stage)||record.sendReceipt!=null||record.acceptance!=null||
+        record.observedAcceptance!=null||record.acceptedUserId!=null||record.requestBinding!=null||record.requestWitnessOverflow||
+        record.requestWitnesses!=null&&(!Array.isArray(record.requestWitnesses)||record.requestWitnesses.length))
+      fail('HANDOFF_UNSPENT_STATE','The preserved handoff is missing, changed or already accepted');
+    return immutable({owner,operationId,sourceUrl,active,sourceClaim,navigation,record});
+  }
+  function finishClosedHandoff(storage,meta,state) {
+    const plan=immutable({ok:true,code:'HANDOFF_UNSPENT_TOKEN_OBSERVED',kind:'closed-unspent-handoff-token-observation',
+      head:meta.sequence,journalStartedAt:meta.startedAt});
+    closedHandoffs.set(plan,{storage,meta,state});
+    return plan;
+  }
+  // Current-token observation only, never a historical never-sent claim.
+  // Authorization atomically consumes this token before MAIN can send. The
+  // writer must still recheck closed ownership and all live commit fences.
+  async function observeClosedUnspentHandoff({storage,owner,openTabIds,journalError,live=()=>true}) {
+    closedOwner(owner,openTabIds,journalError);
+    const observing=observationStorage(storage,live);
+    const meta=await header(observing),state=await closedHandoffState(observing,meta,owner);
+    const current=await header(observing),fresh=await closedHandoffState(observing,current,owner);
+    if(!Number.isFinite(meta.startedAt)||meta.startedAt<=0||current.startedAt!==meta.startedAt||current.sequence<meta.sequence||
+        JSON.stringify(fresh)!==JSON.stringify(state))
+      fail('HANDOFF_UNSPENT_CHANGED','The handoff observation changed while reading');
+    return finishClosedHandoff(storage,current,fresh);
+  }
+  async function refreshClosedUnspentHandoff({storage,plan,openTabIds,journalError,live=()=>true,expectedOwner,expectedOperationId,expectedToken}) {
+    const prior=closedHandoffs.get(plan);
+    if(!prior||prior.storage!==storage)fail('HANDOFF_UNSPENT_SNAPSHOT','Refresh requires this reader original storage observation');
+    if(expectedOwner!==undefined&&expectedOwner!==prior.state.owner||expectedOperationId!==undefined&&expectedOperationId!==prior.state.operationId||
+        expectedToken!==undefined&&JSON.stringify(expectedToken)!==JSON.stringify(prior.state.active))
+      fail('HANDOFF_UNSPENT_SCOPE','The private observation does not match the expected event scope');
+    const fresh=await observeClosedUnspentHandoff({storage,owner:prior.state.owner,openTabIds,journalError,live}),next=closedHandoffs.get(fresh);
+    if(next.meta.startedAt!==prior.meta.startedAt||next.meta.sequence<plan.head||JSON.stringify(next.state)!==JSON.stringify(prior.state))
+      fail('HANDOFF_UNSPENT_CHANGED','The current token or its preserved handoff changed');
+    return fresh;
+  }
+  const closedObservation=observe=>async input=>{
+    try{return await observe(input);}
+    catch(error) {
+      // Shared Goal readers keep their existing API. This boundary emits only
+      // coarse handoff codes, never the failing row or storage error payload.
+      if(error?.code==='GOAL_JOURNAL_META')fail('HANDOFF_UNSPENT_JOURNAL_META','The journal header is missing or corrupt');
+      throw error;
+    }
+  };
+  return Object.freeze({read,refresh,observeClosedUnspentHandoff:closedObservation(observeClosedUnspentHandoff),
+    refreshClosedUnspentHandoff:closedObservation(refreshClosedUnspentHandoff)});
 })();

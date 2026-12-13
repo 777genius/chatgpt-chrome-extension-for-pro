@@ -360,7 +360,66 @@ function recoverProvisionalGoalCAS() {
   journalQueue=recovery;
   return recovery.catch(error=>{if(!error.journalPolicy){journalFailure=String(error?.message||error);console.error('Goal CAS recovery failed',error);}throw error;});
 }
+// Cancel only the exact currently unused capability of a positively closed
+// owner. This makes no claim about historical sends and never replays a handoff.
+function revokeClosedUnspentHandoff(owner,operationId,expectedToken) {
+  const refuse=code=>Object.assign(Error('Closed handoff token could not be safely revoked'),{journalPolicy:true,code});
+  let fingerprint;
+  try {fingerprint=JSON.stringify(expectedToken);}catch {return Promise.reject(refuse('HANDOFF_TOKEN_SCOPE'));}
+  if(!Number.isSafeInteger(owner)||owner<0||typeof operationId!=='string'||!operationId||
+      !expectedToken||Array.isArray(expectedToken)||expectedToken.kind!=='handoff.sending'||expectedToken.operationId!==operationId||
+      !Number.isFinite(expectedToken.at)||expectedToken.at<=0||expectedToken.consumed!==undefined&&expectedToken.consumed!==false)
+    return Promise.reject(refuse('HANDOFF_TOKEN_SCOPE'));
+  const token=JSON.parse(fingerprint),ingress=journalIngressSnapshot(owner,''),storage=chrome.storage.local;
+  const live=()=>journalFailure===''&&!journalIngressChanged(ingress,owner,'');
+  const work=journalQueue.catch(()=>{}).then(async()=>{
+    const reader=globalThis.ChatGPTGoalRecoveryJournal;
+    if(!live()||!reader?.observeClosedUnspentHandoff||!reader?.refreshClosedUnspentHandoff)
+      throw refuse('HANDOFF_TOKEN_UNPROVEN');
+    const closed=async()=>{
+      let tabs;
+      try {tabs=await chrome.tabs.query({});}catch {throw refuse('HANDOFF_TOKEN_TABS_UNAVAILABLE');}
+      if(!live()||!Array.isArray(tabs)||tabs.some(tab=>!Number.isSafeInteger(tab?.id)||tab.id<0)||
+          new Set(tabs.map(tab=>tab.id)).size!==tabs.length)throw refuse('HANDOFF_TOKEN_TABS_UNAVAILABLE');
+      if(tabs.some(tab=>tab.id===owner))throw refuse('HANDOFF_TOKEN_OWNER_OPEN');
+      return tabs.map(tab=>tab.id);
+    };
+    const openTabIds=await closed(),recordKey='chatgpt-handoff:'+owner;
+    const keys=[JOURNAL_META,recordKey,GOAL_CAS_RECEIPT,RETRY_CAS_RECEIPT],before=await storage.get(keys),meta=before[JOURNAL_META];
+    if(!live()||!Number.isSafeInteger(meta?.sequence)||meta.sequence<0||meta.sequence>=Number.MAX_SAFE_INTEGER||
+        !meta.active||Array.isArray(meta.active)||JSON.stringify(meta.active[owner])!==fingerprint||
+        Object.keys(meta.active).some(id=>Number(id)===owner&&id!==String(owner))||
+        before[GOAL_CAS_RECEIPT]!=null||before[RETRY_CAS_RECEIPT]!=null)
+      throw refuse('HANDOFF_TOKEN_CHANGED');
+    const plan=await reader.observeClosedUnspentHandoff({storage,owner,openTabIds,journalError:journalFailure,live});
+    const freshTabs=await closed();
+    const fresh=await reader.refreshClosedUnspentHandoff({storage,plan,openTabIds:freshTabs,journalError:journalFailure,live,
+      expectedOwner:owner,expectedOperationId:operationId,expectedToken:token});
+    const current=await storage.get(keys);
+    if(!live()||fresh.head!==meta.sequence||fresh.journalStartedAt!==meta.startedAt||
+        JSON.stringify(current[JOURNAL_META])!==JSON.stringify(meta)||JSON.stringify(current[recordKey])!==JSON.stringify(before[recordKey])||
+        current[GOAL_CAS_RECEIPT]!=null||current[RETRY_CAS_RECEIPT]!=null)
+      throw refuse('HANDOFF_TOKEN_CHANGED');
+    const sequence=meta.sequence+1,recordedAt=Date.now(),active={...meta.active};
+    delete active[owner];
+    const event={schema:1,sequence,recordedAt,kind:'handoff.unspent_token_revoked',scope:'current-unused-token',
+      operationId,tabId:owner,grantAt:token.at,...journalVersionMetadata()};
+    // No tab/route, payload, claim or Goal key is added or changed. A later
+    // authorization sees no token; an earlier authorization makes CAS refuse.
+    await storage.set({[`${JOURNAL_PREFIX}${String(sequence).padStart(12,'0')}`]:event,
+      [JOURNAL_META]:{...meta,sequence,lastAt:recordedAt,active}});
+    return {ok:true,sequence,operationId,owner};
+  });
+  journalQueue=work;
+  return work.catch(error=>{
+    if(error?.journalPolicy||String(error?.code||'').startsWith('HANDOFF_UNSPENT_'))throw error;
+    journalFailure=String(error?.message||error);
+    throw refuse('HANDOFF_TOKEN_STORAGE');
+  });
+}
 function appendJournal(event, tab = {}, options = {}) {
+  if(event?.kind==='handoff.unspent_token_revoked')return Promise.reject(Object.assign(
+    Error('Handoff token revocation requires the internal writer'),{journalPolicy:true,code:'HANDOFF_TOKEN_INTERNAL'}));
   if(event?.kind==='request.started')recordJournalIngress(event,tab);
   const enqueueTabId=tab.id??event.tabId??null;
   const enqueueUrl=retryDraftUrl(options?.goalCAS?.url||event.sourceUrl||tab.url||event.url||'');

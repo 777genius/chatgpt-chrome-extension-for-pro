@@ -6,7 +6,11 @@ type Row=Record<string,any>;
 type Manual={tabId:number;requestId:string;startedAt:number;sourceUrl:string};
 type Scope={url:string;goalId:string;operationId:string;baselineOperationId?:string|null;baselineHandoff?:{id:string;sourceUrl:string};manualStart?:Manual;tabIds?:number[]};
 type Snapshot={ok:true;meta:Row;events:Row[];firstSequence:number;head:number;scope:Scope;verification:Row};
-type Reader={read:(storage:Storage,input:Scope)=>Promise<Snapshot>;refresh:(storage:Storage,snapshot:Snapshot)=>Promise<Snapshot>};
+type ClosedPlan={ok:true;code:string;head:number;journalStartedAt:number};
+type ClosedInput={storage:Storage;owner:number;openTabIds:number[];journalError?:string;live?:()=>boolean;expectedOwner?:number;expectedOperationId?:string;expectedToken?:Row};
+type Reader={read:(storage:Storage,input:Scope)=>Promise<Snapshot>;refresh:(storage:Storage,snapshot:Snapshot)=>Promise<Snapshot>;
+ observeClosedUnspentHandoff:(input:ClosedInput)=>Promise<ClosedPlan>;
+ refreshClosedUnspentHandoff:(input:Omit<ClosedInput,'owner'>&{plan:ClosedPlan})=>Promise<ClosedPlan>};
 const url='https://chatgpt.com/c/scoped-goal',foreign='https://chatgpt.com/c/foreign-fixture';
 const metaKey='chatgpt-journal:meta',prefix='chatgpt-journal:event:';
 const key=(sequence:number)=>prefix+String(sequence).padStart(12,'0');
@@ -41,6 +45,7 @@ class Storage {
     if(names.length>this.splitAbove)throw Error('Synthetic response-size limit');
     return Object.fromEntries(names.flatMap(name=>{
       if(name===metaKey)return [[name,structuredClone(this.meta)]];
+      if(!name.startsWith(prefix))return this.data[name]===undefined?[]:[[name,structuredClone(this.data[name])]];
       const sequence=Number(name.slice(prefix.length));
       if(this.missing.has(sequence))return [];
       return [[name,structuredClone(this.data[name]||{schema:1,sequence,kind:'handoff.fixture',sourceUrl:foreign,
@@ -50,7 +55,7 @@ class Storage {
   async set(_value:Row) {this.writes++;throw Error('Recovery is read-only');}
   async remove(_keys:string[]) {this.writes++;throw Error('Recovery is read-only');}
   async clear() {this.writes++;throw Error('Recovery is read-only');}
-  sequences():number[] {return this.calls.flatMap(value=>Array.isArray(value)?value.map(name=>Number(name.slice(prefix.length))):[]);}
+  sequences():number[] {return this.calls.flatMap(value=>Array.isArray(value)?value.filter(name=>name.startsWith(prefix)).map(name=>Number(name.slice(prefix.length))):[]);}
 }
 const fixture=(head=120)=>{
   const storage=new Storage(head);
@@ -263,3 +268,96 @@ for(const patch of [
   assert.ok(storage.sequences().every(sequence=>sequence>=71),'split reads never fall through to old history');
 }
 console.log('Goal recovery journal: fixed-head creation suffix, bounded foreign payloads, exact manual binding, strict gaps/corruption and incremental read-only refresh.');
+
+// This observes only the current unused token, never historical delivery.
+// The token/claims/payload remain intact; no journal history is read at all.
+const closedOwner=17,closedOperation='closed-transfer',closedRecord='chatgpt-handoff:'+closedOwner;
+function closedFixture() {
+ const storage=new Storage(200600);
+ storage.meta={sequence:200600,startedAt:1,journalFloor:200500,
+  active:{[closedOwner]:{kind:'handoff.sending',operationId:closedOperation,at:2}},requests:{},
+  handoffSourceClaims:{[foreign]:{operationId:closedOperation,tabId:closedOwner,at:1}},
+  handoffNavigationClaims:{[closedOperation]:{sourceUrl:foreign,tabId:closedOwner,at:1}}};
+ storage.data[closedRecord]={id:closedOperation,sourceUrl:foreign,stage:'sending',prompt:'Preserve exact synthetic context\n  and attachments',fileName:'context.txt'};
+ storage.data['chatgpt-goal:'+url]={id:'untouched-goal',goal:'Exact saved objective',phase:'waiting'};
+ return storage;
+}
+const observeClosed=(storage:Storage,openTabIds=[7])=>reader.observeClosedUnspentHandoff({storage,owner:closedOwner,openTabIds});
+for(const explicitFalse of [false,true]) {
+ const storage=closedFixture();
+ if(explicitFalse)Object.assign(storage.meta.active[closedOwner],{consumed:false,requestBinding:null,requestBindingSchema:1});
+ const before=JSON.stringify({meta:storage.meta,data:storage.data}),plan=await observeClosed(storage);
+ assert.equal(plan.ok,true);assert.equal(plan.code,'HANDOFF_UNSPENT_TOKEN_OBSERVED');assert.equal(plan.head,200600);assert.equal(plan.journalStartedAt,1);
+ assert.equal(Object.isFrozen(plan),true);assert.ok(JSON.stringify(plan).length<300,'public plans contain only coarse bounded metadata');
+ assert.equal(JSON.stringify(plan).includes(closedOperation),false);assert.equal(JSON.stringify(plan).includes(foreign),false);
+ assert.deepEqual(storage.sequences(),[],'current-token observation never reads the historical journal');assert.equal(storage.writes,0);
+ assert.equal(JSON.stringify({meta:storage.meta,data:storage.data}),before);
+ storage.calls=[];storage.meta.sequence=200602;
+ const fresh=await reader.refreshClosedUnspentHandoff({storage,plan,openTabIds:[7],expectedOwner:closedOwner,expectedOperationId:closedOperation,expectedToken:storage.meta.active[closedOwner]});
+ assert.equal(fresh.head,200602);assert.deepEqual(storage.sequences(),[],'refresh also checks only current state');
+ await assert.rejects(()=>reader.refreshClosedUnspentHandoff({storage,plan:structuredClone(plan),openTabIds:[]}),{code:'HANDOFF_UNSPENT_SNAPSHOT'});
+ await assert.rejects(()=>reader.refreshClosedUnspentHandoff({storage:closedFixture(),plan,openTabIds:[]}),{code:'HANDOFF_UNSPENT_SNAPSHOT'});
+ await assert.rejects(()=>reader.refreshClosedUnspentHandoff({storage,plan,openTabIds:[],expectedOwner:18}),{code:'HANDOFF_UNSPENT_SCOPE'});
+ await assert.rejects(()=>reader.refreshClosedUnspentHandoff({storage,plan,openTabIds:[],expectedOperationId:'another-operation'}),{code:'HANDOFF_UNSPENT_SCOPE'});
+ await assert.rejects(()=>reader.refreshClosedUnspentHandoff({storage,plan,openTabIds:[],expectedToken:{...storage.meta.active[closedOwner],at:3}}),{code:'HANDOFF_UNSPENT_SCOPE'});
+ assert.equal(storage.writes,0);
+}
+for(const kind of ['consumed','malformed-consumed','live','invalid-owner','invalid-open','claim-owner','claim-source','duplicate-source','navigation-owner','missing-record','record-id',
+ 'receipt','accepted','terminal','request-binding','request-index','retry-index','goal-provisional','retry-provisional','record-request','invalid-at','owner-conflict','race']) {
+ const storage=closedFixture(),active=storage.meta.active[closedOwner];let owner=closedOwner,openTabIds=[7];
+ if(kind==='consumed')active.consumed=true;
+ if(kind==='malformed-consumed')active.consumed='false';
+ if(kind==='live')openTabIds.push(closedOwner);
+ if(kind==='invalid-owner')owner=-1;
+ if(kind==='invalid-open')openTabIds=[Number.NaN];
+ if(kind==='claim-owner')storage.meta.handoffSourceClaims[foreign].tabId=18;
+ if(kind==='claim-source')storage.meta.handoffNavigationClaims[closedOperation].sourceUrl=url;
+ if(kind==='duplicate-source')storage.meta.handoffSourceClaims[url]={...storage.meta.handoffSourceClaims[foreign]};
+ if(kind==='navigation-owner')storage.meta.handoffNavigationClaims[closedOperation].tabId=18;
+ if(kind==='missing-record')delete storage.data[closedRecord];
+ if(kind==='record-id')storage.data[closedRecord].id='other-handoff';
+ if(kind==='receipt')storage.data[closedRecord].sendReceipt={};
+ if(kind==='accepted')storage.data[closedRecord].acceptance={};
+ if(kind==='terminal')storage.data[closedRecord].stage='sent';
+ if(kind==='request-binding')active.requestBinding={requestId:'observed-request'};
+ if(kind==='record-request')storage.data[closedRecord].requestWitnesses=[{requestId:'native-request'}];
+ if(kind==='request-index')storage.meta.requests.r={operationId:closedOperation,sourceUrl:foreign};
+ if(kind==='retry-index')storage.meta.retryConsumedOperations={[closedOperation]:200521};
+ if(kind==='goal-provisional')storage.data['chatgpt-goal-cas:provisional']={schema:1};
+ if(kind==='retry-provisional')storage.data['chatgpt-retry-cas:provisional']={schema:1};
+ if(kind==='invalid-at')active.at=Number.NaN;
+ if(kind==='owner-conflict')storage.meta.active[18]={...active};
+ let headers=0;
+ if(kind==='race')storage.onGet=names=>{if(names[0]===metaKey&&++headers===2)active.consumed=true;};
+ await assert.rejects(()=>reader.observeClosedUnspentHandoff({storage,owner,openTabIds}),kind);
+ assert.equal(storage.writes,0,kind+' never modifies any storage');
+}
+{
+ const storage=closedFixture();let live=true;
+ storage.onGet=names=>{if(names.includes(closedRecord))live=false;};
+ await assert.rejects(()=>reader.observeClosedUnspentHandoff({storage,owner:closedOwner,openTabIds:[],live:()=>live}),{code:'HANDOFF_UNSPENT_OBSERVATION_CANCELLED'});
+ assert.equal(storage.calls.length,2,'cancellation stops before another metadata read');assert.equal(storage.writes,0);
+}
+for(const kind of ['live','reused-id','changed-schema','changed-record','regression','new-journal','journal-error']) {
+ const storage=closedFixture(),plan=await observeClosed(storage);let openTabIds=[7];
+ if(kind==='live')openTabIds.push(closedOwner);
+ if(kind==='reused-id')storage.meta.active[closedOwner].at++;
+ if(kind==='changed-schema')storage.meta.active[closedOwner].requestBindingSchema=1;
+ if(kind==='changed-record')storage.data[closedRecord].prompt+=' Changed';
+ if(kind==='regression')storage.meta.sequence--;
+ if(kind==='new-journal')storage.meta.startedAt++;
+ await assert.rejects(()=>reader.refreshClosedUnspentHandoff({storage,plan,openTabIds,journalError:kind==='journal-error'?'Synthetic writer failure':''}),kind);
+ assert.equal(storage.writes,0);
+}
+{
+ const storage=closedFixture();storage.meta.sequence=Number.NaN;
+ await assert.rejects(()=>observeClosed(storage),{code:'HANDOFF_UNSPENT_JOURNAL_META'});
+ assert.equal(storage.writes,0);
+}
+{
+ const storage=closedFixture();let headers=0;
+ storage.onGet=names=>{if(names[0]===metaKey&&++headers===2)storage.meta.sequence++;};
+ assert.equal((await observeClosed(storage)).head,200601,'unrelated journal append does not invalidate the unchanged current token');
+ assert.equal(storage.writes,0);assert.deepEqual(storage.sequences(),[]);
+}
+console.log('Closed unused handoff token: current-state private plans, exact fingerprints/claims/payload, zero history reads/writes and changed/live/consumed/health refusals passed.');
