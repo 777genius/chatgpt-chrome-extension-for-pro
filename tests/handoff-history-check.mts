@@ -83,6 +83,7 @@ captureReadiness({});
 // rendered user row is virtualized. History capture must carry that binding.
 const recoveryDom=parseHTML('<div data-content-search-turn-key="last-turn"><div role="status"><span class="text-chatgpt-recovery">Interrupted</span><button>New chat</button></div></div>');
 const recoveryButton=recoveryDom.document.querySelector('button')! as any;
+for(const node of recoveryDom.document.querySelectorAll('*'))Object.assign(node,{getClientRects:()=>[{width:240,height:32}]});
 const latest={id:'last-turn',isMostRecentTurn:true,isReadOnly:false,turn:{items:[{type:'user-message',messageId:'last-user',message:'Latest task'}]}};
 recoveryButton.__reactFiber$test={memoizedProps:{children:{props:{id:'chatgptConversations.responseError.startNewChat'}}},return:{memoizedProps:{entries:[latest],isChatConversation:true,conversationId:'source',isConversationFetching:false,isConversationLoading:false,hasLoadError:false},return:null}};
 const recoveryCtx=createContext({document:recoveryDom.document,URL,location:{pathname:'/c/source',origin:'https://chatgpt.com'}});

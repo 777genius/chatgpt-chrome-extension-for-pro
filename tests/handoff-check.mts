@@ -150,6 +150,7 @@ function probeCheck(){
  const entry={id:'fallback-delivery',isMostRecentTurn:true,isReadOnly:false,showRequestUserInputStatus:true,showPendingLoadingMessage:false,
   turn:{status:'in_progress'},errorMessage:delivery.textContent};
  delivery.__reactFiber$test={memoizedProps:{entry},return:null};const deliveryContainer=document.createElement('div');deliveryContainer.setAttribute('data-content-search-turn-key','fallback-delivery');deliveryContainer.append(delivery);document.append(deliveryContainer);
+ for(const node of [delivery,deliveryContainer as any])node.getClientRects=()=>[{width:240,height:32}];
  assert.equal(runInContext('inspectChatError(1).action',ctx),'retry','native input delivery error works without a retry button');
  entry.isMostRecentTurn=false;assert.equal(runInContext('inspectChatError(1).action',ctx),'unknown');entry.isMostRecentTurn=true;
  entry.isReadOnly=true;assert.equal(runInContext('inspectChatError(1).action',ctx),'unknown');entry.isReadOnly=false;
