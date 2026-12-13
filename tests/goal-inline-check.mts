@@ -1063,3 +1063,58 @@ for(const action of ['copy','journal']){
 {
  const f=fixture('https://chatgpt.com/');await tick();f.details().click();assert.equal(f.element('[data-goal-journal]').disabled,true,'unsaved chats cannot export unrelated logs');f.instance.dispose();
 }
+
+// A cold timed-out observation must not turn storage notices into an endless
+// disabled retry loop. Only an explicit retry observes again; it never Arms.
+{
+ const pending=deferred<Result>();const f=fixture(chat,false,false,false,false,null,pending.promise);await tick();
+ f.respond(()=>pending.promise);
+ f.notify(['chatgpt-goal:https://chatgpt.com/c/foreign']);
+ await f.advance(10000);
+ assert.equal(f.calls.length,1,'timeout discards queued storage refresh instead of immediately disabling Retry');
+ assert.equal(f.toggle().disabled,false,'unknown state exposes usable observation retry');
+ assert.match(f.toggle().getAttribute('aria-description')!,/taking longer/);
+ for(let i=0;i<3;i++){f.notify(['chatgpt-goal:https://chatgpt.com/c/foreign']);await f.advance(10000);}
+ assert.equal(f.calls.length,1,'foreign notices cannot restart a failed cold read');
+ const saved=goal();f.respond(()=>({ok:true,url:chat,record:saved,composer:null}));
+ f.toggle().click();await tick();assert.equal(f.calls.length,1,'untrusted switch clicks cannot retry');
+ f.click(f.toggle());await tick();assert.equal(f.calls.length,2);assert.equal(f.calls.at(-1)!.action,'get');
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true','successful explicit read adopts original saved Goal');
+ pending.resolve({ok:true,url:chat,record:null,composer:null});await tick();
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true','late timed-out result cannot erase adopted Goal');
+ assert.ok(f.calls.every(call=>call.action==='get'));assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+
+// A valid asynchronous bind retires an earlier GET failure and restores
+// same-chat observation, so a subsequent authoritative Stop is adopted.
+{
+ const f=fixture();await tick();f.click(f.toggle());await tick();
+ await f.instance.manualIntent({text:'Original verified objective',baselineKey:'/c/synthetic-goal-a|before',eventAt:f.now()});
+ const intent=f.composerState()!,get=deferred<Result>(),bind=deferred<Result>();
+ f.respond(value=>value.action==='get'?get.promise:value.action==='bind'?bind.promise:{ok:false});
+ const observing=f.instance.refresh();await f.advance(5000);await f.advance(5000);await observing;
+ assert.match(f.toggle().getAttribute('aria-description')!,/taking longer/);
+ const saved={...goal(),id:intent.id,goal:'Original verified objective'};
+ const bound:Composer={...intent,phase:'bound',binding:{url:chat}};
+ f.setRecord(saved);f.setComposer(bound);bind.resolve({ok:true,url:chat,tabId:7,record:saved,composer:bound});await tick();
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true');
+ f.respond(null);f.setRecord({...saved,phase:'stopped'});const before=f.calls.length;
+ f.notify(['chatgpt-goal:'+chat]);await tick();
+ assert.equal(f.calls.length,before+1,'successful binding clears failed-read suppression for authoritative updates');
+ assert.equal(f.calls.at(-1)!.action,'get');assert.equal(f.toggle().getAttribute('aria-checked'),'false','same-chat Stop remains authoritative');
+ get.resolve({ok:true,url:chat,record:saved,composer:bound});await tick();assert.equal(f.toggle().getAttribute('aria-checked'),'false','late timed-out GET cannot undo Stop');
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+
+// A failed background GET must not hide a later exact-chat Stop notice.
+{
+ const f=fixture();await tick();const saved=goal();f.setRecord(saved);await f.instance.refresh();
+ const held=deferred<Result>();f.respond(()=>held.promise);const reading=f.instance.refresh();await f.advance(10000);await reading;
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true','failed read preserves the known Goal');
+ f.respond(null);f.setRecord({...saved,phase:'stopped'});const before=f.calls.length;
+ f.notify(['chatgpt-goal:'+chat]);await tick();
+ assert.equal(f.calls.length,before+1,'exact-chat state change can recover a failed observation');
+ assert.equal(f.toggle().getAttribute('aria-checked'),'false','authoritative Stop must not remain stale');
+ held.resolve({ok:true,url:chat,record:saved,composer:null});await tick();assert.equal(f.toggle().getAttribute('aria-checked'),'false');
+ assert.equal(f.state.nativeSends,0);f.instance.dispose();
+}

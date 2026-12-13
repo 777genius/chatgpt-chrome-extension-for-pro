@@ -11,7 +11,7 @@
     const ownerToken=prefix+'-'+Math.random().toString(36).slice(2);
     const ownerAttribute='data-chatgpt-goal-inline-owner';
     let ownsDOM=false;
-    let disposed=false,route=null,epoch=0,sequence=0,record=null,composer=null,loaded=false,loading=false,ownTabId=null;
+    let disposed=false,route=null,epoch=0,sequence=0,record=null,composer=null,loaded=false,loading=false,readFailed=false,ownTabId=null;
     let busy=false,journalBusy=false,arming=null,pendingRefresh=false,error='',armFailure='',open=false,anchor=null,editor=null,layoutItem=null,hydrated=null;
     const cleanups=[];
     let observer=null,binding=null,bindTimer=null,bindGeneration=0,failedBinding=null,readObservation=null;
@@ -351,7 +351,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
         if(record&&policy.canonical(record.url)!==next)record=null;
         return true;
       }
-      stopBinding();arming=null;record=null;composer=null;loaded=false;loading=false;busy=false;pendingRefresh=false;error='';armFailure='';failedBinding=null;
+      stopBinding();arming=null;record=null;composer=null;loaded=false;loading=false;readFailed=false;busy=false;pendingRefresh=false;error='';armFailure='';failedBinding=null;
       open=false;panel.hidden=true;resetFields();render();
       return true;
     }
@@ -462,6 +462,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       if(result?.record&&policy.canonical(result.record.url)!==policy.canonical(url))throw Error('Goal response belongs to another chat');
     }
     function apply(result) {
+      readFailed=false;
       clearActionDiagnostics();
       if(Number.isInteger(result.tabId)&&result.tabId>=0)ownTabId=result.tabId;
       record=result.record||null;
@@ -567,7 +568,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       // other tabs otherwise keep invalidating it and leave Loading Goal forever.
       if(busy||loading){pendingRefresh=true;return;}
       const url=route,revision=epoch,serial=++sequence;
-      loading=true;render();
+      loading=true;readFailed=false;render();
       try {
         const result=await readGoal(url);
         if(!accepts(url,revision,serial))return;
@@ -585,7 +586,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
         resumeBinding();render();
       } catch(cause) {
         if(!accepts(url,revision,serial))return;
-        loaded=false;error='Goal: '+String(cause?.message||cause);
+        loaded=false;readFailed=true;pendingRefresh=false;error='Goal: '+String(cause?.message||cause);
       } finally {
         if(accepts(url,revision,serial)) {
           loading=false;render();
@@ -734,6 +735,11 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
     listen(document,'DOMContentLoaded',ready);
     listen(document,'readystatechange',ready);
     const unsubscribe=subscribe(keys=>{
+      // Only an exact state change may recover a failed observation. Foreign
+      // or unknown storage traffic must not restart its timeout indefinitely.
+      if(readFailed&&(!Array.isArray(keys)||!keys.some(key=>
+          key==='chatgpt-goal:'+policy.canonical(current())||
+          ownTabId!==null&&key==='chatgpt-goal-composer:'+ownTabId)))return;
       // Tab-local composer updates must not make every open chat read Goal.
       // Before tab identity is hydrated, retain conservative reconciliation.
       if(Array.isArray(keys)&&ownTabId!==null&&!keys.some(key=>key==='chatgpt-goal-composer:'+ownTabId||
