@@ -6,6 +6,17 @@
   const nativeTimeMatches=(nativeAt,requestAt)=>Number.isFinite(nativeAt)&&Number.isFinite(requestAt)&&Math.abs(nativeAt-requestAt)<=NATIVE_CLOCK_SKEW_MS;
   const MARKER='GOAL_COMPLETE';
   const BLOCKED_MARKER='GOAL_BLOCKED';
+  const TASK_WAIT_FORMAT='Если нужно дождаться внешнего результата, можешь указать TASK_WAIT N в ответе, где N - целое число минут от 1 до 1440. Расширение сохранит цель активной и продолжит после ожидания в пределах исходных лимитов. Не используй этот сигнал, когда можешь продолжать полезную работу сейчас.';
+  function taskWaitMinutes(response) {
+    if(typeof response!=='string')return null;
+    let minutes=null;
+    const pattern=/(?<![\p{L}\p{N}_])TASK_WAIT[\t ]+([1-9][0-9]{0,3})(?![\p{L}\p{N}_]|[.,/][0-9])/gu;
+    for(const match of response.matchAll(pattern)) {
+      const value=Number(match[1]);
+      if(value<=1440)minutes=Math.max(minutes||0,value);
+    }
+    return minutes;
+  }
   const COMPLETION_FORMAT='Только после полного выполнения всей цели ответь ровно одной строкой GOAL_COMPLETE без точки в конце. Всё сообщение должно состоять только из этой строки: без Markdown, кавычек, пояснений, итогов и любого другого текста.';
   const WAIT_FORMAT='Ожидание само по себе не является блокировкой, даже если работа занимает долгое время: очередь CI, ожидание runner, выполняющиеся проверки, сборка, развёртывание или распространение изменений требуют времени. Не используй GOAL_BLOCKED для CI, runner, проверок или деплоя в очереди или в работе. Дождись результата штатным механизмом, затем проверь результат и продолжай работу end-to-end. Не завершай попытку только из-за ожидания и не объявляй цель заблокированной; не подменяй ожидание частыми проверками, повторными запусками или обходом ограничений. Соблюдай заданные лимиты цели и ручную остановку пользователя.';
   const BLOCKED_FORMAT='Прежде чем считать цель заблокированной, проверь актуальное состояние и штатные способы продолжения; отдельно ответь себе: какое именно действие пользователя необходимо, почему его нельзя выполнить самостоятельно штатными средствами и почему до его получения нельзя сделать никакой полезной работы. Не выдавай GOAL_BLOCKED, если хоть один из этих пунктов не установлен. Ошибка проверки, уязвимая или неподтверждённая зависимость, непройденное ревью, необходимость исправить код, подготовить подписанный выпуск или выполнить merge сами по себе не требуют вмешательства владельца: изучи причины, исправь доступное, дождись текущих проверок и продолжай другие независимые части цели. Если конкретный инструмент не поддерживает действие, проверь, доступны ли в текущей среде и с имеющимися правами другие официальные штатные способы выполнить его; отсутствие функции в одном инструменте само по себе не доказывает блокировку. Не выдумывай доступные инструменты и не обходи запреты или права доступа. Не считай старое сообщение о блокировке или частичный результат доказательством текущей блокировки. Если выполнение какого-то действия ограничено, не обходи ограничения странными, сомнительными или небезопасными путями; выполни остальное в рамках разрешений. Только когда для продолжения действительно требуется вмешательство пользователя или владельца (например, отсутствующие права, данные или решение), а простое ожидание результата не поможет, ответь ровно одной строкой GOAL_BLOCKED без оформления и другого текста.';
@@ -16,7 +27,7 @@
   function retryMessage(value) {
     return typeof value==='string'&&value.trim().length<=500&&value.trim()?value.trim():DEFAULT_RETRY_MESSAGE;
   }
-  const CONTINUATION='Продолжай выполнение исходной цели до полного результата. Проверь всё end-to-end, включая необходимые pull requests, merge и успешные проверки, если это входит в цель. '+INCOMPLETE_FORMAT+' '+WAIT_FORMAT+' '+PARTIAL_PROGRESS_FORMAT+' '+COMPLETION_FORMAT+' '+BLOCKED_FORMAT;
+  const CONTINUATION='Продолжай выполнение исходной цели до полного результата. Проверь всё end-to-end, включая необходимые pull requests, merge и успешные проверки, если это входит в цель. '+INCOMPLETE_FORMAT+' '+WAIT_FORMAT+' '+TASK_WAIT_FORMAT+' '+PARTIAL_PROGRESS_FORMAT+' '+COMPLETION_FORMAT+' '+BLOCKED_FORMAT;
   function canonical(value) {
     try {
       const url=new URL(value);
@@ -61,14 +72,14 @@
     return ['Цель (автономное выполнение):',objectiveText(record),
       ...(record.rules?['Условия завершения:',record.rules]:[]),
       'Продолжай работу end-to-end. Успешные проверки, публикация и merge должны действительно состояться, если это требуется целью.',
-      INCOMPLETE_FORMAT,WAIT_FORMAT,PARTIAL_PROGRESS_FORMAT,
+      INCOMPLETE_FORMAT,WAIT_FORMAT,TASK_WAIT_FORMAT,PARTIAL_PROGRESS_FORMAT,
       COMPLETION_FORMAT,BLOCKED_FORMAT].join('\n\n');
   }
   function supplementsText(record) {
     return (record.supplements||[]).map((item,index)=>'Дополнение пользователя '+(index+1)+':\n'+item.userText);
   }
   function continuationText(record) {
-    return [CONTINUATION,'Исходная цель:',objectiveText(record),...(record.sourceContexts||[]).map(x=>'Сохранённый контекст предыдущего чата '+x.url+' (история, не новая цель):\n'+x.text),...supplementsText(record),
+    return [CONTINUATION,...(record.taskWait?.dueAt<=record.taskWaitResumeAt?['At least '+record.taskWait.minutes+' minutes have elapsed. Continue the saved goal.']:[]),'Исходная цель:',objectiveText(record),...(record.sourceContexts||[]).map(x=>'Сохранённый контекст предыдущего чата '+x.url+' (история, не новая цель):\n'+x.text),...supplementsText(record),
       ...(record.rules?['Условия завершения:',record.rules]:[])].join('\n\n');
   }
   function handoffText(record) {
@@ -148,7 +159,7 @@
     if(record.continuations>=record.maxContinuations)return 'budget';
     return 'continue';
   }
-  const api=Object.freeze({NATIVE_CLOCK_SKEW_MS,nativeTimeMatches,MARKER,BLOCKED_MARKER,CONTINUATION,RETRY_MESSAGE_KEY,DEFAULT_RETRY_MESSAGE,retryMessage,DEFAULTS,canonical,pageUrl,temporaryPageUrl,composerSettings,settings,initialText,continuationText,handoffText,submittedTextMatches,richGoalHistoryMatches,exactMarker,exactBlockedMarker,terminalMarker,decision});
+  const api=Object.freeze({NATIVE_CLOCK_SKEW_MS,nativeTimeMatches,MARKER,BLOCKED_MARKER,CONTINUATION,RETRY_MESSAGE_KEY,DEFAULT_RETRY_MESSAGE,retryMessage,DEFAULTS,canonical,pageUrl,temporaryPageUrl,composerSettings,settings,initialText,continuationText,handoffText,submittedTextMatches,richGoalHistoryMatches,exactMarker,exactBlockedMarker,terminalMarker,decision,taskWaitMinutes});
   root.ChatGPTGoalPolicy=api;
   if(typeof module!=='undefined')module.exports=api;
 })(globalThis);

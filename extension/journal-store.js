@@ -460,9 +460,31 @@ function appendJournal(event, tab = {}, options = {}) {
     let goalCASKey=null;
     if(goalCAS) {
       const {url,expected,next,fence}=goalCAS;
-      if(!['goal.answer_continue','goal.answer_complete','goal.answer_blocked','goal.answer_budget','goal.answer_deadline','goal.answer_unverified'].includes(event.kind)||
+      // Only answer_wait may attach a newly proved request fence. All existing
+      // transitions still require the persisted expected fence verbatim.
+      const wait=next?.taskWait;
+      const waitAcceptance=goalCAS.waitAcceptance===true&&event.kind==='goal.answer_wait'&&
+        expected&&!expected.operation&&!expected.taskWait&&['waiting','paused'].includes(expected.phase)&&
+        !expected.stopRequested&&(!expected.pauseRequested||expected.phase==='paused')&&!expected.manualPending&&!expected.manualOverride&&
+        next&&!next.operation&&next.phase===expected.phase&&wait?.tabId===tabId&&
+        wait.id===wait.completionKey&&wait.completionKey===next.lastCompletionKey&&
+        wait.promptKey===next.expectedPromptKey&&wait.userId===fence?.userId&&
+        Number.isInteger(wait.minutes)&&wait.minutes>=1&&wait.minutes<=1440&&
+        Number.isFinite(wait.startedAt)&&wait.dueAt===wait.startedAt+wait.minutes*60000&&
+        /^[a-f0-9]{64}$/.test(wait.replyDigest||'')&&
+        JSON.stringify(next.queuedResumeFence)===JSON.stringify(fence)&&
+        (!expected.queuedResumeFence||JSON.stringify(expected.queuedResumeFence)===JSON.stringify(fence))&&
+        ['goal','rules','goalLinkTargets','startedAt','deadlineAt','maxMinutes','maxContinuations','continuations','supplements',
+          'sourceContexts','originUrl','lineageId','manualStart','manualSupplementBinding'].every(name=>JSON.stringify(next[name])===JSON.stringify(expected[name]))&&
+        (expected.expectedPromptKey===wait.promptKey||expected.handoffPending&&expected.handoffAcceptedUserId===wait.userId);
+      if(!['goal.answer_continue','goal.answer_complete','goal.answer_blocked','goal.answer_budget','goal.answer_deadline','goal.answer_unverified','goal.answer_wait','goal.wait_elapsed'].includes(event.kind)||
           retryDraftUrl(sourceUrl)!==url||!expected||!next||expected.url!==url||next.url!==url||expected.id!==next.id||
-          event.goalId!==expected.id||JSON.stringify(expected.queuedResumeFence)!==JSON.stringify(fence)||
+          event.goalId!==expected.id||event.kind==='goal.answer_wait'&&!waitAcceptance||
+          (waitAcceptance||event.kind==='goal.wait_elapsed')&&(meta.retryPreparingByChat?.[url]||
+            Object.entries(meta.active||{}).some(([owner,value])=>value&&(Number(owner)===tabId||
+              [value.chatUrl,value.sourceUrl,meta.tabs?.[owner]?.url].some(item=>retryDraftUrl(item)===url)||
+              ![value.chatUrl,value.sourceUrl,meta.tabs?.[owner]?.url].some(item=>retryDraftUrl(item)))))||
+          !waitAcceptance&&JSON.stringify(expected.queuedResumeFence)!==JSON.stringify(fence)||
           next.operation&&JSON.stringify(next.operation.queuedResumeFence)!==JSON.stringify(fence)||
           !await verifyGoalFence(fence,url,tabId))throw goalFenceChanged();
       goalCASKey='chatgpt-goal:'+url;

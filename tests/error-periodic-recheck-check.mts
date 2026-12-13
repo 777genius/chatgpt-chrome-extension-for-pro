@@ -8,13 +8,15 @@ const start=worker.indexOf('const ERROR_RECHECK_ALARM='),end=worker.indexOf('chr
 assert.ok(start>=0&&end>start,'browser-owned periodic scanner must be installed');
 const url='https://chatgpt.com/c/late-fixture';
 for(const existing of [null,{periodInMinutes:5}]) {
- let alarmListener:((alarm:any)=>void)|undefined,release!:()=>void;
+ let alarmListener:((alarm:any)=>void)|undefined,release!:()=>void,waitPumps=0;
  const gate=new Promise<void>(resolve=>{release=resolve;}),sent:any[]=[],created:any[]=[];
  const tabs=[{id:1,url,status:'complete'},{id:2,url:'https://chatgpt.com/c/another',status:'complete'},
   {id:3,url,status:'complete',discarded:true},{id:4,url,status:'complete',frozen:true},
   {id:5,url,status:'loading'},{id:6,url:'https://example.test/c/foreign',status:'complete'},
   {id:7,url:'https://chatgpt.com/',status:'complete'}];
- const ctx=createContext({URL,Promise,console,setTimeout,clearTimeout,chrome:{alarms:{get:async()=>existing,create:(...args:any[])=>{created.push(args);},
+ const ctx=createContext({URL,Promise,console,setTimeout,clearTimeout,
+  TASK_WAIT_ALARM:'chatgpt-goal-task-wait',pumpTaskWaits:async()=>{waitPumps++;},
+  chrome:{alarms:{get:async()=>existing,create:(...args:any[])=>{created.push(args);},
   onAlarm:{addListener:(fn:(a:any)=>void)=>{alarmListener=fn;}}},tabs:{query:async()=>tabs,
   sendMessage:async(id:number,message:any)=>{sent.push({id,message});if(id===2)throw Error('Content context unavailable');await gate;return {ok:true};}}}});
  runInContext(readFileSync('extension/goal-policy.js','utf8'),ctx);
@@ -26,6 +28,10 @@ for(const existing of [null,{periodInMinutes:5}]) {
  alarmListener!({name:'chatgpt-periodic-error-recheck'});await nextTurn();
  assert.deepEqual(sent.map(x=>x.id),[1,2],'only loaded unfrozen saved chats receive an observation tick');
  assert.deepEqual(structuredClone(sent[0].message),{type:'CHATGPT_ERROR_RECHECK',url});
+ assert.equal(waitPumps,1,'the existing periodic alarm also backs up Goal waits');
+ alarmListener!({name:'chatgpt-goal-task-wait'});await nextTurn();
+ assert.equal(waitPumps,2,'the dedicated wait alarm wakes the Goal coordinator');
+ assert.equal(sent.length,2,'a wait alarm does not start another error scan');
  alarmListener!({name:'chatgpt-periodic-error-recheck'});await nextTurn();assert.equal(sent.length,2,'overlapping ticks share one observation pass');
  release();await nextTurn();await nextTurn();
  alarmListener!({name:'chatgpt-periodic-error-recheck'});await nextTurn();
@@ -34,7 +40,7 @@ for(const existing of [null,{periodInMinutes:5}]) {
 // A permanently unresponsive renderer cannot stop every later browser tick.
 {
  let alarm!:(a:any)=>void,nextTimer=0;const timers=new Map<number,()=>void>(),sent:number[]=[];
- const ctx=createContext({URL,Promise,console,
+ const ctx=createContext({URL,Promise,console,TASK_WAIT_ALARM:'chatgpt-goal-task-wait',pumpTaskWaits:async()=>{},
   setTimeout:(fn:()=>void,delay:number)=>{assert.equal(delay,3000);timers.set(++nextTimer,fn);return nextTimer;},
   clearTimeout:(id:number)=>timers.delete(id),
   chrome:{alarms:{get:async()=>({periodInMinutes:5}),create:()=>{},onAlarm:{addListener:(fn:typeof alarm)=>{alarm=fn;}}},

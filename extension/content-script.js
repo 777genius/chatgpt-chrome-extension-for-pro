@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const SCRIPT_VERSION = '1.8.200';
+  const SCRIPT_VERSION = '1.8.201';
   if (globalThis.__chatgptNotifierVersion === SCRIPT_VERSION && globalThis.__chatgptNotifierAlive?.()) return;
   document.dispatchEvent(new document.defaultView.Event('chatgpt-notifier-retire-invalidated'));
   globalThis.__chatgptNotifierDispose?.();
@@ -14,6 +14,7 @@
   let manualSendIntent = null;
   let completionSendIntent = null;
   let completionAttempt = null;
+  let completionDelivery = null;
   let goalDispatchBusy = false;
   let goalDispatchQueue = Promise.resolve();
   let completionRecoveryTimer = null;
@@ -83,6 +84,8 @@
 
   function stopContext() {
     contextAlive = false;
+    if(completionDelivery?.timer!=null)clearTimeout(completionDelivery.timer);
+    completionDelivery=null;
     statusIndicator?.dispose();
     inlineGoal?.dispose();
     deferredTaskObserver?.dispose();
@@ -215,16 +218,11 @@
 
   function turnNodes() {
     try {
-      const turns = Array.from(pageRoot().querySelectorAll('[data-testid^="conversation-turn-"]'));
-      if (turns.length > 0) return turns;
-      // Native search units can use a server turn ID instead of the older
-      // fallback-turn prefix. Ignore retained hidden rows from other turns.
-      return Array.from(pageRoot().querySelectorAll('[data-chatgpt-search-unit-key$=":user"], [data-chatgpt-search-unit-key$=":assistant"]'))
-        .filter(node=>{
-          if(!node.isConnected||!node.getClientRects().length||node.closest('[hidden],[inert],[aria-hidden="true"],[data-app-shell-active-page="false"]'))return false;
-          const style=document.defaultView?.getComputedStyle?.(node);
-          return style?.display!=='none'&&!['hidden','collapse'].includes(style?.visibility);
-        });
+      const turns = Array.from(pageRoot().querySelectorAll('[data-testid^="conversation-turn-"], [data-chatgpt-search-unit-key$=":user"], [data-chatgpt-search-unit-key$=":assistant"]')).filter(isElementVisible);
+      // A mounted native unit can wrap its legacy row. Keep one chronological
+      // row per visible turn; hidden retained fallback rows must not mask it.
+      const candidates=new Set(turns);
+      return turns.filter(turn=>{for(let parent=turn.parentElement;parent;parent=parent.parentElement)if(candidates.has(parent))return false;return true;});
     } catch {
       return [];
     }
@@ -2233,11 +2231,14 @@
 
   function sendCompletion(snapshot, attempt) {
     const fingerprint = `${snapshot.promptKey}|${snapshot.assistantKey}|${snapshot.response.slice(0, 1000)}`;
-    if (fingerprint === lastSentFingerprint) return;
-
-    lastSentFingerprint = fingerprint;
-    void audit('completion.delivery_started',{promptKey:snapshot.promptKey,startedAt:attempt.startedAt});
-    runtimeMessage({
+    if(fingerprint===lastSentFingerprint||completionDelivery?.fingerprint===fingerprint)return;
+    if(completionDelivery?.timer!=null)clearTimeout(completionDelivery.timer);
+    const delivery={fingerprint,timer:null,count:0};completionDelivery=delivery;
+    const current=()=>runtimeAvailable()&&completionDelivery===delivery&&completionAttempt===attempt&&
+      attempt.token===watchToken&&attempt.path===location.pathname&&attempt.id===globalThis.__chatgptNotifierAttemptId&&
+      attempt.requestId===(globalThis.__chatgptNotifierRequestId||null)&&!isGenerating()&&currentErrors().length===0&&
+      latestPromptSnapshot()?.promptKey===snapshot.promptKey&&latestPromptSnapshot()?.response===snapshot.response;
+    const payload={
       type: 'CHATGPT_RESPONSE_COMPLETE',
       attemptId:attempt.id,completionStartedAt:attempt.startedAt,requestId:attempt.requestId,
       url:location.href,
@@ -2251,9 +2252,21 @@
         ? `${snapshot.promptKey}|${snapshot.assistantKey}`
         : '',
       dismissOnReturn: false
-    }).then(result=>{
+    };
+    const deliver=async()=>{
+      delivery.timer=null;
+      if(!current()){if(completionDelivery===delivery)completionDelivery=null;return;}
+      delivery.count++;
+      void audit('completion.delivery_started',{promptKey:snapshot.promptKey,startedAt:attempt.startedAt});
+      let result;try{result=await runtimeMessage(payload);}catch{}
+      if(!current())return;
       void audit('completion.delivery_result',{reason:result?.ok===true?'acknowledged':result?.ok===false?'rejected':'no-ack'});
-    });
+      if(result?.ok===true){lastSentFingerprint=fingerprint;completionDelivery=null;return;}
+      if(delivery.count<3&&result?.retryable===true)delivery.timer=setTimeout(()=>void deliver(),delivery.count===1?1000:5000);
+      // Keep the local fence after unknown ACK or exhausted attempts. A new
+      // request replaces it; an uncertain OS notification must not be replayed.
+    };
+    void deliver();
     deferredTaskObserver?.refresh();
     void renameHandoff();
   }

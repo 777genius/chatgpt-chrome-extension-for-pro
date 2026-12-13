@@ -68,7 +68,8 @@
         try{if(id)elapsedBase=Math.max(0,Number(win.localStorage.getItem('cggi-elapsed:'+id))||0);}catch{}
       }
       const activity=record?.phase==='waiting'?composerActivity():null;
-      if(activity!==null) {
+      if(record?.taskWait&&record.phase==='waiting')bannerStatus.textContent='◎ Waiting · '+record.taskWait.minutes+' min';
+      else if(activity!==null) {
         const label='◎ '+(activity==='generating'?'Active':record.manualPending?'Confirming message':
           activity==='idle'?'Waiting to continue':'Checking chat');
         if(bannerStatus.textContent!==label)bannerStatus.textContent=label;
@@ -127,7 +128,7 @@
     panel.append(actions);
     const style=node('style',{'data-chatgpt-goal-inline':'style'});
     style.textContent=`
-.cggi-banner{position:relative;z-index:1;box-sizing:border-box;width:100%;min-width:0;display:flex;align-items:center;gap:10px;padding:9px 16px;border:1px solid rgba(127,127,127,.25);border-radius:18px 18px 0 0;background:#ececec;color:inherit;text-align:left;font:inherit;cursor:pointer}
+.cggi-banner{position:relative;z-index:1;box-sizing:border-box;width:100%;min-width:0;display:flex;align-items:center;gap:8px;padding:5px 12px;border:1px solid rgba(127,127,127,.25);border-radius:18px 18px 0 0;background:#ececec;color:inherit;text-align:left;font:inherit;cursor:pointer}
 html.dark .cggi-banner,[data-theme=dark] .cggi-banner{background:#242424}
 @media(prefers-color-scheme:dark){html:not(.light):not([data-theme=light]) .cggi-banner{background:#242424}}
 .cggi-banner[hidden],.cggi-banner button[hidden]{display:none}
@@ -156,7 +157,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
     }
     resetFields();
     const phases={preparing:'Preparing message',sending:'Sending authorized message',clicked:'Awaiting send confirmation',waiting:'Active',recovering:'Recovering request',handoff:'Moving to a new chat',paused:'Paused',completed:'Model declared GOAL_COMPLETE',blocked:'Blocked',stopped:'Stopped',moved:'Moved to a new chat'};
-    const phaseLabel=value=>value?.resumeRequested?'Resume queued':value?.phase!=='blocked'?(phases[value?.phase]||value?.phase):
+    const phaseLabel=value=>value?.taskWait&&value.phase==='waiting'?'Waiting · '+value.taskWait.minutes+' min':value?.resumeRequested?'Resume queued':value?.phase!=='blocked'?(phases[value?.phase]||value?.phase):
       value.reason==='Модель ответила точным маркером GOAL_BLOCKED'?'Blocked':
       value.reason==='Восстановление запроса завершилось ошибкой'?'Recovery paused':
       value.operation?.status==='reserved'?'Send paused':'Needs review';

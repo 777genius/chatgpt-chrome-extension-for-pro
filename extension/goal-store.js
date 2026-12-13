@@ -546,7 +546,7 @@
       if(!record)return null;
       const {operation, recoveryJournalFailure, ...safe}=record;
       return {...safe,...(currentJournalFailure(record)?{recoveryJournalFailure}:{}),
-        operation:operation?{id:operation.id,kind:operation.kind,status:operation.status,createdAt:operation.createdAt}:null};
+        operation:operation?{id:operation.id,kind:operation.kind,status:operation.status,createdAt:operation.createdAt,...(operation.waitId?{waitId:operation.waitId}:{})}:null};
     }
     // A damaged or incomplete suffix is never evidence. Persist only a
     // diagnostic for the exact still-current operation; do not write another
@@ -578,7 +578,7 @@
     }
     function stopTransition(old) {
       const inFlight=['sending','clicked'].includes(old.phase);
-      return {...old,phase:inFlight?old.phase:'stopped',stopRequested:inFlight,stoppedAt:now(),resumeRequested:false,stoppedReconciliation:null,
+      return {...old,phase:inFlight?old.phase:'stopped',stopRequested:inFlight,stoppedAt:now(),resumeRequested:false,stoppedReconciliation:null,taskWait:null,taskWaitResumeAt:null,
         ...(old.phase==='preparing'||(old.phase==='blocked'&&old.operation?.status==='reserved')?{operation:null,pendingSendKind:null}:{}),
         reason:inFlight?'Остановка после исхода текущей отправки':old.phase==='blocked'?
           'Явно остановлено после неизвестного исхода; проверьте журнал перед новым запуском':'Остановлено пользователем'};
@@ -637,8 +637,8 @@
             reason:'Неподтверждённая отправка пережила перезапуск; автоматический повтор запрещён'};
           await event('blocked',record,record.operation.tabId);
           await save(record);
-        } else if(['preparing','waiting','paused','recovering'].includes(record.phase)&&now()>=record.deadlineAt) {
-          record={...record,phase:'stopped',operation:null,pendingSendKind:null,reason:'Время Goal истекло'};
+        } else if((['preparing','waiting','paused','recovering'].includes(record.phase)||record.taskWait&&record.phase==='blocked'&&record.operation?.status==='reserved')&&now()>=record.deadlineAt) {
+          record={...record,phase:'stopped',operation:null,pendingSendKind:null,taskWait:null,taskWaitResumeAt:null,reason:'Время Goal истекло'};
           await event('stopped',record,null);
           await save(record);
         }
@@ -692,6 +692,7 @@
         const current=await read(url);
         if(!current||current.phase!=='preparing'||current.operation?.status!=='reserved'||
             current.stopRequested||current.pauseRequested)return null;
+        if(current.operation.waitId)return null; // Fresh wait proof is mandatory after restart.
         // A persisted refusal survives worker restart; the volatile proof does
         // not. Only bounded recovery may establish a new guarded operation.
         if(!operationProofCurrent(current)){await parkRecovery(current);return null;}
@@ -817,6 +818,10 @@
             }
           }
           let record={...old,phase:'waiting',pauseRequested:false,manualOverride:false,resumeRequested:false,reason:''};
+          if(old.taskWait) {
+            record={...record,pendingSendKind:null,pendingCompletion:null,reason:'Waiting · '+old.taskWait.minutes+' min'};
+            await event('resumed',record,tabId);await save(record);return {record};
+          }
           const pendingKind=old.manualPending?null:old.pendingSendKind||
             (old.pendingCompletion||old.manualOverride||recoveryBlocked?'continuation':null);
           if(pendingKind) {
@@ -853,7 +858,7 @@
     async function retryPreparation({url,tabId,id,operationId,noGrantVerified=false,proofStillCurrent}) {
       const outcome=await serialize(async()=>{
         const record=await read(url),op=record?.operation;
-        if(!proofCurrent(proofStillCurrent)||record?.id!==id||record.phase!=='blocked'||op?.id!==operationId||op.tabId!==tabId||
+        if(!proofCurrent(proofStillCurrent)||record?.id!==id||record.phase!=='blocked'||op?.id!==operationId||op.tabId!==tabId||op.waitId||
             !(op.status==='reserved'||op.status==='intent'&&noGrantVerified===true)||record.pauseRequested||record.stopRequested||record.manualOverride||
             record.manualPending||now()>=record.deadlineAt)return {ok:false};
         const guarded=proofStillCurrent!==undefined;
@@ -872,6 +877,34 @@
         return {ok:true,record:next};
       });
       return {ok:outcome.ok?await deliver(outcome.record):false};
+    }
+    async function matureTaskWait({url,tabId,id,waitId,expectedRecord,proofStillCurrent}) {
+      const result=await serialize(async()=>{
+        const old=await read(url),wait=old?.taskWait;
+        if(typeof proofStillCurrent!=='function'||!proofCurrent(proofStillCurrent)||old?.id!==id||wait?.id!==waitId||
+            JSON.stringify(view(old))!==JSON.stringify(expectedRecord)||old.phase!=='waiting'||old.operation||
+            old.pauseRequested||old.stopRequested||old.manualPending||old.manualOverride||wait.tabId!==tabId||
+            now()<wait.dueAt||now()>=old.deadlineAt||old.continuations>=old.maxContinuations)return null;
+        const next={...old,phase:'preparing',reason:'',taskWaitResumeAt:now(),pendingCompletion:null};
+        next.operation={...operation(next,'continuation',tabId,now()),waitId,recoveryProofRequired:true,queuedResumeFence:old.queuedResumeFence};
+        await event('wait_elapsed',next,tabId,{waitId},{goalCAS:{url:old.url,expected:old,next,fence:old.queuedResumeFence}});
+        recoveryProofs.set(next.operation.id,{url:old.url,proof:proofStillCurrent});
+        return next;
+      });
+      return {ok:!!result&&await deliver(result)};
+    }
+    async function reproveTaskWait({url,tabId,id,operationId,waitId,expectedRecord,proofStillCurrent,noGrantVerified=false}) {
+      const result=await serialize(async()=>{
+        const old=await read(url);
+        if(typeof proofStillCurrent!=='function'||!proofCurrent(proofStillCurrent)||old?.id!==id||!['preparing','blocked'].includes(old.phase)||old.phase==='blocked'&&noGrantVerified!==true||
+            old.operation?.id!==operationId||old.operation.status!=='reserved'||old.operation.waitId!==waitId||
+            old.taskWait?.id!==waitId||old.operation.tabId!==tabId||JSON.stringify(view(old))!==JSON.stringify(expectedRecord)||
+            old.pauseRequested||old.stopRequested||old.manualPending||now()>=old.deadlineAt)return null;
+        const next=old.phase==='blocked'?{...old,phase:'preparing',reason:''}:old;
+        if(next!==old)await save(next);
+        recoveryProofs.set(operationId,{url:old.url,proof:proofStillCurrent});return next;
+      });
+      return {ok:!!result&&await deliver(result)};
     }
     async function check({url,tabId,id,operationId,phase='preparing'}) {
       return serialize(async()=>{
@@ -934,7 +967,7 @@
           const next={...record,phase:stop?'stopped':pause?'paused':'waiting',resumeRequested:false,
             reason:stop?'Остановлено пользователем':pause?'Приостановлено пользователем':'',
             expectedPromptKey:expected,confirmedPromptBinding:null,handoffPending:false,operation:null,
-            lastConfirmedOperation:{id:operationId,tabId},
+            lastConfirmedOperation:{id:operationId,tabId},...(record.operation.waitId?{taskWait:null,taskWaitResumeAt:null}:{}),
             earlyCompletion:stop?null:early,earlyCompletions:[],
             continuations:record.continuations+(record.operation.kind==='continuation'?1:0)};
           await event('confirmed',next,tabId,{operationId,promptKey:newPromptKey});
@@ -1031,7 +1064,7 @@
         return {ok:proofCurrent(proofStillCurrent),record:view(next)};
       });
     }
-    async function completion({url,tabId,completionKey,promptKey,response,nativeVerified,rawExact,userId,nativeMarkerPending=false,verifiedQueuedResumeFence=null,handoffBinding=null,proofStillCurrent=null}) {
+    async function completion({url,tabId,completionKey,promptKey,response,nativeVerified,rawExact,userId,nativeMarkerPending=false,verifiedQueuedResumeFence=null,handoffBinding=null,proofStillCurrent=null,taskWaitEvidence=null}) {
       const target=canonical(url);
       if(nativeVerified!==true||!target||typeof completionKey!=='string'||!completionKey||typeof promptKey!=='string'||
           !completionKey.startsWith(promptKey+'|')||typeof response!=='string')return {ok:false};
@@ -1054,7 +1087,7 @@
           const saved=buffered(record,'manualEarlyCompletions','manualEarlyCompletion');
           const previous=saved.find(item=>item.completionKey===completionKey);
           if(previous&&!previous.nativeMarkerPending)return {ok:false};
-          const next={...record,manualEarlyCompletion:null,manualEarlyCompletions:[...saved.filter(item=>item.completionKey!==completionKey),{url:target,tabId,completionKey,promptKey,response,nativeVerified,rawExact,userId,nativeMarkerPending}].slice(-6)};
+          const next={...record,manualEarlyCompletion:null,manualEarlyCompletions:[...saved.filter(item=>item.completionKey!==completionKey),{url:target,tabId,completionKey,promptKey,response,nativeVerified,rawExact,userId,nativeMarkerPending,taskWaitEvidence}].slice(-6)};
           await event('manual_completion_staged',next,tabId,{completionKey,promptKey});
           if(deferred&&!proofCurrent(proofStillCurrent))return {ok:false};
           await save(next);return {ok:true,staged:true};
@@ -1068,7 +1101,7 @@
           if(previous&&!previous.nativeMarkerPending)return {ok:false};
           const next={...record,earlyCompletion:null,
             earlyCompletions:[...saved.filter(item=>item.completionKey!==completionKey),{url:target,tabId,completionKey,promptKey,response,
-              nativeVerified,rawExact,userId,nativeMarkerPending}].slice(-6)};
+              nativeVerified,rawExact,userId,nativeMarkerPending,taskWaitEvidence}].slice(-6)};
           await event('completion_staged',next,tabId,{completionKey,promptKey});
           if(deferred&&!proofCurrent(proofStillCurrent))return {ok:false};
           await save(next);
@@ -1089,10 +1122,24 @@
           }
           return {ok:false,pendingMarker:true};
         }
-        const outcome=policy.decision(record,response,rawExact,nativeVerified,now());
-        let next={...record,queuedResumeFence:null,markerPending:null,lastCompletionKey:completionKey,expectedPromptKey:promptKey,
+        let outcome=policy.decision(record,response,rawExact,nativeVerified,now());
+        if(record.taskWait&&outcome==='continue')return {ok:false,pendingWait:true};
+        const requested=policy.taskWaitMinutes(response),evidence=taskWaitEvidence;
+        if(outcome==='continue'&&(requested!==null||evidence)) {
+          if(!evidence||!Number.isInteger(evidence.minutes)||evidence.minutes<1||evidence.minutes>1440||
+              requested!==null&&evidence.minutes!==requested||evidence.completionKey!==completionKey||evidence.promptKey!==promptKey||
+              evidence.userId!==userId||evidence.tabId!==tabId||!/^[a-f0-9]{64}$/.test(evidence.replyDigest||'')||
+              evidence.fence?.userId!==userId||!Number.isSafeInteger(evidence.fence.requestSequence))return {ok:false,pendingWait:true};
+          outcome='wait';
+        }
+        const completedAt=now();
+        let next={...record,...(outcome!=='wait'?{taskWait:null,taskWaitResumeAt:null}:{}),queuedResumeFence:null,markerPending:null,lastCompletionKey:completionKey,expectedPromptKey:promptKey,
           handoffPending:false,handoffEarlyCompletionDeferred:false,earlyCompletion:null,earlyCompletions:[]};
-        if(outcome==='blocked')next={...next,phase:'blocked',reason:'Модель ответила точным маркером GOAL_BLOCKED',pendingCompletion:null};
+        if(outcome==='wait')next={...next,phase:record.phase==='paused'?'paused':'waiting',operation:null,pendingCompletion:null,
+          queuedResumeFence:evidence.fence,taskWait:{id:completionKey,completionKey,promptKey,userId,assistantKey:evidence.assistantKey,
+            replyDigest:evidence.replyDigest,minutes:evidence.minutes,startedAt:completedAt,dueAt:completedAt+evidence.minutes*60000,tabId},
+          reason:record.phase==='paused'?record.reason:'Waiting · '+evidence.minutes+' min'};
+        else if(outcome==='blocked')next={...next,phase:'blocked',reason:'Модель ответила точным маркером GOAL_BLOCKED',pendingCompletion:null};
         else if(outcome==='complete')next={...next,phase:'completed',reason:'Модель ответила точным маркером GOAL_COMPLETE'};
         else if(outcome==='budget'||outcome==='deadline')
           next={...next,phase:'stopped',reason:outcome==='budget'?'Лимит продолжений исчерпан':'Время Goal истекло'};
@@ -1101,10 +1148,10 @@
         if(deferred&&next.operation)next={...next,operation:{...next.operation,recoveryProofRequired:true}};
         if(record.queuedResumeFence&&next.operation)next={...next,operation:{...next.operation,queuedResumeFence:record.queuedResumeFence}};
         const details={completionKey,promptKey,nativeVerified:nativeVerified===true,exactMarker:outcome==='complete',blockedMarker:outcome==='blocked'};
-        if(record.queuedResumeFence) {
+        if(record.queuedResumeFence||outcome==='wait') {
           try {
             await event(outcome==='continue'?'answer_continue':'answer_'+outcome,next,tabId,details,
-              {goalCAS:{url:target,expected:record,next,fence:record.queuedResumeFence}});
+              {goalCAS:{url:target,expected:record,next,fence:record.queuedResumeFence||evidence.fence,waitAcceptance:outcome==='wait'}});
           } catch(error) {
             if(error?.code==='GOAL_FENCE_CHANGED')return {ok:false};
             throw error;
@@ -1118,7 +1165,7 @@
         return {ok:true,record:next,dispatch:next.phase==='preparing'};
       });
       if(result.dispatch)await deliver(result.record);
-      return {ok:result.ok,...(result.pendingMarker?{pendingMarker:true}:{}),record:view(await getRaw(target))};
+      return {ok:result.ok,...(result.pendingMarker?{pendingMarker:true}:{}),...(result.pendingWait?{pendingWait:true}:{}),record:view(await getRaw(target))};
     }
     function pendingManuals(record) {
       return Array.isArray(record?.manualPendingQueue)?record.manualPendingQueue:
@@ -1155,7 +1202,7 @@
         if(!latest||latest.userId!==last.userId||latest.promptKey!==last.promptKey||latest.userText!==last.userText||
             latest.userSentAtMs!==last.userSentAtMs||!fence||fence.requestId!==last.requestId||
             fence.startedAt!==last.startedAt||fence.userId!==last.userId||!Number.isSafeInteger(fence.requestSequence)||fence.requestSequence<1)return {ok:false};
-        const next={...old,phase:'waiting',reason:'',operation:null,manualStartedAt:last.startedAt,
+        const next={...old,phase:'waiting',reason:'',operation:null,taskWait:null,taskWaitResumeAt:null,manualStartedAt:last.startedAt,
           supplements:[...(old.supplements||[]),...supplements.map(item=>({...item,text:item.userText,eventAt:item.startedAt}))],
           manualSupplementBinding:last,expectedPromptKey:last.promptKey,handoffPending:false,handoffEarlyCompletionDeferred:false,manualPending:null,manualPendingQueue:[],
           queuedResumeFence:{requestSequence:fence.requestSequence,requestId:fence.requestId,startedAt:fence.startedAt,userId:fence.userId},
@@ -1206,7 +1253,7 @@
           const pending=[...pendingManuals(record),{tabId,requestId,startedAt,eventAt,text,baselineKey,
             ...(submittedUserId?{submittedUserId}:{}),
             ...(linkTargets!==undefined?{linkTargets}: {})}];
-          const next={...record,phase:inFlight?record.phase:paused?'paused':'waiting',manualStartedAt:startedAt,resumeRequested:false,queuedResumeFence:null,
+          const next={...record,phase:inFlight?record.phase:paused?'paused':'waiting',taskWait:null,taskWaitResumeAt:null,manualStartedAt:startedAt,resumeRequested:false,queuedResumeFence:null,
             manualPending:pending[0],manualPendingQueue:pending,manualOverride:false,markerPending:null,
             pendingCompletion:null,pendingSendKind:null,earlyCompletion:null,earlyCompletions:[],
             ...(!inFlight?{operation:null}:{}),reason:'Подтверждается отправленное дополнение к цели'};
@@ -1354,7 +1401,7 @@
         if(kind==='retry.planned')next={...record,phase:record.phase==='paused'?'paused':'recovering'};
         if(kind==='retry.confirmed'&&typeof promptKey==='string'&&promptKey.startsWith(new URL(target).pathname+'|'))
           next={...record,phase:record.phase==='paused'?'paused':'waiting',expectedPromptKey:promptKey,resumeRequested:false,reason:'',
-            ...(fenced?{queuedResumeFence:{...queuedResumeFence}}:{})};
+            taskWait:null,taskWaitResumeAt:null,...(fenced?{queuedResumeFence:{...queuedResumeFence}}:{})};
         if(['retry.failed','retry.blocked','draft.restore_failed'].includes(kind))
           next={...record,phase:record.phase==='paused'||record.pauseRequested?'paused':'blocked',reason:'Восстановление запроса завершилось ошибкой'};
         if(next===record)return;
@@ -1392,7 +1439,7 @@
             old.stopRequested||old.pauseRequested||old.manualPending||old.manualOverride||now()>=old.deadlineAt||
             witness.startedAt<=old.operation.createdAt||(old.supplements||[]).some(x=>x.requestId===witness.requestId||x.userId===witness.userId))return {ok:false};
         const supplement={...witness,tabId,text:witness.userText,eventAt:witness.startedAt};
-        const next={...old,phase:'handoff',preHandoffPhase:'recovering',handoffId,handoffTabId:tabId,
+        const next={...old,phase:'handoff',taskWait:null,taskWaitResumeAt:null,preHandoffPhase:'recovering',handoffId,handoffTabId:tabId,
           operation:null,reason:'',recoveredUnsentOperationId:operationId,
           supplements:[...(old.supplements||[]),supplement],manualSupplementBinding:supplement,
           manualStartedAt:witness.startedAt,expectedPromptKey:witness.promptKey};
@@ -1441,7 +1488,7 @@
         }
         if(!['waiting','paused','recovering'].includes(record.phase)&&!recoveryBlocked)throw Error('Goal отправляет сообщение; handoff остановлен');
         if(preflight)return {ok:true,required:true,goalId:record.id,claimed:false};
-        const next={...record,preHandoffPhase:recoveryBlocked?'recovering':record.phase,phase:'handoff',handoffId,handoffTabId:tabId};
+        const next={...record,preHandoffPhase:recoveryBlocked?'recovering':record.phase,phase:'handoff',taskWait:null,taskWaitResumeAt:null,handoffId,handoffTabId:tabId};
         await event('handoff_begin',next,tabId,{handoffId});
         await save(next);
         return {ok:true,required:true,goalId:record.id,claimed:true};
@@ -1524,7 +1571,7 @@
         // Keep one compact final proof per native user id; no assistant text is
         // needed beyond the exact marker for policy.decision().
         const compact={url:target,tabId,completionKey,promptKey,
-          response:policy.terminalMarker(response,rawExact,nativeVerified)?response:'',nativeVerified,rawExact,userId,nativeMarkerPending};
+          response:policy.terminalMarker(response,rawExact,nativeVerified)?response:policy.taskWaitMinutes(response)!==null?'TASK_WAIT '+policy.taskWaitMinutes(response):'',nativeVerified,rawExact,userId,nativeMarkerPending};
         const index=saved.findIndex(item=>item.userId===userId);
         const candidates=index<0?[...saved,compact]:saved.map((item,i)=>i===index?compact:item);
         if(candidates.length>256) {
@@ -1609,7 +1656,7 @@
       if(early&&deferEarlyCompletion!==true)await completion(early);
     }
 
-    return Object.freeze({diagnostics:()=>({pending:pendingTasks,stage:queueStage}),get,recordJournalRecoveryFailure,start,composerGet,composerObserve,composerObserveBlockedRequest,composerArm,composerDisarm,composerIntent,composerRequest,composerObserveOrigin,composerFollowup,composerBind,composerRestore,restoreBoundHandoff,recoverTab,control,resumeObserved,resumeWithSupplements,expireQueuedResume,rebindPrompt,retryPreparation,check,intent,authorize,report,recoverAcknowledgement,clearStoppedPreparation,adoptObservedManuals,completion,manual,manualBind,retry,handoffBegin,contextSnapshot,handoffAfterUnsent,handoffFailed,handoffPreparationReady,handoffSourceCompleted,handoffConfirm,handoffRetryBind,stageHandoffCompletion,
+    return Object.freeze({diagnostics:()=>({pending:pendingTasks,stage:queueStage}),get,recordJournalRecoveryFailure,start,composerGet,composerObserve,composerObserveBlockedRequest,composerArm,composerDisarm,composerIntent,composerRequest,composerObserveOrigin,composerFollowup,composerBind,composerRestore,restoreBoundHandoff,recoverTab,control,resumeObserved,resumeWithSupplements,expireQueuedResume,rebindPrompt,retryPreparation,matureTaskWait,reproveTaskWait,check,intent,authorize,report,recoverAcknowledgement,clearStoppedPreparation,adoptObservedManuals,completion,manual,manualBind,retry,handoffBegin,contextSnapshot,handoffAfterUnsent,handoffFailed,handoffPreparationReady,handoffSourceCompleted,handoffConfirm,handoffRetryBind,stageHandoffCompletion,
       context:async url=>{const record=await getRaw(url);return record&&(!['moved','completed','stopped','blocked'].includes(record.phase)||retryBlockedForHandoff(record))?policy.handoffText(record):'';}});
   }
   const api=Object.freeze({create});

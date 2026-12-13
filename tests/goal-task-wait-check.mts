@@ -1,0 +1,80 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {createContext,runInContext} from 'node:vm';
+import {webcrypto} from 'node:crypto';
+const url='https://chatgpt.com/c/task-wait',key='chatgpt-goal:'+url;
+const source=readFileSync('extension/service-worker.js','utf8');
+const helpers=source.slice(source.indexOf('// A wait carries'),source.indexOf('const ERROR_RECHECK_ALARM='));
+type V=Record<string,any>;
+function fixture() {
+ const data:V={},sent:V[]=[],alarms:V[]=[];let clock=1000000,seq=0,native:V,checkpoint:V,receipt:V,ingress=true,unavailable=false,hung=false,delayedIntent=0,probeCount=0,appendOnProbe=0,grantOnProbe=false;
+ const storage={get:async(keys:string|string[])=>structuredClone(Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(k=>[k,data[k]]))),set:async(values:V)=>Object.assign(data,structuredClone(values))};
+ const chrome={storage:{local:storage},runtime:{getManifest:()=>({version:'fixture'})},
+ tabs:{get:async(id:number)=>({id,url}),query:async()=>[{id:8,url,status:'complete'},{id:7,url,status:'complete'}],sendMessage:async(_id:number,m:V)=>{if(unavailable)throw Error('renderer unavailable');if(hung)return new Promise(()=>{});if(delayedIntent){await new Promise(resolve=>setTimeout(resolve,delayedIntent));await call('goalController.intent(input)',{input:{url,tabId:7,id:m.goalId,operationId:m.operationId,text:m.text,baselineKey:native.promptKey}});}sent.push(m);return {ok:true};}},
+ scripting:{executeScript:async()=>{if(++probeCount===appendOnProbe)await call(grantOnProbe?"appendJournal({kind:'goal.send_intent',operationId:'unknown-grant',sourceUrl:'https://chatgpt.com/'},{id:99,url:'https://chatgpt.com/'})":"appendJournal({kind:'watcher.started',sourceUrl:'https://chatgpt.com/c/unrelated'},{id:99,url:'https://chatgpt.com/c/unrelated'})");return [{result:structuredClone(native)}];}},alarms:{create:async(name:string,options:V)=>alarms.push({name,...options}),clear:async()=>true}};
+ const context=createContext({chrome,URL,console,TextEncoder,Uint8Array,setTimeout,clearTimeout,crypto:{subtle:webcrypto.subtle,randomUUID:()=>`wait-${++seq}`},Date:class extends Date{static now(){return clock;}},
+ ensureGoalCoordinatorRecovery:async()=>{},goalRecoveryProof:()=>()=>ingress,journalIngressSnapshot:()=>({}),goalRequestObservations:new Map(),
+ latestRequestReceipt:async()=>receipt,completionCheckpointRead:async()=>checkpoint,inspectCompletedTurn:()=>{}});
+ for(const name of ['journal-store','goal-policy','goal-store'])runInContext(readFileSync('extension/'+name+'.js','utf8'),context);
+ runInContext(helpers,context);
+ runInContext(source.slice(source.indexOf('async function reconcileWaitingGoalAnswer('),source.indexOf('// Recover only the old pre-navigation false block')),context);
+ runInContext('let goalController=withTaskWaitCompletion(ChatGPTGoalStore.create({storage:chrome.storage.local,tabs:chrome.tabs,appendJournal}));',context);
+ const call=(code:string,args:V={})=>{Object.assign(context,args);return runInContext(code,context);};
+ const setup=async()=>{
+  await call('goalController.start(input)',{input:{url,tabId:7,goal:'Synthetic wait',rules:'',maxContinuations:3,maxMinutes:60}});
+  const goal=data[key],op=goal.operation;
+  await call('goalController.intent(input)',{input:{url,tabId:7,id:goal.id,operationId:op.id,text:op.text}});
+  await call('goalController.report(input)',{input:{url,tabId:7,id:goal.id,operationId:op.id,status:'confirmed',newPromptKey:'/c/task-wait|u'}});
+  const row=await call('appendJournal(input,{id:7,url:input.sourceUrl})',{input:{kind:'request.started',sourceUrl:url,requestId:'r',eventAt:clock}});
+  native={ok:true,url,isLatest:true,isReadOnly:false,generating:false,hasError:false,turnStatus:'complete',assistantCompleted:true,assistantPhase:'final_answer',userId:'u',assistantKey:'a',promptKey:'/c/task-wait|u',userSentAtMs:clock,goalResponse:'Useful progress. TASK_WAIT 2 then TASK_WAIT 1.',goalRawExact:false};
+  checkpoint={requestId:'r',startedAt:clock,requestSequence:row.sequence,promptKey:native.promptKey,nativeUserId:'u'};receipt={requestId:'r',startedAt:clock,url,submittedUserId:'u'};sent.length=0;
+ };
+ const complete=()=>call('goalController.completion(input)',{input:{url,tabId:7,completionKey:native.promptKey+'|a',promptKey:native.promptKey,response:native.goalResponse,nativeVerified:true,userId:native.userId,rawExact:false}});
+ return {data,sent,alarms,call,setup,complete,restart:()=>call('goalController=withTaskWaitCompletion(ChatGPTGoalStore.create({storage:chrome.storage.local,tabs:chrome.tabs,appendJournal}));'),clock:(v:number)=>clock=v,native:(v:V)=>Object.assign(native,v),checkpoint:()=>checkpoint,ingress:(v:boolean)=>ingress=v,grantBetweenProbes:()=>{grantOnProbe=true;appendOnProbe=probeCount+2;},unrelatedBetweenProbes:()=>appendOnProbe=probeCount+2,delayedIntent:(v:number)=>delayedIntent=v,receipt:(v:V|null)=>receipt=v as V,hung:(v:boolean)=>hung=v,unavailable:(v:boolean)=>unavailable=v};
+}
+const f=fixture();await f.setup();
+for(const text of ['TASK_WAIT 5.5','TASK_WAIT 5,5','TASK_WAIT 5/2','TASK_WAIT 01','TASK_WAIT -1','XTASK_WAIT 2','TASK_WAIT 2e3','TASK_WAIT 1441'])assert.equal(f.call('ChatGPTGoalPolicy.taskWaitMinutes(text)',{text}),null,text);
+assert.equal(f.call('ChatGPTGoalPolicy.taskWaitMinutes(text)',{text:'inline TASK_WAIT 5, then continue; TASK_WAIT 2'}),5);
+assert.equal((await f.complete()).ok,true);const wait=structuredClone(f.data[key].taskWait);
+assert.equal(wait.minutes,2);assert.equal(f.data[key].phase,'waiting');assert.equal(f.sent.length,0);assert.equal(f.data[key].continuations,0);
+await f.complete();assert.deepEqual(f.data[key].taskWait,wait);
+await f.call('pumpTaskWaits()');assert.equal(f.sent.length,0);
+f.clock(wait.dueAt);await f.call('pumpTaskWaits()');assert.equal(f.sent.length,1);assert.match(f.sent[0].text,/At least 2 minutes have elapsed/);
+const reserved=f.data[key].operation;assert.equal(reserved.waitId,wait.id);assert.equal(reserved.recoveryProofRequired,true);
+f.restart();f.receipt(null);f.unavailable(true);await f.call('pumpTaskWaits()');assert.equal(f.data[key].operation.id,reserved.id);assert.equal(f.data[key].phase,'blocked');f.unavailable(false);
+await f.call('pumpTaskWaits()');assert.equal(f.data[key].operation.id,reserved.id);
+const input={url,tabId:7,id:f.data[key].id,operationId:reserved.id,text:reserved.text};
+assert.equal((await f.call('goalController.intent(input)',{input})).ok,true);
+assert.equal((await f.call('goalController.authorize(input)',{input})).ok,true);
+assert.equal((await f.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId},{id:7,url})",{input,url})).ok,true);
+await assert.rejects(f.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId},{id:7,url})",{input,url}));
+assert.equal(f.data[key].continuations,0);
+const missing=fixture();await missing.setup();delete missing.checkpoint().requestSequence;assert.equal((await missing.complete()).pendingWait,true);assert.equal(missing.sent.length,0);assert.equal(missing.data[key].taskWait,undefined);
+const forged=fixture();await forged.setup();const old=structuredClone(forged.data[key]);
+await assert.rejects(forged.call('appendJournal(event,{id:7,url},options)',{url,event:{kind:'goal.answer_wait',sourceUrl:url,goalId:old.id},options:{goalCAS:{url,expected:old,next:{...old,taskWait:{minutes:2}},waitAcceptance:true}}}),{code:'GOAL_FENCE_CHANGED'});
+const paused=fixture();await paused.setup();await paused.complete();await paused.call('goalController.control(input)',{input:{action:'pause',url,tabId:7,id:paused.data[key].id}});paused.clock(paused.data[key].taskWait.dueAt);await paused.call('pumpTaskWaits()');assert.equal(paused.sent.length,0);
+await paused.call('goalController.control(input)',{input:{action:'resume',url,tabId:7,id:paused.data[key].id}});await paused.call('pumpTaskWaits()');assert.equal(paused.data[key].operation?.waitId,paused.data[key].taskWait.id);
+const expired=fixture();await expired.setup();await expired.complete();expired.data[key].phase='blocked';expired.data[key].operation={id:'unknown',waitId:expired.data[key].taskWait.id,status:'intent'};expired.clock(expired.data[key].deadlineAt+1);expired.alarms.length=0;await expired.call('pumpTaskWaits()');assert.equal(expired.alarms.length,0);assert.equal(expired.sent.length,0);assert.equal(expired.data[key].operation.status,'intent');
+const changed=fixture();await changed.setup();await changed.complete();changed.clock(changed.data[key].taskWait.dueAt);changed.native({goalResponse:'changed same assistant TASK_WAIT 2'});await changed.call('pumpTaskWaits()');assert.equal(changed.sent.length,0);assert.equal(changed.data[key].operation,null);
+const newer=fixture();await newer.setup();await newer.complete();newer.clock(newer.data[key].taskWait.dueAt);await newer.call("appendJournal({kind:'request.started',sourceUrl:url,requestId:'new',eventAt:2000000},{id:7,url})",{url});await newer.call('pumpTaskWaits()');assert.equal(newer.sent.length,0);
+const stopped=fixture();await stopped.setup();await stopped.complete();await stopped.call('goalController.control(input)',{input:{action:'stop',url,tabId:7,id:stopped.data[key].id}});assert.equal(stopped.data[key].taskWait,null);await stopped.call('pumpTaskWaits()');assert.equal(stopped.sent.length,0);
+const root=fixture();await root.setup();const rootAnchor=root.data['chatgpt-journal:event:'+String(root.checkpoint().requestSequence).padStart(12,'0')];rootAnchor.sourceUrl='https://chatgpt.com/';rootAnchor.observedTabUrl='https://chatgpt.com/';root.data[key].manualStart={sourceUrl:'https://chatgpt.com/'};assert.equal((await root.complete()).errorCode,'TASK_WAIT_REQUEST_UNPROVEN');assert.equal(root.sent.length,0);
+const early=fixture();await early.setup();early.data[key].phase='sending';early.data[key].operation={id:'early-op',kind:'continuation',status:'intent',createdAt:1000000,tabId:7,text:'payload',baselineKey:'/c/task-wait|u'};
+early.native({promptKey:'/c/task-wait|u2',userId:'u2'});Object.assign(early.checkpoint(),{promptKey:'/c/task-wait|u2',nativeUserId:'u2'});early.receipt({requestId:'r',startedAt:1000000,url,submittedUserId:'u2'});
+assert.equal((await early.complete()).ok,true);assert.equal(early.data[key].earlyCompletions[0].response,'TASK_WAIT 2');await early.call('goalController.control(input)',{input:{action:'pause',url,tabId:7,id:early.data[key].id}});
+await early.call('goalController.report(input)',{input:{url,tabId:7,id:early.data[key].id,operationId:'early-op',status:'confirmed',newPromptKey:'/c/task-wait|u2'}});
+await early.call('reconcileStagedTaskWait(goalController,url,7)',{url});assert.equal(early.data[key].phase,'paused');assert.ok(early.data[key].taskWait,JSON.stringify(early.data[key]));assert.equal(early.data[key].taskWait.minutes,2);assert.equal(early.sent.length,0);
+const grant=fixture();await grant.setup();grant.data['chatgpt-journal:meta'].active[99]={kind:'goal.send_intent',operationId:'unknown'};assert.equal((await grant.complete()).pendingWait,true);assert.equal(grant.sent.length,0);
+const hanging=fixture();await hanging.setup();await hanging.complete();hanging.hung(true);hanging.clock(hanging.data[key].taskWait.dueAt);await hanging.call('pumpTaskWaits()');const hangingOp=hanging.data[key].operation;
+assert.equal((await hanging.call('goalController.check(input)',{input:{url,tabId:7,id:hanging.data[key].id,operationId:hangingOp.id}})).ok,true);assert.equal(hanging.data[key].operation.status,'reserved');assert.ok(hanging.alarms.length>0);
+hanging.hung(false);await hanging.call('pumpTaskWaits()');assert.equal(hanging.data[key].operation.id,hangingOp.id);assert.equal(hanging.sent.length,1);
+for(const marker of ['GOAL_COMPLETE','GOAL_BLOCKED']) {
+ const terminal=fixture();await terminal.setup();await terminal.complete();const fence=terminal.data[key].queuedResumeFence;
+ const result=await terminal.call('goalController.completion(input)',{input:{url,tabId:7,completionKey:'/c/task-wait|u|terminal',promptKey:'/c/task-wait|u',response:marker,nativeVerified:true,rawExact:true,userId:'u',verifiedQueuedResumeFence:fence}});
+ assert.equal(result.ok,true);assert.equal(terminal.data[key].phase,marker==='GOAL_COMPLETE'?'completed':'blocked');assert.equal(terminal.data[key].taskWait,null);assert.equal(terminal.sent.length,0);
+}
+const unrelated=fixture();await unrelated.setup();unrelated.unrelatedBetweenProbes();assert.equal((await unrelated.complete()).ok,true);assert.equal(unrelated.data[key].taskWait.minutes,2);
+const grantRace=fixture();await grantRace.setup();grantRace.grantBetweenProbes();assert.equal((await grantRace.complete()).ok,false);assert.equal(grantRace.data[key].taskWait,undefined);assert.equal(grantRace.sent.length,0);
+const observed=fixture();await observed.setup();await observed.complete();observed.clock(observed.data[key].taskWait.dueAt);observed.native({goalResponse:'GOAL_COMPLETE',goalRawExact:true,assistantKey:'terminal'});await observed.call('pumpTaskWaits()');assert.equal(observed.data[key].phase,'completed');assert.equal(observed.data[key].taskWait,null);assert.equal(observed.sent.length,0);
+const slow=fixture();await slow.setup();await slow.complete();slow.clock(slow.data[key].taskWait.dueAt);slow.delayedIntent(3150);await slow.call('pumpTaskWaits()');assert.equal(slow.sent.length,0);await new Promise(resolve=>setTimeout(resolve,250));assert.equal(slow.sent.length,1);assert.equal(slow.data[key].operation.status,'intent');await slow.call('pumpTaskWaits()');assert.equal(slow.sent.length,1);
+console.log('TASK_WAIT actual writer/controller/owner-alarm checks passed');

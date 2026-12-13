@@ -18,6 +18,57 @@ function completionCheckpointChange(tabId,change){
   return next;
 }
 function completionCheckpointRead(tabId){return completionCheckpointChange(tabId,record=>({value:record}));}
+function completionCheckpointJournalAnchor(tabId,{requestId,startedAt,sequence}) {
+  if(!requestId||!Number.isFinite(startedAt)||!Number.isSafeInteger(sequence)||sequence<1)return Promise.resolve(false);
+  return completionCheckpointChange(tabId,current=>{
+    if(!current||current.requestId!==requestId||current.startedAt!==startedAt||current.requestSequence&&current.requestSequence!==sequence)return {value:false};
+    return {record:{...current,requestSequence:sequence},value:true};
+  });
+}
+// A failed notice is observation metadata, never a prompt or send grant.
+// Only a positively failed output with its exact terminal status may reopen
+// completion observation. Consuming that witness precedes every new output.
+function completionNotificationRetryEvidence(record,view) {
+  const delivery=record?.notificationDelivery,failed=delivery?.failedStatus,status=view?.status;
+  return record?.state==='active'&&view?.url===record.url&&delivery?.failed===true&&
+    Number.isInteger(delivery.attempts)&&delivery.attempts>0&&delivery.attempts<3&&
+    typeof record.promptKey==='string'&&record.promptKey&&typeof delivery.completionKey==='string'&&
+    delivery.completionKey.startsWith(record.promptKey+'|')&&['success','error'].includes(failed?.kind)&&
+    status?.kind===failed.kind&&status.eventAt===failed.eventAt&&
+    typeof failed.receipt?.epoch==='string'&&Number.isSafeInteger(failed.receipt?.order)&&failed.receipt.order>0&&
+    status.receipt?.epoch===failed.receipt.epoch&&status.receipt?.order===failed.receipt.order;
+}
+function completionNotificationRequestMatches(record,binding) {
+  return record?.state==='active'&&record.url===binding.url&&record.startedAt===binding.startedAt&&
+    (record.requestId||null)===(binding.requestId||null);
+}
+function completionCheckpointNotificationStart(tabId,binding,view) {
+  return completionCheckpointChange(tabId,current=>{
+    if(!current)return {value:{ok:true,legacy:true}};
+    if(!completionNotificationRequestMatches(current,binding))return {value:{ok:false}};
+    const prior=current.notificationDelivery;
+    // First delivery already passed exact request/checkpoint admission in
+    // the worker. An earlier stream error may legitimately precede its final.
+    if(prior&&(prior.completionKey!==binding.completionKey||prior.failed!==true||
+        !Number.isInteger(prior.attempts)||prior.attempts<1||prior.attempts>=3||
+        prior.failedStatus&&!completionNotificationRetryEvidence(current,view)))return {value:{ok:false}};
+    const attempts=(prior?.attempts||0)+1;
+    return {record:{...current,notificationDelivery:{completionKey:binding.completionKey,attempts,failed:false,failedStatus:null}},
+      value:{ok:true,attempts}};
+  });
+}
+function completionCheckpointNotificationFailed(tabId,binding,view) {
+  if(binding.legacy)return Promise.resolve(true);
+  return completionCheckpointChange(tabId,current=>{
+    const delivery=current?.notificationDelivery,status=view?.status;
+    if(!completionNotificationRequestMatches(current,binding)||delivery?.completionKey!==binding.completionKey||
+        delivery.attempts!==binding.attempts||delivery.failed!==false)return {value:false};
+    const failedStatus=['success','error'].includes(status?.kind)&&Number.isFinite(status.eventAt)&&
+      typeof status.receipt?.epoch==='string'&&Number.isSafeInteger(status.receipt?.order)&&status.receipt.order>0?
+      {kind:status.kind,eventAt:status.eventAt,receipt:status.receipt}:null;
+    return {record:{...current,notificationDelivery:{...delivery,failed:true,failedStatus}},value:delivery.attempts<3};
+  });
+}
 function completionCheckpointIntent(tabId,intent){
   if(typeof intent.url!=='string'||typeof intent.baselineKey!=='string'||!Number.isFinite(intent.at))return Promise.resolve(false);
   return completionCheckpointChange(tabId,current=>({record:{...current,schema:1,pendingIntent:{url:intent.url,baselineKey:intent.baselineKey,at:intent.at}},value:true}));

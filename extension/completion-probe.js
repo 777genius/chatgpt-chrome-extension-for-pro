@@ -51,7 +51,26 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
   const url=location.origin+location.pathname.replace(/\/$/,'');
   if(url!==expectedUrl)return {ok:false,reason:'route-changed'};
   const root=document.querySelector('[data-app-shell-active-page="true"]')||document;
-  const turns=Array.from(root.querySelectorAll('[data-content-search-turn-key],[data-testid^="conversation-turn-"]'));
+  const rowStyles=new WeakMap();
+  const visibleRow=node=>{
+    if(!node?.isConnected||node.closest('[hidden],[inert],[aria-hidden="true"],[data-app-shell-active-page="false"]'))return false;
+    try {
+      if(!node.getClientRects().length)return false;
+      // Retained rows can keep boxes and visible children under a hidden
+      // ancestor. Cache shared ancestor styles for this one native snapshot.
+      for(let ancestor=node;ancestor;ancestor=ancestor.parentElement) {
+        let shown=rowStyles.get(ancestor);
+        if(shown===undefined) {
+          const style=document.defaultView?.getComputedStyle?.(ancestor);
+          shown=style?.display!=='none'&&!['hidden','collapse'].includes(style?.visibility);
+          rowStyles.set(ancestor,shown);
+        }
+        if(!shown)return false;
+      }
+      return true;
+    } catch {return false;}
+  };
+  const turns=Array.from(root.querySelectorAll('[data-content-search-turn-key],[data-testid^="conversation-turn-"]')).filter(visibleRow);
   const rowKey=node=>node?.getAttribute('data-content-search-turn-key')||node?.getAttribute('data-testid');
   const rowFor=candidate=>{
     // Current rows are keyed by their first native user message, while older
@@ -244,7 +263,7 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
         userVisibleText=copy.querySelector('p, div, br, li')?Array.from(copy.childNodes).map(text).join('\n'):text(copy);
       }
     }
-    let goalResponse=typeof assistant?.content==='string'?assistant.content:'';
+    let goalResponse=typeof assistant?.content==='string'?assistant.content:'',resolvedDIL=false;
     // Native DIL answers may store only a content reference. Resolve complete
     // fallback Markdown only when that reference is the entire native body;
     // surrounding prose/code and missing fallback parts must remain non-exact.
@@ -254,6 +273,7 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
     if(/^::chatgpt-content-reference\{[^{}]+\}/.exec(goalResponse)?.[0]===goalResponse&&
         Array.isArray(references)&&references.length&&
         references.every(ref=>typeof ref?.model_dil_v2?.fallbackMarkdown==='string')) {
+      resolvedDIL=true;
       goalResponse=references.map(ref=>ref.model_dil_v2.fallbackMarkdown).join('\n\n');
       // Native DIL serialization escapes this literal underscore. This single
       // representation still needs the independent plain rendered check below.
@@ -308,6 +328,8 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
       /^GOAL(?:\\+)?_(?:COMPLETE|BLOCKED)$/.test(goalResponse)||
       /^::chatgpt-content-reference\{[^{}]+\}$/.test(goalResponse)&&['GOAL_COMPLETE','GOAL_BLOCKED'].includes(rendered?.textContent));
     const goalMarkerPending=!goalRawExact&&Boolean(terminalCandidate);
+    // Bound native DIL escapes this token; terminal exactness stays above.
+    if(resolvedDIL&&boundDIL)goalResponse=goalResponse.replace(/TASK\\_WAIT/g,'TASK_WAIT');
     goalText={nativeUserRequestIdentity:historicalUserIndex===null&&user.serverMessageId===user.messageId&&boundUnit(domUser,user,'user'),
       userText:typeof user.message==='string'?user.message:'',userVisibleText,userSentAtMs:Number.isFinite(sentAtMs)?sentAtMs:null,
       ...(historicalUserIndex!==null?{recoveryTimeline,historicalUserBound:true}:{}),

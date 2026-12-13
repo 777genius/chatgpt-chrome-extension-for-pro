@@ -10,7 +10,23 @@ const source=readFileSync('extension/content-script.js','utf8');
 const start=source.indexOf('  function pageRoot() {'),end=source.indexOf('  function answerBoundToLatestPrompt()',start);
 assert.ok(start>0&&end>start);
 const c=createContext({document,location:{pathname:'/c/test'},normalize:(value:any)=>String(value||'').replace(/\s+/g,' ').trim()});
-runInContext(source.slice(start,end),c);
+const visibilityStart=source.indexOf('  function isElementVisible(node) {'),visibilityEnd=source.indexOf('  // Match the error component,',visibilityStart);
+runInContext(source.slice(start,end)+source.slice(visibilityStart,visibilityEnd),c);
+// Hidden legacy testid rows used to short-circuit all native server units.
+// Exercise actual DOM selectors, visibility, nesting and latest-answer identity.
+const legacy=document.createElement('section');legacy.hidden=true;
+legacy.innerHTML='<article data-testid="conversation-turn-88" data-turn="user">retained user</article><article data-testid="conversation-turn-89" data-turn="assistant">retained answer</article>';
+document.querySelector('main')!.prepend(legacy);
+const nativeUser=document.querySelector('[data-chatgpt-search-unit-key="turn-uuid:0:user"]')!;
+nativeUser.innerHTML='<article data-testid="conversation-turn-0" data-turn="user">actual user</article>';
+const nativeAnswer=document.querySelector('[data-chatgpt-search-unit-key="turn-uuid:2:assistant"]')!;
+nativeAnswer.innerHTML='<article data-testid="conversation-turn-1" data-turn="assistant">actual answer</article>';
+const nativeSnapshot=runInContext('latestPromptSnapshot()',c);
+assert.equal(nativeSnapshot.promptKey,'/c/test|turn-uuid:0:user','hidden legacy rows cannot mask native current user');
+assert.equal(nativeSnapshot.assistantKey,'turn-uuid:2:assistant','nested legacy row cannot replace server answer identity');
+assert.equal(nativeSnapshot.response,'actual answer');
+assert.equal(runInContext('turnNodes().length',c),2,'native wrappers and nested legacy rows count as one turn each');
+legacy.remove();nativeUser.textContent='actual user';nativeAnswer.textContent='actual answer';
 const cssHidden=document.createElement('div');cssHidden.setAttribute('data-chatgpt-search-unit-key','turn-hidden:0:user');
 cssHidden.style.visibility='hidden';cssHidden.textContent='invisible newer message';document.querySelector('main')!.append(cssHidden);
 let result=runInContext('latestPromptSnapshot()',c);

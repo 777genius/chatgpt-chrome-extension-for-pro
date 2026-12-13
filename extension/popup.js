@@ -95,7 +95,7 @@ function showGoal(record) {
     goalUi.rules.value=record.rules||'';
     goalUi.max.value=String(record.maxContinuations);
     goalUi.minutes.value=String(record.maxMinutes);
-    const parts=[goalPhases[record.phase]||record.phase,
+    const parts=[record.taskWait&&record.phase==='waiting'?'Waiting · '+record.taskWait.minutes+' min':goalPhases[record.phase]||record.phase,
       record.continuations+' / '+record.maxContinuations+' follow-ups',
       'Until '+new Date(record.deadlineAt).toLocaleString()];
     if(record.operation&&['stopped','blocked'].includes(record.phase))parts.push('A previous message is still unconfirmed. Open another chat to start a new goal.');
