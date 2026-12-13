@@ -988,6 +988,28 @@ for(const status of ['intent','reserved','clicked']) {
  assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
 }
 
+// A trusted click can arrive after SPA navigation but before the old panel
+// is repainted. Copy and export may only use the current chat's state.
+for(const action of ['copy','journal']){
+ const f=fixture();await tick();
+ f.setRecord({...goal(),goal:'Old private objective'});await f.instance.refresh();f.details().click();
+ const copies:string[]=[];
+ f.context.navigator={clipboard:{writeText:async(value:string)=>{copies.push(value);}}};
+ const button=f.element('[data-goal-'+action+']');
+ const before=f.calls.length;
+ f.setUrl(other);f.setRecord({...goal(other),goal:'New objective'});
+ f.click(button);await tick();
+ assert.deepEqual(copies,[],'stale route cannot copy the old objective');
+ assert.equal(f.calls.slice(before).filter(call=>call.type==='CHATGPT_JOURNAL_DOWNLOAD').length,0,'stale route cannot request the old log');
+ assert.equal(f.calls.at(-1)?.url,other,'the stale action refreshes the actual route');
+ f.details().click();
+ f.click(f.element('[data-goal-'+action+']'));await tick();
+ if(action==='copy')assert.deepEqual(copies,['New objective']);
+ else assert.equal(f.calls.at(-1)?.url,other);
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);
+ f.instance.dispose();
+}
+
 // Unlabelled native wrappers also lose stacked padding; remounts are reversible.
 {
  const f=fixture();await tick();const editor=f.document.querySelector('#prompt-textarea')!;

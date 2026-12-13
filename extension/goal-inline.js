@@ -126,9 +126,13 @@
     objectiveHeader.append(objectiveTitle,copyGoal);objectiveCard.append(objectiveHeader,objective,followups,copyFeedback);
     objectiveCard.hidden=true;panel.append(objectiveCard);
     listen(copyGoal,'click',async event=>{
+      if(!valid()||!consent(event,copyGoal))return;
+      // The route can change before the mutation observer has repainted the
+      // settings panel. Never copy an objective belonging to the old chat.
+      if(current()!==route){void refresh();return;}
       const text=record?.goal||savedObjective(),url=route,revision=epoch;
-      if(!consent(event,copyGoal)||!text)return;
-      const copyCurrent=()=>valid()&&route===url&&epoch===revision&&(record?.goal||savedObjective())===text;
+      if(!text)return;
+      const copyCurrent=()=>valid()&&current()===url&&route===url&&epoch===revision&&(record?.goal||savedObjective())===text;
       try {
         if(!root.navigator?.clipboard?.writeText)throw Error('Clipboard unavailable');
         await root.navigator.clipboard.writeText(text);
@@ -161,16 +165,18 @@
     journalFeedback.hidden=true;
     statusCard.append(journalButton,journalFeedback);
     listen(journalButton,'click',async event=>{
-      if(!consent(event,journalButton)||journalBusy||!policy.canonical(route))return;
+      if(!valid()||!consent(event,journalButton)||journalBusy)return;
+      if(current()!==route){void refresh();return;}
+      if(!policy.canonical(route))return;
       const url=route,revision=epoch;
       journalBusy=true;journalButton.disabled=true;journalFeedback.hidden=false;journalFeedback.textContent='Preparing chat log…';
       try {
         const result=await request({type:'CHATGPT_JOURNAL_DOWNLOAD',url});
-        if(!valid()||route!==url||epoch!==revision)return;
+        if(!valid()||current()!==url||route!==url||epoch!==revision)return;
         if(!result?.ok)throw Error(result?.error||'Could not prepare the chat log.');
         journalFeedback.textContent='Preparing your file in the background. Check browser downloads.';
       } catch(cause) {
-        if(valid()&&route===url&&epoch===revision)journalFeedback.textContent=String(cause?.message||cause);
+        if(valid()&&current()===url&&route===url&&epoch===revision)journalFeedback.textContent=String(cause?.message||cause);
       } finally {journalBusy=false;if(valid())journalButton.disabled=!policy.canonical(route);}
     });
     const style=node('style',{'data-chatgpt-goal-inline':'style'});
