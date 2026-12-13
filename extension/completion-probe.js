@@ -73,24 +73,22 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
   const mountedTurns=Array.from(root.querySelectorAll('[data-content-search-turn-key],[data-testid^="conversation-turn-"]'));
   const turns=mountedTurns.filter(visibleRow);
   const rowKey=node=>node?.getAttribute('data-content-search-turn-key')||node?.getAttribute('data-testid');
-  const rowMatches=(candidate,rows=turns)=>{
-    // Current rows are keyed by their first native user message, while older
-    // renderers use the aggregate entry ID. Both need a unique mounted row.
+  const selectRow=(candidate,rows=turns)=>{
+    // Count every candidate row key before checking the native alias. A
+    // malformed duplicate is still conflicting evidence, not virtualization.
     const first=candidate?.turn?.items?.[0];
     const firstId=first?.type==='user-message'&&typeof first.messageId==='string'&&first.messageId;
-    const matches=rows.filter(node=>{
-      if(rowKey(node)===candidate?.id)return true;
-      if(!firstId||rowKey(node)!==firstId)return false;
-      const unit=node.querySelector('[data-chatgpt-search-unit-key$=":user"]');
-      const ids=new Set((unit?.getAttribute('data-chatgpt-search-message-ids')||'').split(/\s+/).filter(Boolean));
-      return unit?.getAttribute('data-chatgpt-search-unit-key')===firstId+':0:user'&&ids.size===1&&ids.has(firstId);
-    });
-    return matches;
+    const candidates=rows.filter(node=>rowKey(node)===candidate?.id||Boolean(firstId)&&rowKey(node)===firstId);
+    const count=candidates.length;
+    if(count!==1)return {row:null,count};
+    const row=candidates[0];
+    if(rowKey(row)===candidate?.id)return {row,count};
+    const unit=row.querySelector('[data-chatgpt-search-unit-key$=":user"]');
+    const ids=new Set((unit?.getAttribute('data-chatgpt-search-message-ids')||'').split(/\s+/).filter(Boolean));
+    const bound=unit?.getAttribute('data-chatgpt-search-unit-key')===firstId+':0:user'&&ids.size===1&&ids.has(firstId);
+    return {row:bound?row:null,count};
   };
-  const rowFor=candidate=>{
-    const matches=rowMatches(candidate);
-    return matches.length===1?matches[0]:null;
-  };
+  const rowFor=candidate=>selectRow(candidate).row;
   // Every observation of a sent user uses the same per-message clock.
   const usersFor=candidate=>(candidate.turn?.items||[]).filter(item=>item.type==='user-message');
   function userTime(candidate,index) {
@@ -118,9 +116,10 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
       .filter(item=>item.user.messageId===requestIdentity.userId);
     if(matches.length!==1||matches[0].user.message!==requestIdentity.userText)return {ok:false,reason:'request-identity-ambiguous'};
     entry=matches[0].candidate;historicalUserIndex=matches[0].index;
-    const rows=rowMatches(entry,mountedTurns);
-    if(rows.length>1)return {ok:false,reason:'request-identity-row-ambiguous'};
-    element=rows[0]||null;
+    const selection=selectRow(entry,mountedTurns);
+    if(selection.count>1)return {ok:false,reason:'request-identity-row-ambiguous'};
+    if(selection.count===1&&!selection.row)return {ok:false,reason:'request-identity-timeline-missing'};
+    element=selection.row;
   }
   const sendWindow=sentAt&&typeof sentAt==='object'&&Number.isFinite(sentAt.notBefore)&&Number.isFinite(sentAt.notAfter)&&
     sentAt.notAfter>=sentAt.notBefore&&typeof sentAt.userText==='string'?sentAt:null;
@@ -136,9 +135,10 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
     if(candidates.length!==1)return {ok:false,reason:'historical-user-ambiguous'};
     entry=candidates[0].candidate;
     historicalUserIndex=candidates[0].index;
-    const matches=rowMatches(entry);
-    if(matches.length>1)return {ok:false,reason:'historical-row-ambiguous'};
-    element=matches[0]||null;
+    const selection=selectRow(entry);
+    if(selection.count>1)return {ok:false,reason:'historical-row-ambiguous'};
+    if(selection.count===1&&!selection.row)return {ok:false,reason:'historical-row-malformed'};
+    element=selection.row;
 
   }
   let recoveryTimeline=null;
@@ -149,9 +149,9 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
       const items=usersFor(candidate);
       if(typeof candidate.id!=='string'||!candidate.id||candidate.isReadOnly!==false||typeof entry.conversationId!=='string'||
           !entry.conversationId||candidate.conversationId!==entry.conversationId){complete=false;break;}
-      const matches=rowMatches(candidate);
-      if(matches.length>1){complete=false;break;}
-      const row=matches[0]||null;
+      const selection=selectRow(candidate);
+      if(selection.count>1||selection.count===1&&!selection.row){complete=false;break;}
+      const row=selection.row;
       const dom=Array.from(row?.querySelectorAll('[data-chatgpt-search-unit-key$=":user"],[data-message-author-role="user"],[data-turn="user"]')||[]);
       // Historical rows can be virtualized while their exact native entries
       // remain in this conversation. This is timeline metadata only; the
@@ -177,11 +177,11 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
   if(requestIdentity!==null) {
     const timeline=[],ids=new Set(),entryIds=new Set();let complete=true;
     for(const candidate of nativeEntries.slice(nativeEntries.indexOf(entry))) {
-      const matches=rowMatches(candidate,mountedTurns),items=usersFor(candidate);
-      if(matches.length>1||typeof candidate.id!=='string'||!candidate.id||entryIds.has(candidate.id)||candidate.isReadOnly!==false||
+      const selection=selectRow(candidate,mountedTurns),items=usersFor(candidate);
+      if(selection.count>1||selection.count===1&&!selection.row||typeof candidate.id!=='string'||!candidate.id||entryIds.has(candidate.id)||candidate.isReadOnly!==false||
           typeof entry.conversationId!=='string'||!entry.conversationId||candidate.conversationId!==entry.conversationId){complete=false;break;}
       entryIds.add(candidate.id);
-      const row=matches[0]||null,units=Array.from(row?.querySelectorAll('[data-chatgpt-search-unit-key$=":user"]')||[]);
+      const row=selection.row,units=Array.from(row?.querySelectorAll('[data-chatgpt-search-unit-key$=":user"]')||[]);
       // An absent historical row supplies identity metadata only. A mounted
       // hidden/malformed row is not virtualization, and the latest stays bound.
       const virtualized=!row&&candidate!==nativeEntries.at(-1)&&candidate.isMostRecentTurn!==true&&

@@ -92,7 +92,7 @@ for(const [origin,virtualized,split,nullOriginal] of [[1,false,false,false],[2,f
  await f.observe();await f.bind();assert.equal(f.dispatched.length,1,'duplicate recovery and final observation never repeat the dispatch');
 }
 for(const kind of ['missing-server-id','forged-server-id','missing-followup-server-id','duplicate-entry-id','most-recent','readonly','conversation',
- 'mounted-hidden-row','duplicate-row','hidden-unit','hidden-extra-unit','malformed-alias-row','latest-unmounted','latest-duplicate',
+ 'mounted-hidden-row','duplicate-row','hidden-unit','hidden-extra-unit','malformed-alias-row','malformed-alias-duplicate','latest-unmounted','latest-duplicate',
  'missing-capture','extra-capture','native-race','Stop']) {
  const f=await fixture(1,true),composer=f.data[composerKey],original=f.document.querySelectorAll('article')[1];
  for(const row of Array.from(f.document.querySelectorAll('article')).slice(1,-1))row.remove();
@@ -103,7 +103,7 @@ for(const kind of ['missing-server-id','forged-server-id','missing-followup-serv
  if(kind==='most-recent')f.entries[1].isMostRecentTurn=true;
  if(kind==='readonly')f.entries[1].isReadOnly=true;
  if(kind==='conversation')f.entries[1].conversationId='other-conversation';
- if(['mounted-hidden-row','duplicate-row','hidden-unit','hidden-extra-unit','malformed-alias-row'].includes(kind)) {
+ if(['mounted-hidden-row','duplicate-row','hidden-unit','hidden-extra-unit','malformed-alias-row','malformed-alias-duplicate'].includes(kind)) {
   f.current.before(original);
   const unit=original.querySelector('[data-chatgpt-search-unit-key$=":user"]')!;
   if(kind==='mounted-hidden-row')original.setAttribute('hidden','');
@@ -111,6 +111,14 @@ for(const kind of ['missing-server-id','forged-server-id','missing-followup-serv
   if(kind==='hidden-unit')unit.setAttribute('hidden','');
   if(kind==='hidden-extra-unit'){const duplicate=unit.cloneNode(true) as any;duplicate.setAttribute('hidden','');original.append(duplicate);}
   if(kind==='malformed-alias-row'){f.entries[1].id='historical-native-entry';unit.setAttribute('data-chatgpt-search-message-ids','wrong-user');}
+  if(kind==='malformed-alias-duplicate'){
+   f.entries[1].id='historical-native-entry';
+   const duplicate=original.cloneNode(true) as HTMLElement;
+   duplicate.querySelector('[data-chatgpt-search-unit-key$=":user"]')!.setAttribute('data-chatgpt-search-message-ids','wrong-user');
+   original.before(duplicate);
+   const selected=f.context.inspectCompletedTurn(url,true,null,null,null,null,false,{userId:f.rows[1].id,userText:text});
+   assert.equal(selected.reason,'request-identity-row-ambiguous','malformed alias still conflicts with a valid alias');
+  }
  }
  if(kind==='latest-unmounted')f.current.remove();
  if(kind==='latest-duplicate')f.current.before(f.current.cloneNode(true));

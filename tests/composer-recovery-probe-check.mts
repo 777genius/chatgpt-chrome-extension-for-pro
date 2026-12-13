@@ -72,6 +72,19 @@ try{
  const messageRow=inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true,null,120000,null,'Message 1');
  assert.equal(messageRow.userId,'user-1');assert.equal(messageRow.historicalUserBound,true);
  assert.deepEqual(messageRow.recoveryTimeline.map((x:any)=>x.userId),['user-0','user-1','user-2']);
+ {
+  const duplicate=rows[0].cloneNode(true) as HTMLElement;
+  for(const element of [duplicate,...duplicate.querySelectorAll('*')])Object.assign(element,{getClientRects:()=>[{width:10,height:10}]});
+  duplicate.querySelector('[data-chatgpt-search-unit-key]')!.setAttribute('data-chatgpt-search-message-ids','wrong-user');
+  rows[0].before(duplicate);
+  assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true,null,100000).reason,'historical-row-ambiguous',
+    'a malformed visible duplicate cannot disappear from the candidate count');
+  const latest=inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true,null,120000,null,'Message 1');
+  assert.equal(latest.ok,true);assert.equal(latest.recoveryTimeline,null,'ambiguous older row invalidates the timeline, not the exact current message');
+  duplicate.hidden=true;
+  assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true,null,100000).ok,true,'ordinary timestamp proof still ignores hidden retained copies');
+  duplicate.remove();
+ }
  rows[1].setAttribute('data-content-search-turn-key','unrelated-message');
  assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true).ok,false,'unrelated row cannot bind the latest native entry');
  rows[1].setAttribute('data-content-search-turn-key','user-1');
