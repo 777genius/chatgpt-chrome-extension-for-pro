@@ -13,7 +13,7 @@ for(const change of ['none','attempt','request']) {
  const draft='  Owner draft\nexact spacing  ',state={terminalHandled:false,blocked:false};
  const ctx=createContext({
   location:{pathname:'/c/history-race-fixture'},__chatgptNotifierAttemptId:'attempt-a',__chatgptNotifierRequestId:'request-a',
-  document:{querySelectorAll:()=>[alert]},ERROR_SELECTOR:'synthetic-alert',
+  document:{querySelectorAll:()=>[alert]},ERROR_SELECTOR:'synthetic-alert',currentErrors:()=>[alert],errorTextForAlert:()=> 'Terminal limit',
   historyRetryTimer:null,runtimeAvailable:()=>true,latestPromptSnapshot:()=>({promptKey:'prompt-a'}),
   retryState:()=>state,audit:async()=>{},notifyError:()=>{},notifyOperationWarning:()=>{},
   runtimeMessage:async()=>{
@@ -21,7 +21,7 @@ for(const change of ['none','attempt','request']) {
    return new Promise(resolve=>{finish=resolve;});
   },
   beginHandoff:async()=>{
-   if(++begins===1)throw Error('Не удалось получить полные последние сообщения; исходный чат сохранён');
+   if(++begins===1)throw Object.assign(Error('Не удалось получить полные последние сообщения; исходный чат сохранён'),{code:'HANDOFF_HISTORY_PENDING'});
   },
   setTimeout:(callback:()=>void)=>{timer=callback;return 1;},draft
  });

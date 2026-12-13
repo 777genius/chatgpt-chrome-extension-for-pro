@@ -4,6 +4,7 @@ import {createContext,runInContext} from 'node:vm';
 import {parseHTML} from 'linkedom';
 const {document}=parseHTML('<html><body><main data-content-search-turn-key="fallback-turn-0"><div data-chatgpt-search-unit-key="fallback-turn-0:1:assistant">Finished background task</div><aside role="alert" class="text-danger">配信できませんでした</aside></main></body></html>');
 const alert=document.querySelector('aside')! as any;
+Object.assign(document.querySelector('main')!,{getClientRects:()=>[{width:240,height:32}]});
 const entry={id:'fallback-turn-0',isMostRecentTurn:true,isReadOnly:false,showRequestUserInputStatus:true,showPendingLoadingMessage:false,errorMessage:alert.textContent,turn:{status:'complete',items:[{type:'assistant-message',messageId:'assistant-id',completed:true}]}};
 alert.__reactFiber$fixture={memoizedProps:{entry},return:null};
 const context=createContext({URL,document,location:{href:'https://chatgpt.com/c/delivery',origin:'https://chatgpt.com',pathname:'/c/delivery'}});

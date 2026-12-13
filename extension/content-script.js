@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const SCRIPT_VERSION = '1.8.201';
+  const SCRIPT_VERSION = '1.8.202';
   if (globalThis.__chatgptNotifierVersion === SCRIPT_VERSION && globalThis.__chatgptNotifierAlive?.()) return;
   document.dispatchEvent(new document.defaultView.Event('chatgpt-notifier-retire-invalidated'));
   globalThis.__chatgptNotifierDispose?.();
@@ -1466,17 +1466,24 @@
     } finally {handoffNavigationRecoveryClaims.delete(message.id);}
   }
 
-  async function beginHandoff(error, info, alert) {
+  async function beginHandoff(error, info, alert, preclaimCurrent = null) {
     if (handoffBusy) return;
     const sourceUrl = location.href;
     const sourcePromptKey = latestPromptSnapshot()?.promptKey || location.pathname;
     const sourceAttempt = globalThis.__chatgptNotifierAttemptId || '';
     const sourceRequest = globalThis.__chatgptNotifierRequestId || null;
-    const sameSource = () => location.href === sourceUrl && alert.isConnected &&
-      errorTextForAlert(alert)===error.response &&
+    const sourceToken = typeof watchToken === 'number' ? watchToken : null;
+    const manuallyStopped = () => typeof manuallyStoppedRequest !== 'undefined' && manuallyStoppedRequest &&
+      (sourceRequest ? manuallyStoppedRequest.requestId === sourceRequest :
+        manuallyStoppedRequest.url === sourceUrl.split(/[?#]/)[0] && manuallyStoppedRequest.startedAt === Number(sourceAttempt));
+    const sameRequest = () => runtimeAvailable() && location.href === sourceUrl && !manuallyStopped() &&
+      (preclaimCurrent ? preclaimCurrent() : sourceToken === null || watchToken === sourceToken) &&
       (latestPromptSnapshot()?.promptKey || location.pathname) === sourcePromptKey &&
       (globalThis.__chatgptNotifierAttemptId || '') === sourceAttempt &&
       (globalThis.__chatgptNotifierRequestId || null) === sourceRequest;
+    const sameSource = () => sameRequest() && alert.isConnected && errorTextForAlert(alert) === error.response;
+    const historyPending = () => Object.assign(new Error('Не удалось получить полные последние сообщения; исходный чат сохранён'),
+      {code:'HANDOFF_HISTORY_PENDING'});
     if (isGenerating()) {
       // A transport error may precede the end of the native response. Keep the
       // original Goal untouched and never navigate based on that error alone.
@@ -1507,13 +1514,13 @@
     // Wait only in this unchanged source; never retry a click or invent answers.
     for (let checks = 0; info?.incomplete && checks < 80; checks += 1) {
       await sleepUntilNextCheck();
-      if (!sameSource()) {
-        throw new Error('Исходный чат или запрос изменился во время загрузки истории');
-      }
+      if (!sameRequest()) throw new Error('Исходный чат или запрос изменился во время загрузки истории');
+      if (!sameSource()) throw historyPending();
       const fresh = await runtimeMessage({type:'CHATGPT_INSPECT_ERROR',
         alertIndex:Array.from(document.querySelectorAll(ERROR_SELECTOR)).indexOf(alert),captureHistory:true,
         captureRetryHistory:Boolean(error.escalated)});
-      if (!sameSource()) throw new Error('Исходный запрос изменился во время проверки истории');
+      if (!sameRequest()) throw new Error('Исходный запрос изменился во время проверки истории');
+      if (!sameSource() || !fresh?.ok || fresh.action === 'unknown') throw historyPending();
       if (fresh?.action !== (error.escalated?'retry':'new-chat')) throw new Error('Действие нового чата больше не подтверждено');
       info = error.escalated?{...fresh,action:'new-chat'}:fresh;
     }
@@ -1529,7 +1536,7 @@
         messageCount:Number.isSafeInteger(d.messageCount)?d.messageCount:0,
         userCount:Number.isSafeInteger(d.userCount)?d.userCount:0,
         emptyCount:Number.isSafeInteger(d.emptyCount)?d.emptyCount:0,captureTooLarge:d.captureTooLarge===true}});
-      throw new Error('Не удалось получить полные последние сообщения; исходный чат сохранён');
+      throw historyPending();
     }
     if (handoffRecord && handoffRecord.sourceUrl !== sourceUrl && Date.now() - handoffRecord.createdAt < RETRY_WINDOW_MS) {
       throw new Error('Новый чат тоже завершился ошибкой; повторная передача остановлена');
@@ -1553,6 +1560,8 @@
         ?{contextGoalId:goalContext.goalId,contextGoalRequired:goalContext.goalRequired}:{}),
       lastUserText: info.lastNativeUserText||info.messages.filter((item) => item.role === 'user').at(-1)?.text || ''
     };
+    if (!sameRequest()) throw new Error('Исходный чат или запрос изменился; переход отменён');
+    if (!sameSource()) throw historyPending();
     const result = await runtimeMessage({ type: 'CHATGPT_HANDOFF_BEGIN', record });
     if (!result?.ok) {
       const failure=new Error(result?.error||'Не удалось сохранить передачу');
@@ -1577,6 +1586,7 @@
 
   async function routeError(error, promptKey, alert) {
     const sourcePath = location.pathname;
+    const sourceUrl = location.href;
     const attemptId = globalThis.__chatgptNotifierAttemptId || '';
     const requestId=globalThis.__chatgptNotifierRequestId||null;
     const cancellationToken=typeof watchToken==='number'?watchToken:null;
@@ -1675,97 +1685,88 @@
     // A new-chat recovery action is terminal: never send a retry in this chat.
     notifyError(error, info?.action === 'new-chat' ? 'Требуется новый чат' : 'Автоповтор отключён: неизвестный тип ошибки');
     if (info?.ok && info.action === 'new-chat') {
-      try { await beginHandoff(error, info, alert); }
-      catch (cause) {
-        notifyOperationWarning(error, String(cause.message || cause));
-        const failedStartedAt=Number(attemptId);
-        const pendingGoalFailure=failure=>failure?.code==='HANDOFF_GOAL_PENDING'&&typeof failure.goalId==='string'&&failure.goalId&&
-          Number.isFinite(failure.goalDeadlineAt)&&Date.now()<failure.goalDeadlineAt&&
-          Number.isFinite(cancellationToken)&&Number.isFinite(failedStartedAt)&&failedStartedAt>0;
+      const failedStartedAt=Number(attemptId),requestBound=typeof requestId==='string'&&requestId&&
+        Number.isFinite(failedStartedAt)&&failedStartedAt>0;
+      const deferred={goalId:null,deadlineAt:Infinity,watchToken:cancellationToken,
+        attemptKey:`${promptKey}|${requestId||attemptId}`};
+      state.handoffGoalRetry=deferred;
+      const cancel=()=>{if(state.handoffGoalRetry===deferred)state.handoffGoalRetry=null;};
+      const manuallyStopped=()=>typeof manuallyStoppedRequest!=='undefined'&&manuallyStoppedRequest&&
+        (requestId?manuallyStoppedRequest.requestId===requestId:
+          manuallyStoppedRequest.url===String(sourceUrl||'').split(/[?#]/)[0]&&manuallyStoppedRequest.startedAt===failedStartedAt);
+      const sameFailedRequest=()=>runtimeAvailable()&&location.href===sourceUrl&&location.pathname===sourcePath&&
+        state.handoffGoalRetry===deferred&&(cancellationToken===null||watchToken===deferred.watchToken)&&!manuallyStopped()&&
+        (latestPromptSnapshot()?.promptKey||sourcePath)===promptKey&&
+        (globalThis.__chatgptNotifierAttemptId||'')===attemptId&&(globalThis.__chatgptNotifierRequestId||null)===requestId;
+      const pendingGoalFailure=failure=>failure?.code==='HANDOFF_GOAL_PENDING'&&typeof failure.goalId==='string'&&failure.goalId&&
+        Number.isFinite(failure.goalDeadlineAt)&&Date.now()<failure.goalDeadlineAt&&
+        Number.isFinite(cancellationToken)&&Number.isFinite(failedStartedAt)&&failedStartedAt>0;
+      try {await beginHandoff(error,info,alert,sameFailedRequest);cancel();}
+      catch(cause) {
+        notifyOperationWarning(error,String(cause.message||cause));
         let pendingGoal=Boolean(pendingGoalFailure(cause));
-        if((cause?.message==='Не удалось получить полные последние сообщения; исходный чат сохранён'||pendingGoal)&&historyRetryTimer===null) {
-          const beganAt=Date.now(),legacyAlert=pendingGoal?null:alert;
-          let goalId=pendingGoal?cause.goalId:null,deadlineAt=pendingGoal?cause.goalDeadlineAt:Infinity;
-          let deferred=pendingGoal?{goalId,deadlineAt,watchToken:cancellationToken,
-            attemptKey:`${promptKey}|${requestId||attemptId}`} :null;
-          if(deferred)state.handoffGoalRetry=deferred;
-          const cancel=()=>{if(deferred&&state.handoffGoalRetry===deferred)state.handoffGoalRetry=null;};
-          const sameFailedRequest=()=>runtimeAvailable()&&location.pathname===sourcePath&&
-            (globalThis.__chatgptNotifierAttemptId||'')===attemptId&&
-            (globalThis.__chatgptNotifierRequestId||null)===requestId&&
-            (pendingGoal?state.handoffGoalRetry===deferred&&watchToken===deferred.watchToken&&
-              (latestPromptSnapshot()?.promptKey||sourcePath)===promptKey:legacyAlert.isConnected);
-          const schedule=()=>{
+        if(!sameFailedRequest()||historyRetryTimer!==null||cause?.code!=='HANDOFF_HISTORY_PENDING'&&!pendingGoal){cancel();return;}
+        const beganAt=Date.now();
+        let goalId=pendingGoal?cause.goalId:null,deadlineAt=pendingGoal?cause.goalDeadlineAt:Infinity;
+        deferred.goalId=goalId;deferred.deadlineAt=deadlineAt;
+        const nativeMatches=next=>!requestBound||next.deliveryRequestVerified===true&&
+          Number.isFinite(next.deliveryUserSentAtMs)&&Math.abs(next.deliveryUserSentAtMs-failedStartedAt)<=10000;
+        const schedule=()=>{
+          if(!sameFailedRequest()||Date.now()>=deadlineAt){cancel();return;}
+          const delay=pendingGoal&&Date.now()-beganAt<120000?5000:30000;
+          historyRetryTimer=setTimeout(()=>void recheck(),Math.min(delay,deadlineAt-Date.now()));
+        };
+        const recheck=async()=>{
+          historyRetryTimer=null;
+          if(!sameFailedRequest()||Date.now()>=deadlineAt){cancel();return;}
+          if(pendingGoal) {
+            await runtimeMessage({type:'CHATGPT_GOAL_RECOVER',url:sourceUrl});
             if(!sameFailedRequest()||Date.now()>=deadlineAt){cancel();return;}
-            const delay=pendingGoal&&Date.now()-beganAt<120000?5000:30000;
-            historyRetryTimer=setTimeout(()=>void recheck(),Math.min(delay,deadlineAt-Date.now()));
-          };
-          const recheck=async()=>{
-            historyRetryTimer=null;
+            const saved=await runtimeMessage({type:'CHATGPT_GOAL_INLINE',action:'get',url:sourceUrl});
             if(!sameFailedRequest()||Date.now()>=deadlineAt){cancel();return;}
-            if(pendingGoal) {
-              // Recover only the saved Goal; a timer never authorizes a
-              // navigation, releases an unknown send, or resets its limits.
-              await runtimeMessage({type:'CHATGPT_GOAL_RECOVER',url:location.href});
-              if(!sameFailedRequest()||Date.now()>=deadlineAt){cancel();return;}
-              const saved=await runtimeMessage({type:'CHATGPT_GOAL_INLINE',action:'get',url:location.href});
-              if(!sameFailedRequest()||Date.now()>=deadlineAt){cancel();return;}
-              if(!saved?.ok){schedule();return;}
-              const goal=saved.record;
-              if(goal?.id!==goalId||goal.stopRequested||goal.pauseRequested||goal.manualOverride||goal.manualPending||
-                  goal.handoffPending||!Number.isFinite(goal.deadlineAt)||Date.now()>=goal.deadlineAt||
-                  ['paused','stopped','completed','moved'].includes(goal.phase)){cancel();return;}
-              deadlineAt=Math.min(deadlineAt,goal.deadlineAt);deferred.deadlineAt=deadlineAt;
-              if(goal.operation) {
-                if(goal.operation.status==='reserved'&&['preparing','blocked'].includes(goal.phase))schedule();else cancel();
-                return;
-              }
-              if(goal.phase!=='waiting'){cancel();return;}
+            if(!saved?.ok){schedule();return;}
+            const goal=saved.record;
+            if(goal?.id!==goalId||goal.stopRequested||goal.pauseRequested||goal.manualOverride||goal.manualPending||
+                goal.handoffPending||!Number.isFinite(goal.deadlineAt)||Date.now()>=goal.deadlineAt||
+                ['paused','stopped','completed','moved'].includes(goal.phase)){cancel();return;}
+            deadlineAt=Math.min(deadlineAt,goal.deadlineAt);deferred.deadlineAt=deadlineAt;
+            if(goal.operation) {
+              if(goal.operation.status==='reserved'&&['preparing','blocked'].includes(goal.phase))schedule();else cancel();
+              return;
             }
-            // A native banner may be remounted or reworded while Goal recovers.
-            // Only one current structural error can replace the old DOM node.
-            const candidates=pendingGoal?currentErrors():[legacyAlert];
-            if(candidates.length!==1){schedule();return;}
-            const currentAlert=candidates[0],text=pendingGoal?errorTextForAlert(currentAlert):error.response;
-            if(!text||!currentAlert.isConnected){schedule();return;}
-            let next;
-            try {next=await runtimeMessage({type:'CHATGPT_INSPECT_ERROR',
-              alertIndex:Array.from(document.querySelectorAll(ERROR_SELECTOR)).indexOf(currentAlert),captureHistory:true});}
-            catch {}
-            if(!sameFailedRequest()||Date.now()>=deadlineAt){cancel();return;}
-            // A temporary worker/journal failure is not evidence that the
-            // action changed. Keep observing without navigating or sending.
-            if(!next?.ok||next.action==='unknown') {schedule();return;}
-            if(next.action!=='new-chat'){cancel();return;}
-            if(pendingGoal&&(!Number.isFinite(next.deliveryUserSentAtMs)||
-                Math.abs(next.deliveryUserSentAtMs-failedStartedAt)>10000)){cancel();return;}
-            if(next.incomplete||!next.messages?.length) {schedule();return;}
-            const currentError=pendingGoal?{...error,response:text,fingerprint:`error|${promptKey}|${text}`}:error;
-            try {await beginHandoff(currentError,next,currentAlert);cancel();}
-            catch(failure) {
-              notifyOperationWarning(currentError,String(failure.message||failure));
-              if(failure?.message==='Не удалось получить полные последние сообщения; исходный чат сохранён'){schedule();return;}
-              if(pendingGoalFailure(failure)) {
-                if(pendingGoal) {
-                  if(failure.goalId!==goalId){cancel();return;}
-                  deadlineAt=Math.min(deadlineAt,failure.goalDeadlineAt);deferred.deadlineAt=deadlineAt;
-                } else {
-                  // History became ready before the Goal reservation. Adopt
-                  // the explicit pre-claim refusal only for the original failure.
-                  if(!sameFailedRequest()||watchToken!==cancellationToken||
-                      (latestPromptSnapshot()?.promptKey||sourcePath)!==promptKey||
-                      !Number.isFinite(next.deliveryUserSentAtMs)||Math.abs(next.deliveryUserSentAtMs-failedStartedAt)>10000){cancel();return;}
-                  pendingGoal=true;goalId=failure.goalId;deadlineAt=failure.goalDeadlineAt;
-                  deferred={goalId,deadlineAt,watchToken:cancellationToken,attemptKey:`${promptKey}|${requestId||attemptId}`};
-                  state.handoffGoalRetry=deferred;
-                }
-                schedule();return;
-              }
-              cancel();
+            if(goal.phase!=='waiting'){cancel();return;}
+          }
+          // Rebind only this unchanged failed request, never a detached alert.
+          const candidates=currentErrors();
+          if(candidates.length!==1){schedule();return;}
+          const currentAlert=candidates[0],text=errorTextForAlert(currentAlert);
+          if(!text||!currentAlert.isConnected){schedule();return;}
+          let next;
+          try {next=await runtimeMessage({type:'CHATGPT_INSPECT_ERROR',
+            alertIndex:Array.from(document.querySelectorAll(ERROR_SELECTOR)).indexOf(currentAlert),captureHistory:true,
+            ...(requestBound?{expectedRequestId:requestId,expectedStartedAt:failedStartedAt}:{})});}
+          catch {}
+          if(!sameFailedRequest()||Date.now()>=deadlineAt){cancel();return;}
+          if(!next?.ok||next.action==='unknown'){schedule();return;}
+          if(next.action!=='new-chat'){cancel();return;}
+          if(!nativeMatches(next)){schedule();return;}
+          if(!currentAlert.isConnected||errorTextForAlert(currentAlert)!==text||currentErrors().length!==1||currentErrors()[0]!==currentAlert){schedule();return;}
+          if(next.incomplete||!next.messages?.length){schedule();return;}
+          const currentError={...error,response:text,fingerprint:`error|${promptKey}|${text}`};
+          try {await beginHandoff(currentError,next,currentAlert,sameFailedRequest);cancel();}
+          catch(failure) {
+            notifyOperationWarning(currentError,String(failure.message||failure));
+            if(!sameFailedRequest()){cancel();return;}
+            if(failure?.code==='HANDOFF_HISTORY_PENDING'){schedule();return;}
+            if(pendingGoalFailure(failure)) {
+              if(pendingGoal&&failure.goalId!==goalId){cancel();return;}
+              pendingGoal=true;goalId=failure.goalId;deadlineAt=Math.min(deadlineAt,failure.goalDeadlineAt);
+              deferred.goalId=goalId;deferred.deadlineAt=deadlineAt;schedule();return;
             }
-          };
-          schedule();
-        }
+            cancel();
+          }
+        };
+        schedule();
       }
     }
   }

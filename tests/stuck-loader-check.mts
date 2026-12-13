@@ -338,7 +338,7 @@ console.log('stuck-loader new-user attempt binding: passed');
   assert.deepEqual(r.recoveryTimeline.map((u:any)=>u.promptKey),['/c/exact|history-0:1:user','/c/exact|current:0:user']);
   assert.equal(r.promptKey,'/c/exact|current:0:user');assert.equal(r.userId,'current-user');
   current.before(historyRow);const oldUnit=historyRow.firstElementChild!;oldUnit.remove();
-  assert.equal(probe().recoveryTimeline.length,2,'historical mounted row without mounted user is virtualized metadata');
+  assert.equal(probe().recoveryTimeline,null,'a mounted historical row with a missing user cannot borrow virtualized identity');
   historyRow.append(oldUnit);oldUnit.setAttribute('data-chatgpt-search-unit-key','history-0:9:user');
   assert.equal(probe().recoveryTimeline,null,'rendered conflicting unit cannot use native fallback');
   oldUnit.setAttribute('data-chatgpt-search-unit-key','history-0:1:user');oldUnit.setAttribute('data-chatgpt-search-message-ids','wrong-user');

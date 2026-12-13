@@ -57,6 +57,14 @@
     }
     banner.hidden=true;
     let elapsedId=null,elapsedBase=0,elapsedSince=null,pageOpen=true;
+    function waitLabel(value) {
+      if(value?.stopRequested)return 'Stopping';
+      if(value?.pauseRequested)return 'Pausing';
+      const due=value?.taskWait?.dueAt;
+      if(!Number.isFinite(due))return 'Waiting';
+      const seconds=Math.max(0,Math.ceil((due-Date.now())/1000));
+      return seconds?'Waiting · '+String(Math.floor(seconds/60)).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0')+' left':'Ready to continue';
+    }
     function updateElapsed() {
       const id=record?.id||null, now=Date.now();
       if(elapsedId&&elapsedSince!==null) {
@@ -68,7 +76,7 @@
         try{if(id)elapsedBase=Math.max(0,Number(win.localStorage.getItem('cggi-elapsed:'+id))||0);}catch{}
       }
       const activity=record?.phase==='waiting'?composerActivity():null;
-      if(record?.taskWait&&record.phase==='waiting')bannerStatus.textContent='◎ Waiting · '+record.taskWait.minutes+' min';
+      if(record?.taskWait&&record.phase==='waiting')bannerStatus.textContent='◎ '+waitLabel(record);
       else if(activity!==null) {
         const label='◎ '+(activity==='generating'?'Active':record.manualPending?'Confirming message':
           activity==='idle'?'Waiting to continue':'Checking chat');
@@ -78,6 +86,8 @@
       const seconds=Math.floor(elapsedBase/1000),minutes=Math.floor(seconds/60);
       const elapsedText=id?(minutes>=60?Math.floor(minutes/60)+'h '+minutes%60+'m':minutes?minutes+'m':seconds+'s'):'';
       if(bannerTime.textContent!==elapsedText)bannerTime.textContent=elapsedText;
+      if(record?.taskWait&&record.phase==='waiting'&&open&&!busy&&!error)
+        status.textContent=status.textContent.replace(/^(?:Waiting(?: · \d+:\d{2} left)?|Ready to continue|Pausing|Stopping)/,waitLabel(record));
     }
     const elapsedTimer=win.setInterval?.(updateElapsed,1000);
     listen(win,'pagehide',()=>{pageOpen=false;updateElapsed();});
@@ -128,6 +138,8 @@
     panel.append(actions);
     const style=node('style',{'data-chatgpt-goal-inline':'style'});
     style.textContent=`
+[data-cggi-compact-composer][data-composer-body],[data-cggi-compact-composer] [data-composer-body]{padding:6px 10px!important}
+[data-cggi-compact-composer] :is(button[data-testid="send-button"],button#composer-submit-button,button[data-testid="stop-button"],button[data-testid="fruitjuice-stop-button"],button[data-testid="composer-speech-button"],button[data-testid="voice-mode-button"],button:has(use[href$="#codex-icon-voice-regular-20"]),button:has(svg.icon-primary-action path[d^="M4.5 5.75C4.5"])){width:36px!important;height:36px!important;min-width:36px!important;min-height:36px!important}
 .cggi-banner{position:relative;z-index:1;box-sizing:border-box;width:100%;min-width:0;display:flex;align-items:center;gap:8px;padding:5px 12px;border:1px solid rgba(127,127,127,.25);border-radius:18px 18px 0 0;background:#ececec;color:inherit;text-align:left;font:inherit;cursor:pointer}
 html.dark .cggi-banner,[data-theme=dark] .cggi-banner{background:#242424}
 @media(prefers-color-scheme:dark){html:not(.light):not([data-theme=light]) .cggi-banner{background:#242424}}
@@ -157,7 +169,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
     }
     resetFields();
     const phases={preparing:'Preparing message',sending:'Sending authorized message',clicked:'Awaiting send confirmation',waiting:'Active',recovering:'Recovering request',handoff:'Moving to a new chat',paused:'Paused',completed:'Model declared GOAL_COMPLETE',blocked:'Blocked',stopped:'Stopped',moved:'Moved to a new chat'};
-    const phaseLabel=value=>value?.taskWait&&value.phase==='waiting'?'Waiting · '+value.taskWait.minutes+' min':value?.resumeRequested?'Resume queued':value?.phase!=='blocked'?(phases[value?.phase]||value?.phase):
+    const phaseLabel=value=>value?.taskWait&&value.phase==='waiting'?waitLabel(value):value?.resumeRequested?'Resume queued':value?.phase!=='blocked'?(phases[value?.phase]||value?.phase):
       value.reason==='Модель ответила точным маркером GOAL_BLOCKED'?'Blocked':
       value.reason==='Восстановление запроса завершилось ошибкой'?'Recovery paused':
       value.operation?.status==='reserved'?'Send paused':'Needs review';
@@ -312,10 +324,15 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       }
       return reasoning;
     }
+    let compactComposer=null;
+    function clearCompactComposer() {
+      if(compactComposer?.getAttribute('data-cggi-compact-composer')===ownerToken)compactComposer.removeAttribute('data-cggi-compact-composer');
+      compactComposer=null;
+    }
     function attach() {
       // Streaming mutations do not rescan the conversation while our anchor lives.
-      if(anchor?.isConnected&&editor?.isConnected&&controls.isConnected&&controls.previousElementSibling===layoutItem&&visible(anchor)&&visible(editor))return;
-      controls.remove();banner.remove();anchor=null;editor=null;layoutItem=null;
+      if(compactComposer?.isConnected&&anchor?.isConnected&&editor?.isConnected&&controls.isConnected&&controls.previousElementSibling===layoutItem&&visible(anchor)&&visible(editor))return;
+      clearCompactComposer();controls.remove();banner.remove();anchor=null;editor=null;layoutItem=null;
       const page=document.querySelector('[data-app-shell-active-page="true"]')||document;
       for(const candidate of page.querySelectorAll('#prompt-textarea[contenteditable="true"],textarea#prompt-textarea,[data-composer-markdown][contenteditable="true"]')) {
         if(!visible(candidate))continue;
@@ -323,6 +340,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
         const reasoning=composer?.querySelector('[data-composer-navigation-target="reasoning"]');
         if(!reasoning||!visible(reasoning))continue;
         editor=candidate;anchor=reasoning;
+        compactComposer=composer;composer.setAttribute('data-cggi-compact-composer',ownerToken);
         layoutItem=inlineItem(reasoning,composer);
         layoutItem.after(controls);composer.before?.(banner);break;
       }
@@ -645,7 +663,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       stopBinding();
       if(typeof unsubscribe==='function')unsubscribe();
       for(const cleanup of cleanups)cleanup();
-      controls.remove();banner.remove();panel.remove();style.remove();
+      clearCompactComposer();controls.remove();banner.remove();panel.remove();style.remove();
       if(document.documentElement?.getAttribute(ownerAttribute)===ownerToken)document.documentElement.removeAttribute(ownerAttribute);
     }
     return Object.freeze({refresh,dispose,manualIntent});

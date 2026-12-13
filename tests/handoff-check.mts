@@ -150,6 +150,7 @@ function probeCheck(){
  const entry={id:'fallback-delivery',isMostRecentTurn:true,isReadOnly:false,showRequestUserInputStatus:true,showPendingLoadingMessage:false,
   turn:{status:'in_progress'},errorMessage:delivery.textContent};
  delivery.__reactFiber$test={memoizedProps:{entry},return:null};const deliveryContainer=document.createElement('div');deliveryContainer.setAttribute('data-content-search-turn-key','fallback-delivery');deliveryContainer.append(delivery);document.append(deliveryContainer);
+ Object.assign(deliveryContainer,{getClientRects:()=>[{width:240,height:32}]});
  assert.equal(runInContext('inspectChatError(1).action',ctx),'retry','native input delivery error works without a retry button');
  entry.isMostRecentTurn=false;assert.equal(runInContext('inspectChatError(1).action',ctx),'unknown');entry.isMostRecentTurn=true;
  entry.isReadOnly=true;assert.equal(runInContext('inspectChatError(1).action',ctx),'unknown');entry.isReadOnly=false;
@@ -173,6 +174,7 @@ function probeCheck(){
 function buttonlessLengthProbeCheck() {
  const terminal='Вы достигли максимальной длины этого обсуждения, но можете продолжить обсуждение, начав новый чат.';
  const {document}=parseHTML('<main data-app-shell-active-page="true"><article data-content-search-turn-key="latest-terminal"><aside role="alert" class="text-danger"></aside></article></main>');
+ Object.assign(document.querySelector('article')!,{getClientRects:()=>[{width:240,height:32}]});
  const alert=document.querySelector('aside')! as any;alert.textContent=terminal;
  const timestamp=120000;
  const entry:any={id:'latest-terminal',isMostRecentTurn:true,isReadOnly:false,showRequestUserInputStatus:true,showPendingLoadingMessage:false,

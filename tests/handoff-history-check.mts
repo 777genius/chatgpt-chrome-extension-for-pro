@@ -82,6 +82,7 @@ captureReadiness({});
 // A recovery banner can retain a native latest-turn binding while the
 // rendered user row is virtualized. History capture must carry that binding.
 const recoveryDom=parseHTML('<div data-content-search-turn-key="last-turn"><div role="status"><span class="text-chatgpt-recovery">Interrupted</span><button>New chat</button></div></div>');
+(recoveryDom.document.querySelector('[data-content-search-turn-key]')! as any).getClientRects=()=>[{width:240,height:32}];
 const recoveryButton=recoveryDom.document.querySelector('button')! as any;
 const latest={id:'last-turn',isMostRecentTurn:true,isReadOnly:false,turn:{items:[{type:'user-message',messageId:'last-user',message:'Latest task'}]}};
 recoveryButton.__reactFiber$test={memoizedProps:{children:{props:{id:'chatgptConversations.responseError.startNewChat'}}},return:{memoizedProps:{entries:[latest],isChatConversation:true,conversationId:'source',isConversationFetching:false,isConversationLoading:false,hasLoadError:false},return:null}};

@@ -14,12 +14,42 @@ alert.compareDocumentPosition=(node:Element)=>{
 };
 const entry:any={id:'latest',isMostRecentTurn:true,isReadOnly:false,timestampTurns:[{role:'user',sentAtMs:100000}],turn:{status:'in_progress',items:[{type:'user-message',messageId:'native-user',message:'Sent objective'},{type:'assistant-message',messageId:'native-answer'}]}};
 const fiber:any={memoizedProps:{entry},return:null};button.__reactFiber$test=fiber;alert.__reactFiber$test=fiber;
-const context=createContext({document,URL,location:{origin:'https://chatgpt.com',pathname:'/c/synthetic',href:'https://chatgpt.com/c/synthetic'}});runInContext(probe,context);
+const context=createContext({document,URL,getComputedStyle:(node:HTMLElement)=>({display:node.style.display||'block',visibility:node.style.visibility||'visible'}),
+ location:{origin:'https://chatgpt.com',pathname:'/c/synthetic',href:'https://chatgpt.com/c/synthetic'}});runInContext(probe,context);
 const inspect=()=>JSON.parse(JSON.stringify(runInContext('inspectChatError()',context)));
 assert.equal(inspect().action,'retry','current native red container does not need catalog IDs or legacy delivery flags');
 assert.equal(inspect().deliveryUserSentAtMs,100000);
 assert.equal(inspect().recoverySurface,'native-error');
 const binding=inspect().recoveryBinding;assert.equal(binding.userId,'native-user');assert.equal(binding.assistantId,'native-answer');
+
+// Retained inactive rows must not make the one visible current native row
+// ambiguous. Use the real MAIN reader with a buttonless terminal banner.
+for(const alias of [false,true]) {
+ const row=alert.parentElement!,unit=row.querySelector('[data-message-author-role="user"]')!;
+ if(alias) {
+  row.setAttribute('data-content-search-turn-key','native-user');
+  unit.setAttribute('data-chatgpt-search-unit-key','native-user:0:user');
+  unit.setAttribute('data-chatgpt-search-message-ids','native-user');
+ }
+ const originalText=alert.firstChild!.textContent;alert.firstChild!.textContent=terminal;button.remove();
+ assert.equal(inspect().action,'new-chat');
+ for(const variant of ['hidden','inert','aria-hidden','display','visibility','ancestor-hidden','ancestor-inert','ancestor-aria-hidden','ancestor-display','ancestor-visibility','inactive-shell']) {
+  const retained=row.cloneNode(true) as HTMLElement;retained.querySelector('aside')!.remove();
+  const envelope=document.createElement('section');row.before(envelope);envelope.append(retained);
+  const owner=variant.startsWith('ancestor-')||variant==='inactive-shell'?envelope:retained;
+  const attr=variant.replace('ancestor-','');
+  if(attr==='display')owner.style.display='none';
+  else if(attr==='visibility')owner.style.visibility='hidden';
+  else if(attr==='inactive-shell')owner.setAttribute('data-app-shell-active-page','false');
+  else owner.setAttribute(attr,attr==='aria-hidden'?'true':'');
+  assert.equal(inspect().action,'new-chat',`${alias?'first-user alias':'aggregate ID'} ${variant} duplicate is not a second visible owner`);
+  envelope.remove();
+ }
+ const duplicate=row.cloneNode(true);duplicate.querySelector('aside')!.remove();row.before(duplicate);
+ assert.equal(inspect().action,'unknown','two visible rows still cannot establish unique current-turn ownership');duplicate.remove();
+ alert.firstChild!.textContent=originalText;alert.append(button);
+ row.setAttribute('data-content-search-turn-key','latest');unit.removeAttribute('data-chatgpt-search-unit-key');unit.removeAttribute('data-chatgpt-search-message-ids');
+}
 {const row=alert.parentElement!,next=row.nextSibling;row.after(alert);row.remove();assert.equal(inspect().action,'unknown','an unmounted native row cannot bind an orphaned banner');document.querySelector('main')!.insertBefore(row,next);row.append(alert);}
 
 // The current renderer keys the native row by its first message, not entry.id.

@@ -925,3 +925,48 @@ for(const status of ['intent','reserved','clicked']) {
  assert.equal(control.hasAttribute('data-chatgpt-goal-error-code'),false,'a successful fresh observation retires stale diagnostics');
  f.instance.dispose();
 }
+
+// Persisted TASK_WAIT countdown is display-only; Goal elapsed stays distinct.
+{
+ const f=fixture();await tick();const record={...goal(),taskWait:{dueAt:f.now()+299000,minutes:5}};
+ f.setRecord(record);await f.instance.refresh();
+ const status=f.element('.cggi-banner strong');
+ assert.match(status.textContent!,/04:59 left/);
+ const before=f.calls.length;await f.advance(299000);await f.instance.refresh();
+ assert.match(status.textContent!,/Ready to continue/);assert.doesNotMatch(status.textContent!,/-\d/);
+ assert.ok(f.calls.slice(before).every(call=>['get','composer-get'].includes(call.action)),'countdown cannot dispatch a message');
+ const form=f.document.querySelector('form')!;
+ assert.ok(form.getAttribute('data-cggi-compact-composer'));
+ const css=f.document.querySelector('style')!.textContent!;
+ const selector=css.split('\n').find(line=>line.includes('width:36px!important'))!.split('{')[0]!;
+ const selected=Array.from(f.document.querySelectorAll(selector));
+ assert.ok(selected.includes(form.querySelector('[data-testid="send-button"]')!));
+ assert.ok(!selected.includes(form.querySelector('[data-composer-navigation-target="reasoning"]')!));
+ assert.ok(!selected.includes(f.toggle()),'Goal action remains full size');
+ const unrelated=f.document.createElement('form');unrelated.innerHTML='<button data-testid="send-button">Unrelated send</button>';
+ f.document.body.append(unrelated);assert.ok(!Array.from(f.document.querySelectorAll(selector)).includes(unrelated.firstElementChild!));
+ f.instance.dispose();assert.equal(form.hasAttribute('data-cggi-compact-composer'),false,'disposal restores native composer styling');
+}
+
+// A replacement UI owns its marker; disposing the old instance cannot erase it.
+{
+ const f=fixture();await tick();
+ const form=f.document.querySelector('form')!;
+ const oldToken=form.getAttribute('data-cggi-compact-composer');assert.ok(oldToken);
+ const next=runInContext('ChatGPTGoalInline',f.context).create({document:f.document,getUrl:()=>chat,
+  request:async()=>({ok:true,url:chat,tabId:7,record:null,composer:null}),alive:()=>true});
+ await tick();const newToken=form.getAttribute('data-cggi-compact-composer');assert.ok(newToken);assert.notEqual(newToken,oldToken);
+ f.instance.dispose();assert.equal(form.getAttribute('data-cggi-compact-composer'),newToken);
+ await next.refresh();assert.equal(form.getAttribute('data-cggi-compact-composer'),newToken);
+ next.dispose();assert.equal(form.hasAttribute('data-cggi-compact-composer'),false);
+}
+// The supported form-less composer body itself receives scoped padding.
+{
+ const f=fixture();await tick();const form=f.document.querySelector('form')!,body=form.querySelector('[data-composer-body]')!;
+ form.replaceWith(body);await f.instance.refresh();await tick();
+ assert.ok(body.getAttribute('data-cggi-compact-composer'));
+ const css=f.document.querySelector('style')!.textContent!;
+ const paddingSelector=css.split('\n').find(line=>line.includes('padding:6px 10px!important'))!.split('{')[0]!;
+ assert.ok(Array.from(f.document.querySelectorAll(paddingSelector)).includes(body),'self-marked native body receives padding');
+ f.instance.dispose();assert.equal(body.hasAttribute('data-cggi-compact-composer'),false);
+}
