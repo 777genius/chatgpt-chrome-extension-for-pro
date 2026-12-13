@@ -159,7 +159,7 @@
     const style=node('style',{'data-chatgpt-goal-inline':'style'});
     style.textContent=`
 [data-cggi-compact-composer]{box-sizing:border-box;padding:4px 8px!important;min-height:0!important}
-[data-cggi-compact-composer] :is([data-composer-body],[data-composer-surface],[data-composer-layout]){padding:0!important;min-height:0!important}
+[data-cggi-compact-composer] :is([data-cggi-compact-padding],[data-composer-body],[data-composer-surface],[data-composer-layout]){padding:0!important;min-height:0!important}
 [data-cggi-compact-composer] :is(#prompt-textarea,[data-composer-markdown][contenteditable="true"]){padding:0!important;margin:0!important}
 [data-cggi-compact-composer] :is(button[data-testid="send-button"],button#composer-submit-button,button[data-testid="stop-button"],button[data-testid="fruitjuice-stop-button"],button[data-testid="composer-speech-button"],button[data-testid="voice-mode-button"],button:has(use[href$="#codex-icon-voice-regular-20"]),button:has(svg.icon-primary-action path[d^="M4.5 5.75C4.5"])){width:36px!important;height:36px!important;min-width:36px!important;min-height:36px!important}
 .cggi-banner{position:relative;z-index:1;box-sizing:border-box;width:100%;min-width:0;display:flex;align-items:center;gap:8px;padding:5px 12px;border:1px solid rgba(127,127,127,.25);border-radius:18px 18px 0 0;background:#ececec;color:inherit;text-align:left;font:inherit;cursor:pointer}
@@ -351,14 +351,22 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       }
       return reasoning;
     }
-    let compactComposer=null;
+    let compactComposer=null,compactPaddingNodes=[];
+    function compactPathMatches() {
+      let current=editor,index=0;
+      for(;current&&current!==compactComposer;current=current.parentElement,index++)
+        if(compactPaddingNodes[index]!==current)return false;
+      return current===compactComposer&&index===compactPaddingNodes.length;
+    }
     function clearCompactComposer() {
       if(compactComposer?.getAttribute('data-cggi-compact-composer')===ownerToken)compactComposer.removeAttribute('data-cggi-compact-composer');
-      compactComposer=null;
+      for(const element of compactPaddingNodes)
+        if(element.getAttribute('data-cggi-compact-padding')===ownerToken)element.removeAttribute('data-cggi-compact-padding');
+      compactPaddingNodes=[];compactComposer=null;
     }
     function attach() {
       // Streaming mutations do not rescan the conversation while our anchor lives.
-      if(compactComposer?.isConnected&&anchor?.isConnected&&editor?.isConnected&&controls.isConnected&&controls.previousElementSibling===layoutItem&&visible(anchor)&&visible(editor))return;
+      if(compactComposer?.isConnected&&compactPathMatches()&&anchor?.isConnected&&editor?.isConnected&&controls.isConnected&&controls.previousElementSibling===layoutItem&&visible(anchor)&&visible(editor))return;
       clearCompactComposer();controls.remove();banner.remove();anchor=null;editor=null;layoutItem=null;
       const page=document.querySelector('[data-app-shell-active-page="true"]')||document;
       for(const candidate of page.querySelectorAll('#prompt-textarea[contenteditable="true"],textarea#prompt-textarea,[data-composer-markdown][contenteditable="true"]')) {
@@ -368,6 +376,11 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
         if(!reasoning||!visible(reasoning))continue;
         editor=candidate;anchor=reasoning;
         compactComposer=composer;composer.setAttribute('data-cggi-compact-composer',ownerToken);
+        // Native padding can live on unlabelled wrappers. Scope only the
+        // selected editor's ancestry, never model/Goal control internals.
+        for(let element=candidate;element&&element!==composer;element=element.parentElement) {
+          element.setAttribute('data-cggi-compact-padding',ownerToken);compactPaddingNodes.push(element);
+        }
         layoutItem=inlineItem(reasoning,composer);
         layoutItem.after(controls);composer.before?.(banner);break;
       }

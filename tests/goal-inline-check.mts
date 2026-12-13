@@ -987,3 +987,16 @@ for(const status of ['intent','reserved','clicked']) {
  f.click(copy);await tick();assert.match(f.element('[data-goal-copy-feedback]').textContent!,/Ctrl\/Cmd\+C/);
  assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
 }
+
+// Unlabelled native wrappers also lose stacked padding; remounts are reversible.
+{
+ const f=fixture();await tick();const editor=f.document.querySelector('#prompt-textarea')!;
+ const wrapper=f.document.createElement('div');wrapper.style.padding='24px';editor.before(wrapper);wrapper.append(editor);
+ await f.instance.refresh();assert.ok(wrapper.hasAttribute('data-cggi-compact-padding'));
+ const previous=f.document.createElement('div');wrapper.before(previous);previous.append(wrapper);
+ await f.instance.refresh();assert.ok(previous.hasAttribute('data-cggi-compact-padding'),'new wrapper around the same editor is detected');
+ const reasoning=f.document.querySelector('[data-composer-navigation-target="reasoning"]')!;
+ assert.equal(reasoning.hasAttribute('data-cggi-compact-padding'),false,'model selector internals retain native spacing');
+ f.instance.dispose();assert.equal(wrapper.hasAttribute('data-cggi-compact-padding'),false);assert.equal(previous.hasAttribute('data-cggi-compact-padding'),false);
+ assert.equal(wrapper.style.padding,'24px','original inline styles survive disposal');
+}
