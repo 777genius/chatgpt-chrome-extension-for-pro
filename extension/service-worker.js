@@ -620,12 +620,21 @@ async function prepareTaskWait(store,url,tabId,minutes,completionKey,promptKey,l
   const complete=value=>value?.ok&&value.url===url&&value.isLatest===true&&value.isReadOnly===false&&value.generating===false&&
     value.hasError===false&&value.turnStatus==='complete'&&value.assistantCompleted===true&&value.assistantPhase==='final_answer'&&value.userId&&value.assistantKey;
   if(!complete(n)||n.promptKey!==promptKey||n.promptKey+'|'+n.assistantKey!==completionKey||ChatGPTGoalPolicy.taskWaitMinutes(n.goalResponse)!==minutes)return null;
-  let fence=goal.queuedResumeFence;
+  let fence=goal.queuedResumeFence,durableManual=false;
   if(!fence) {
-    if(checkpoint?.promptKey!==promptKey||!Number.isSafeInteger(checkpoint.requestSequence)||checkpoint.requestSequence<1||
-        !receipt||receipt.requestId!==checkpoint.requestId||receipt.startedAt!==checkpoint.startedAt)return null;
     const binding=goal.manualSupplementBinding?.promptKey===promptKey?goal.manualSupplementBinding:goal.manualStart;
-    if(checkpoint.nativeUserId!==n.userId&&receipt.submittedUserId!==n.userId&&binding?.userId!==n.userId)return null;
+    // Extension reload clears the session cache. A completed checkpoint and
+    // the exact durable manual binding can recover observation of this saved
+    // chat; they do not authorize a send or replace a conflicting receipt.
+    durableManual=(receipt===null||receipt===undefined)&&checkpoint?.schema===1&&checkpoint.state==='complete'&&
+      ChatGPTGoalPolicy.canonical(checkpoint.url)===url&&checkpoint.nativeUserId===n.userId&&
+      typeof checkpoint.requestId==='string'&&checkpoint.requestId&&Number.isFinite(checkpoint.startedAt)&&checkpoint.startedAt>0&&
+      n.nativeUserRequestIdentity===true&&n.nativeConversationId===new URL(url).pathname.split('/').at(-1)&&
+      binding?.tabId===tabId&&binding.requestId===checkpoint.requestId&&binding.startedAt===checkpoint.startedAt&&
+      binding.promptKey===promptKey&&binding.userId===n.userId&&ChatGPTGoalPolicy.canonical(binding.sourceUrl)===url;
+    if(checkpoint?.promptKey!==promptKey||!Number.isSafeInteger(checkpoint.requestSequence)||checkpoint.requestSequence<1||
+        (!durableManual&&(!receipt||receipt.requestId!==checkpoint.requestId||receipt.startedAt!==checkpoint.startedAt)))return null;
+    if(checkpoint.nativeUserId!==n.userId&&receipt?.submittedUserId!==n.userId&&binding?.userId!==n.userId)return null;
     fence={requestId:checkpoint.requestId,startedAt:checkpoint.startedAt,requestSequence:checkpoint.requestSequence,userId:n.userId};
   }
   if(fence.userId!==n.userId||!ChatGPTGoalPolicy.nativeTimeMatches(n.userSentAtMs,fence.startedAt)||
@@ -653,7 +662,8 @@ async function prepareTaskWait(store,url,tabId,minutes,completionKey,promptKey,l
       if(sequence===fence.requestSequence) {
         const root=restoredAnchor;
         if(row.kind!=='request.started'||row.tabId!==tabId||row.requestId!==fence.requestId||row.eventAt!==fence.startedAt||
-            !(source===url||!source&&observed===url||root&&row.sourceUrl==='https://chatgpt.com/'))return null;
+            !(source===url||!source&&observed===url||root&&row.sourceUrl==='https://chatgpt.com/')||
+            durableManual&&row.operationId!==null&&row.operationId!==undefined)return null;
       } else if(row.kind==='request.started'&&(row.tabId===tabId||source===url||observed===url||!source&&!observed))return null;
       if(goal.operation?.waitId&&row.operationId===goal.operation.id&&['goal.send_intent','send.authorized','send.dispatched'].includes(row.kind))return null;
     }
@@ -661,8 +671,10 @@ async function prepareTaskWait(store,url,tabId,minutes,completionKey,promptKey,l
   const digest=await taskWaitDigest(n.goalResponse),fresh=await inspect();
   if(!complete(fresh)||fresh.promptKey!==n.promptKey||fresh.userId!==n.userId||fresh.assistantKey!==n.assistantKey||
       fresh.goalResponse!==n.goalResponse||fresh.goalRawExact!==n.goalRawExact||fresh.goalMarkerPending!==n.goalMarkerPending||
+      durableManual&&(fresh.nativeUserRequestIdentity!==true||fresh.userSentAtMs!==n.userSentAtMs||fresh.nativeConversationId!==n.nativeConversationId)||
       goal.taskWait&&(goal.taskWait.replyDigest!==digest||goal.taskWait.tabId!==tabId)||!live()||!proof()||
       ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url||
+      durableManual&&JSON.stringify(await completionCheckpointRead(tabId))!==JSON.stringify(checkpoint)||
       JSON.stringify(await store.get(url))!==snapshot||JSON.stringify(await latestRequestReceipt(tabId))!==JSON.stringify(receipt))return null;
   // The atomic writer revalidates the entire exact suffix before acceptance,
   // maturity and intent. Unrelated appended rows do not invalidate native proof.

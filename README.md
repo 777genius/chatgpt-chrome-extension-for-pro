@@ -6,7 +6,7 @@
 <img width="241" height="438" alt="image" src="https://github.com/user-attachments/assets/3c2c5c2a-9373-4ccf-973d-d5c9daa5b9b0" />
 <img width="351" height="429" alt="image" src="https://github.com/user-attachments/assets/2cbb5d54-ed51-4dbd-8a07-73521bf05262" />
 
-Version **1.8.209** · Chrome / Chromium **116+** · No build required
+Version **1.8.210** · Chrome / Chromium **116+** · No build required
 
 ## Features
 
@@ -37,6 +37,8 @@ Completion alerts use the current visible conversation rows, including native se
 A fully completed, verified Goal answer can include `TASK_WAIT 5` anywhere in its text to request a five-minute wait. Integer values from 1 to 1440 are supported; if several valid instructions occur, the longest wait wins. Goal stays active and displays a live remaining countdown, separate from Goal elapsed time. When it reaches zero, “Ready to continue” means the worker still checks the chat before sending. Its saved deadline and continuation budget still apply. One browser alarm resumes the existing protected continuation path after the saved time, including in a background tab or after worker suspension; duplicate events do not restart the timer. Sleep, an unavailable page or a closed owner tab can delay continuation. Pause and Stop always take precedence, and a newer sent clarification supersedes the old wait. The timer never reopens a closed tab or replays an uncertain send. Legacy requests without retained request evidence, and an initial unsaved-chat request without the supported allocation proof, remain pending instead of starting an unproven timer.
 
 A missed tab-close event cannot leave an unused handoff token blocking unrelated Goal timers indefinitely. Startup and the existing five-minute check can revoke that exact token only after confirming its owner is closed and its saved state is unchanged and unused. Consumed or ambiguous sends remain fenced. This preserves the handoff context, Goals, clarifications and other operations; it neither retries the old transfer nor declares its historical outcome.
+
+If an extension reload clears the temporary request cache before a wait was saved, a completed checkpoint and an exact saved-chat manual Goal binding can recover that observation. The native message, request, timestamp and complete journal suffix must still agree. Conflicting cache entries, automatic request anchors and unproven initial-chat bindings remain refused; the original Goal settings and deadline are retained.
 
 **Automatic retries and handoffs are enabled.** The extension can send continuation commands and create chats. Logs and recovery copies are stored locally and may contain messages and drafts.
 

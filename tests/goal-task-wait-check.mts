@@ -8,14 +8,15 @@ const helpers=source.slice(source.indexOf('// A wait carries'),source.indexOf('c
 type V=Record<string,any>;
 function fixture() {
  const data:V={},sent:V[]=[],alarms:V[]=[];let clock=1000000,seq=0,native:V,checkpoint:V,receipt:V,ingress=true,unavailable=false,hung=false,delayedIntent=0,probeCount=0,appendOnProbe=0,grantOnProbe=false;
+ let probeHook:((count:number)=>void)|null=null;
  const storage={get:async(keys:string|string[])=>structuredClone(Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(k=>[k,data[k]]))),set:async(values:V)=>Object.assign(data,structuredClone(values))};
  let onClear:(()=>Promise<void>)|null=null;
  const chrome={storage:{local:storage},runtime:{getManifest:()=>({version:'fixture'})},
  tabs:{get:async(id:number)=>({id,url}),query:async()=>[{id:8,url,status:'complete'},{id:7,url,status:'complete'}],sendMessage:async(_id:number,m:V)=>{if(unavailable)throw Error('renderer unavailable');if(hung)return new Promise(()=>{});if(delayedIntent){await new Promise(resolve=>setTimeout(resolve,delayedIntent));await call('goalController.intent(input)',{input:{url,tabId:7,id:m.goalId,operationId:m.operationId,text:m.text,baselineKey:native.promptKey}});}sent.push(m);return {ok:true};}},
- scripting:{executeScript:async()=>{if(++probeCount===appendOnProbe)await call(grantOnProbe?"appendJournal({kind:'goal.send_intent',operationId:'unknown-grant',sourceUrl:'https://chatgpt.com/'},{id:99,url:'https://chatgpt.com/'})":"appendJournal({kind:'watcher.started',sourceUrl:'https://chatgpt.com/c/unrelated'},{id:99,url:'https://chatgpt.com/c/unrelated'})");return [{result:structuredClone(native)}];}},alarms:{create:async(name:string,options:V)=>alarms.push({name,...options}),clear:async()=>{const hook=onClear;onClear=null;if(hook)await hook();return true;}}};
+ scripting:{executeScript:async()=>{probeCount++;probeHook?.(probeCount);if(probeCount===appendOnProbe)await call(grantOnProbe?"appendJournal({kind:'goal.send_intent',operationId:'unknown-grant',sourceUrl:'https://chatgpt.com/'},{id:99,url:'https://chatgpt.com/'})":"appendJournal({kind:'watcher.started',sourceUrl:'https://chatgpt.com/c/unrelated'},{id:99,url:'https://chatgpt.com/c/unrelated'})");return [{result:structuredClone(native)}];}},alarms:{create:async(name:string,options:V)=>alarms.push({name,...options}),clear:async()=>{const hook=onClear;onClear=null;if(hook)await hook();return true;}}};
  const context=createContext({chrome,URL,console,TextEncoder,Uint8Array,setTimeout,clearTimeout,crypto:{subtle:webcrypto.subtle,randomUUID:()=>`wait-${++seq}`},Date:class extends Date{static now(){return clock;}},
  ensureGoalCoordinatorRecovery:async()=>{},ensureJournalStartupRecovery:async()=>{},goalRecoveryProof:()=>()=>ingress,journalIngressSnapshot:()=>({}),goalRequestObservations:new Map(),
- latestRequestReceipt:async()=>receipt,completionCheckpointRead:async()=>checkpoint,inspectCompletedTurn:()=>{}});
+ latestRequestReceipt:async()=>receipt,completionCheckpointRead:async()=>checkpoint?structuredClone(checkpoint):checkpoint,inspectCompletedTurn:()=>{}});
  for(const name of ['journal-store','goal-policy','goal-store','goal-recovery-journal'])runInContext(readFileSync('extension/'+name+'.js','utf8'),context);
  runInContext(helpers,context);
  runInContext(source.slice(source.indexOf('async function reconcileWaitingGoalAnswer('),source.indexOf('// Recover only the old pre-navigation false block')),context);
@@ -31,7 +32,7 @@ function fixture() {
   checkpoint={requestId:'r',startedAt:clock,requestSequence:row.sequence,promptKey:native.promptKey,nativeUserId:'u'};receipt={requestId:'r',startedAt:clock,url,submittedUserId:'u'};sent.length=0;
  };
  const complete=()=>call('goalController.completion(input)',{input:{url,tabId:7,completionKey:native.promptKey+'|a',promptKey:native.promptKey,response:native.goalResponse,nativeVerified:true,userId:native.userId,rawExact:false}});
- return {data,sent,alarms,call,setup,complete,onAlarmClear:(hook:()=>Promise<void>)=>{onClear=hook;},restart:()=>call('goalController=withTaskWaitCompletion(ChatGPTGoalStore.create({storage:chrome.storage.local,tabs:chrome.tabs,appendJournal}));'),clock:(v:number)=>clock=v,native:(v:V)=>Object.assign(native,v),checkpoint:()=>checkpoint,ingress:(v:boolean)=>ingress=v,grantBetweenProbes:()=>{grantOnProbe=true;appendOnProbe=probeCount+2;},unrelatedBetweenProbes:()=>appendOnProbe=probeCount+2,delayedIntent:(v:number)=>delayedIntent=v,receipt:(v:V|null)=>receipt=v as V,hung:(v:boolean)=>hung=v,unavailable:(v:boolean)=>unavailable=v};
+ return {data,sent,alarms,call,setup,complete,onProbe:(hook:(count:number)=>void)=>{probeHook=hook;},onAlarmClear:(hook:()=>Promise<void>)=>{onClear=hook;},restart:()=>call('goalController=withTaskWaitCompletion(ChatGPTGoalStore.create({storage:chrome.storage.local,tabs:chrome.tabs,appendJournal}));'),clock:(v:number)=>clock=v,native:(v:V)=>Object.assign(native,v),checkpoint:()=>checkpoint,ingress:(v:boolean)=>ingress=v,grantBetweenProbes:()=>{grantOnProbe=true;appendOnProbe=probeCount+2;},unrelatedBetweenProbes:()=>appendOnProbe=probeCount+2,delayedIntent:(v:number)=>delayedIntent=v,receipt:(v:V|null)=>receipt=v as V,hung:(v:boolean)=>hung=v,unavailable:(v:boolean)=>unavailable=v};
 }
 const f=fixture();await f.setup();
 for(const text of ['TASK_WAIT 5.5','TASK_WAIT 5,5','TASK_WAIT 5/2','TASK_WAIT 01','TASK_WAIT -1','XTASK_WAIT 2','TASK_WAIT 2e3','TASK_WAIT 1441'])assert.equal(f.call('ChatGPTGoalPolicy.taskWaitMinutes(text)',{text}),null,text);
@@ -63,6 +64,40 @@ duringScan.onAlarmClear(async()=>{assert.equal((await duringScan.complete()).ok,
 await duringScan.call('pumpTaskWaits()');
 assert.equal(duringScan.alarms.at(-1)?.when,duringScan.data[key].taskWait.dueAt,'a wait committed during a scan receives its own due-time alarm');
 const missing=fixture();await missing.setup();delete missing.checkpoint().requestSequence;assert.equal((await missing.complete()).pendingWait,true);assert.equal(missing.sent.length,0);assert.equal(missing.data[key].taskWait,undefined);
+// Reload clears the session cache. Only an exact durable saved-chat manual
+// binding can observe this completed answer again without inventing a receipt.
+for(const mismatch of ['', 'request','time','user','prompt','owner','source','root','checkpoint','checkpoint-url','checkpoint-user','checkpoint-id','checkpoint-schema','native-identity','conversation','receipt','anchor-operation','changed-checkpoint','changed-native-time','changed-conversation']) {
+ const recovered=fixture();await recovered.setup();recovered.receipt(null);
+ Object.assign(recovered.checkpoint(),{schema:1,state:'complete',url});recovered.native({nativeUserRequestIdentity:true,nativeConversationId:'task-wait'});
+ recovered.data[key].manualStart={tabId:7,requestId:'r',startedAt:1000000,promptKey:'/c/task-wait|u',userId:'u',sourceUrl:url};
+ if(mismatch==='request')recovered.data[key].manualStart.requestId='other';
+ if(mismatch==='time')recovered.data[key].manualStart.startedAt--;
+ if(mismatch==='user')recovered.data[key].manualStart.userId='other';
+ if(mismatch==='prompt')recovered.data[key].manualStart.promptKey='/c/task-wait|other';
+ if(mismatch==='owner')recovered.data[key].manualStart.tabId=8;
+ if(mismatch==='source')recovered.data[key].manualStart.sourceUrl='https://chatgpt.com/c/foreign';
+ if(mismatch==='root')recovered.data[key].manualStart.sourceUrl='https://chatgpt.com/';
+ if(mismatch==='checkpoint')recovered.checkpoint().state='active';
+ if(mismatch==='checkpoint-schema')recovered.checkpoint().schema=2;
+ if(mismatch==='checkpoint-url')recovered.checkpoint().url='https://chatgpt.com/c/foreign';
+ if(mismatch==='checkpoint-user')recovered.checkpoint().nativeUserId='other';
+ if(mismatch==='checkpoint-id'){delete recovered.checkpoint().requestId;delete recovered.data[key].manualStart.requestId;}
+ if(mismatch==='native-identity')recovered.native({nativeUserRequestIdentity:false});
+ if(mismatch==='conversation')recovered.native({nativeConversationId:'foreign'});
+ if(mismatch==='receipt')recovered.receipt({requestId:'conflict',startedAt:1000000});
+ if(mismatch==='anchor-operation')recovered.data['chatgpt-journal:event:'+String(recovered.checkpoint().requestSequence).padStart(12,'0')].operationId='automatic';
+ if(mismatch.startsWith('changed-'))recovered.onProbe(count=>{if(count!==2)return;
+  if(mismatch==='changed-checkpoint')recovered.checkpoint().requestId='later-request';
+  if(mismatch==='changed-native-time')recovered.native({userSentAtMs:2000000});
+  if(mismatch==='changed-conversation')recovered.native({nativeConversationId:'foreign'});
+ });
+ const original=structuredClone(recovered.data[key]),result=await recovered.complete();
+ assert.equal(result.ok,!mismatch,mismatch||'durable manual binding survives loss of the session cache');
+ assert.equal(recovered.sent.length,0,'accepting a wait never sends early');
+ for(const field of ['id','goal','rules','deadlineAt','maxMinutes','maxContinuations'])assert.deepEqual(recovered.data[key][field],original[field]);
+ if(mismatch)assert.equal(recovered.data[key].taskWait,undefined);
+ else {assert.equal(recovered.data[key].taskWait.minutes,2);assert.equal(recovered.data[key].queuedResumeFence.requestId,'r');}
+}
 const exhausted=fixture();await exhausted.setup();exhausted.data[key].continuations=exhausted.data[key].maxContinuations;
 delete exhausted.checkpoint().requestSequence;
 const staleBudget=await exhausted.call('goalController.completion(input)',{input:{url,tabId:7,completionKey:'/c/task-wait|other|a',promptKey:'/c/task-wait|other',response:'TASK_WAIT 2',nativeVerified:true,userId:'other',rawExact:false}});
