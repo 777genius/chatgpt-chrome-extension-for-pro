@@ -949,6 +949,75 @@ for(const status of ['intent','reserved','clicked']) {
  f.instance.dispose();assert.equal(form.hasAttribute('data-cggi-compact-composer'),false,'disposal restores native composer styling');
 }
 
+// Compact CSS must not collapse an empty native editor and make attach remove
+// and reinsert its own controls forever. Drain the real observer with a cap.
+{
+ const {window,document}=parseHTML('<html><head></head><body><main></main></body></html>');
+ let callbacks=0,childChanges=0,limited=false,draftReads=0,nativeSends=0;
+ const NativeObserver=window.MutationObserver;
+ class BoundedObserver {
+  readonly inner:MutationObserver;
+  constructor(callback:MutationCallback){this.inner=new NativeObserver(records=>{
+   callbacks++;childChanges+=records.filter(record=>record.type==='childList').length;
+   if(callbacks>=16){limited=true;this.inner.disconnect();return;}
+   callback(records,this.inner);
+  });}
+  observe(target:Node,options:MutationObserverInit){this.inner.observe(target,options);}
+  disconnect(){this.inner.disconnect();}
+ }
+ // linkedom's window proxy supplies its native MutationObserver directly;
+ // provide a scoped defaultView to wrap that real observer with the cap.
+ Object.defineProperty(document,'defaultView',{configurable:true,value:{
+  MutationObserver:BoundedObserver,setTimeout,clearTimeout,setInterval:()=>0,clearInterval:()=>{},
+  addEventListener:window.addEventListener.bind(window),removeEventListener:window.removeEventListener.bind(window),
+  getComputedStyle:(element:Element)=>({display:(element as HTMLElement).style.display||'block',visibility:'visible'}),
+  innerWidth:1200,innerHeight:900
+ }});
+ Object.defineProperty(window.HTMLElement.prototype,'getBoundingClientRect',{configurable:true,value:()=>({left:240,top:600,width:300,height:32})});
+ Object.defineProperty(window.HTMLElement.prototype,'getClientRects',{configurable:true,value(this:HTMLElement){
+  if(this.closest('[hidden],[inert],[aria-hidden="true"],[data-app-shell-active-page="false"]'))return [];
+  let height=32;
+  if(this.id==='prompt-textarea') {
+   // Model the native empty editor's min-height through the actual injected
+   // stylesheet declarations. Compact rules follow native styles and the
+   // editor-specific rule has higher specificity than its ancestry reset.
+   for(const style of document.querySelectorAll('style'))for(const candidate of style.sheet?.cssRules||[]) {
+    const rule=candidate as CSSStyleRule,value=rule.style?.getPropertyValue('min-height');
+    if(value&&rule.selectorText&&this.matches(rule.selectorText))height=Number.parseFloat(value);
+   }
+  }
+  return height>0?[{left:240,top:600,width:300,height}]:[];
+ }});
+ function mountComposer(){
+  const form=document.createElement('form');
+  form.innerHTML='<div data-composer-body><div id="prompt-textarea" contenteditable="true"></div><div><button type="button" data-composer-navigation-target="reasoning">Thinking</button><button type="submit" data-testid="send-button">Send</button></div></div>';
+  const editor=form.querySelector('#prompt-textarea')!;
+  Object.defineProperty(editor,'textContent',{configurable:true,get(){draftReads++;return '';}});
+  form.addEventListener('submit',event=>{event.preventDefault();nativeSends++;});
+  document.querySelector('main')!.append(form);return form;
+ }
+ let form=mountComposer();
+ const context=createContext({document,console,URL});runInContext(policy,context);runInContext(source,context);
+ const instance:Instance=runInContext('ChatGPTGoalInline',context).create({document,getUrl:()=>chat,
+  request:async()=>({ok:true,url:chat,record:null,composer:null})});
+ try {
+  await tick();assert.equal(limited,false,'own compact styles must settle before the real MutationObserver drain cap');
+  assert.ok(callbacks<8);assert.ok(childChanges<24);
+  assert.equal(form.querySelector('#prompt-textarea')!.getClientRects()[0]!.height,20,'an empty compact editor retains one visible line');
+  assert.equal(form.querySelectorAll('[data-chatgpt-goal-inline=controls]').length,1);
+  const settled=callbacks;await tick();assert.equal(callbacks,settled,'own mutations stop without another callback');
+  const old=form;old.remove();form=mountComposer();await tick();
+  assert.equal(limited,false);assert.equal(old.hasAttribute('data-cggi-compact-composer'),false);
+  assert.equal(form.querySelectorAll('[data-chatgpt-goal-inline=controls]').length,1,'a real composer remount still attaches once');
+  form.hidden=true;await tick();
+  assert.equal(form.hasAttribute('data-cggi-compact-composer'),false,'hidden composers remain ineligible');
+  assert.equal(document.querySelectorAll('[data-chatgpt-goal-inline=controls]').length,0);
+  form.hidden=false;await tick();
+  assert.equal(limited,false);assert.equal(form.querySelectorAll('[data-chatgpt-goal-inline=controls]').length,1);
+  assert.equal(draftReads,0);assert.equal(nativeSends,0);
+ } finally {instance.dispose();}
+}
+
 // A replacement UI owns its marker; disposing the old instance cannot erase it.
 {
  const f=fixture();await tick();

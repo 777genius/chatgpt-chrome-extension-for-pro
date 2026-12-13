@@ -184,7 +184,7 @@
 [data-cggi-compact-composer]{box-sizing:border-box;width:100%!important;max-width:100%!important;padding:0!important;margin:0!important;min-height:0!important}
 [data-cggi-compact-composer] :is([data-cggi-compact-padding],[data-composer-body],[data-composer-surface],[data-composer-layout]){padding:0!important;margin:0!important;min-height:0!important}
 [data-cggi-compact-composer][data-cggi-compact-surface],[data-cggi-compact-composer] [data-cggi-compact-surface]{width:100%!important;max-width:100%!important;padding:4px 8px!important;margin:0!important}
-[data-cggi-compact-composer] :is(#prompt-textarea,[data-composer-markdown][contenteditable="true"]){padding:0!important;margin:0!important}
+[data-cggi-compact-composer] :is(#prompt-textarea,[data-composer-markdown][contenteditable="true"]){padding:0!important;margin:0!important;min-height:20px!important}
 [data-cggi-compact-composer] :is(button[data-testid="send-button"],button#composer-submit-button,button[data-testid="stop-button"],button[data-testid="fruitjuice-stop-button"],button[data-testid="composer-speech-button"],button[data-testid="voice-mode-button"],button:has(use[href$="#codex-icon-voice-regular-20"]),button:has(svg.icon-primary-action path[d^="M4.5 5.75C4.5"])){width:36px!important;height:36px!important;min-width:36px!important;min-height:36px!important}
 .cggi-banner{position:relative;z-index:1;box-sizing:border-box;width:100%;min-width:0;display:flex;align-items:center;gap:8px;padding:5px 12px;border:1px solid rgba(127,127,127,.25);border-radius:18px 18px 0 0;background:#ececec;color:inherit;text-align:left;font:inherit;cursor:pointer}
 html.dark .cggi-banner,[data-theme=dark] .cggi-banner{background:#242424}

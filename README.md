@@ -6,7 +6,7 @@
 <img width="241" height="438" alt="image" src="https://github.com/user-attachments/assets/3c2c5c2a-9373-4ccf-973d-d5c9daa5b9b0" />
 <img width="351" height="429" alt="image" src="https://github.com/user-attachments/assets/2cbb5d54-ed51-4dbd-8a07-73521bf05262" />
 
-Version **1.8.207** · Chrome / Chromium **116+** · No build required
+Version **1.8.208** · Chrome / Chromium **116+** · No build required
 
 ## Features
 
@@ -59,6 +59,8 @@ New Goal instructions request **only `GOAL_COMPLETE`**, without Markdown, quotes
 **Download chat log** in Goal settings saves a local JSON file for that conversation, including its saved Goal state and extension version. The export runs in a background extension page, keeping the chat in view.
 
 Pending confirmation in a saved chat can recover when ChatGPT virtualizes the original message. Recovery requires its exact native message identity and captured request, every later sent clarification, and the uniquely rendered current message. It preserves the objective, settings and deadline without resending the original message. Historical message metadata never confirms an old answer or authorizes a continuation by itself.
+
+If reading Goal takes too long, the switch stays available to check again. That click only rereads the saved state; it cannot replace an unknown Goal. Unrelated tabs cannot keep restarting the loading indicator, while confirmed state changes for this chat can refresh it normally.
 
 **Message queue / Steer is not implemented.** It remains a separate proposal in the [development brief](docs/queue-and-goal.md). See the [Goal protocol and validation gates](docs/goal-protocol.md).
 
