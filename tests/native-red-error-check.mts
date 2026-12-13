@@ -70,6 +70,14 @@ for(const alias of [false,true]) {
  (duplicate as HTMLElement).hidden=true;
  assert.equal(inspect().action,'retry','a retained hidden alias row does not make the current error ambiguous');
  duplicate.remove();
+ const malformed=row.cloneNode(true) as HTMLElement;
+ malformed.querySelector('aside')!.remove();
+ malformed.querySelector('[data-chatgpt-search-unit-key$=":user"]')!.setAttribute('data-chatgpt-search-message-ids','wrong-user');
+ row.before(malformed);
+ assert.equal(inspect().action,'unknown','a malformed visible alias cannot be discarded before checking row uniqueness');
+ malformed.hidden=true;
+ assert.equal(inspect().action,'retry','a malformed hidden copy still cannot shadow the visible owner');
+ malformed.remove();
  const originalItems=entry.turn.items,originalTimes=entry.timestampTurns;
  entry.turn.items=[...originalItems,{type:'user-message',messageId:'later-user',message:'Later sent request',sentAtMs:123000}];
  const later=document.createElement('div');later.setAttribute('data-chatgpt-search-unit-key','native-user:2:user');later.setAttribute('data-chatgpt-search-message-ids','later-user');row.insertBefore(later,alert);

@@ -59,14 +59,16 @@ function inspectChatError(alertIndex = 0, captureHistory = false, recoveryAction
     if(!candidate?.id)return null;
     const first=candidate.turn?.items?.[0],firstId=first?.type==='user-message'?first.messageId:null;
     const scope=document.querySelector('[data-app-shell-active-page="true"]')||document;
-    const rows=Array.from(scope.querySelectorAll('[data-content-search-turn-key],[data-testid^="conversation-turn-"]')).filter(node=>{
-      if(rowKey(node)===candidate.id)return true;
-      if(!firstId||rowKey(node)!==firstId)return false;
-      const unit=node.querySelector('[data-chatgpt-search-unit-key$=":user"]');
-      const ids=new Set((unit?.getAttribute('data-chatgpt-search-message-ids')||'').split(/\s+/).filter(Boolean));
-      return unit?.getAttribute('data-chatgpt-search-unit-key')===firstId+':0:user'&&ids.size===1&&ids.has(firstId);
-    }).filter(visibleNative);
-    return rows.length===1?rows[0]:null;
+    const rows=Array.from(scope.querySelectorAll('[data-content-search-turn-key],[data-testid^="conversation-turn-"]')).filter(node=>
+      visibleNative(node)&&(rowKey(node)===candidate.id||Boolean(firstId)&&rowKey(node)===firstId));
+    // A malformed alias is still a conflicting visible candidate. Validate
+    // native identity only after establishing a unique row key.
+    if(rows.length!==1)return null;
+    const row=rows[0];
+    if(rowKey(row)===candidate.id)return row;
+    const unit=row.querySelector('[data-chatgpt-search-unit-key$=":user"]');
+    const ids=new Set((unit?.getAttribute('data-chatgpt-search-message-ids')||'').split(/\s+/).filter(Boolean));
+    return unit?.getAttribute('data-chatgpt-search-unit-key')===firstId+':0:user'&&ids.size===1&&ids.has(firstId)?row:null;
   }
   function userTime(candidate,index=null) {
     const users=(candidate?.turn?.items||[]).filter(item=>item.type==='user-message');
