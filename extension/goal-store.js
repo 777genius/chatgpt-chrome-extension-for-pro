@@ -1645,7 +1645,11 @@
           .find(item=>item.userId===acceptedUserId&&item.url===target)||null;
         const moved={...old,phase:'moved',reason:'Цель перенесена в '+target,
           operation:null,handoffEarlyCompletion:null,handoffEarlyCompletions:[]};
+        // The accepted successor has its own request identity. Keep the old
+        // fence on the moved source for audit, not on the new conversation.
+        // Deferred acceptance still requires the exact target native proof.
         const next={...old,url:target,phase:old.preHandoffPhase==='paused'?'paused':'waiting',
+          ...(old.queuedResumeFence?{queuedResumeFence:null}:{}),
           reason:'',expectedPromptKey:null,handoffPending:true,handoffAcceptedUserId:acceptedUserId,
           handoffEarlyCompletionDeferred:deferEarlyCompletion===true,
           operation:null,pendingCompletion:null,earlyCompletion:retained,earlyCompletions:[],
