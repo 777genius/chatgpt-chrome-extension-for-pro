@@ -22,7 +22,7 @@ async function fixture() {
   __chatgptNotifierAttemptId:'100000',__chatgptNotifierRequestId:'failed-request',__chatgptNotifierRequestStartedAt:100000,
   retryStateReady:()=>true,runtimeAvailable:()=>true,stopContext:()=>{},renameHandoff:async()=>{},replacingDraft:false,pendingDrafts:new Map(),
   errorScanTimer:null,currentErrors:()=>banner?[alert]:[],errorTextForAlert:()=>alert.textContent!.replace(button.textContent,'').trim(),
-  latestPromptSnapshot:()=>({promptKey:prompt}),recoveryFirstSeen:new Map(),visibleErrors:new Set(),
+  latestPromptSnapshot:()=>({promptKey:prompt}),recoveryFirstSeen:new Map(),visibleErrors:new Set(),retryReadNotices:new Set(),
   retryState:()=>state,watchToken:0,answerWaitSlot:{cancel(){}},RECOVERY_GRACE_MS:3000,RETRY_WINDOW_MS:120000,
   ERROR_SELECTOR:'aside[role="alert"].text-danger',normalize:(s:string)=>s.replace(/\s+/g,' ').trim(),
   consumeDuration:()=>null,audit:async(kind:string,event:V)=>{audits.push({kind,...event});},
@@ -89,4 +89,42 @@ console.log('Late native errors: real MAIN probe + scanner + router + periodic t
  assert.equal(f.delegated[0].recoveryBinding.entryId,'failed-turn');
  for(let i=0;i<3;i++){f.advance();f.tick();await f.flush();}
  assert.equal(f.delegated.length,1,'the timer never authorizes duplicate retries');
+}
+
+
+// Unknown retry-state observation is a notification-only lane. It does not
+// consume duration, cancel an attempt, spend a retry or mark an error routed.
+{
+ const f=await fixture();f.bind();f.reveal();f.ctx.retryStateReady=()=>false;
+ const before=structuredClone(f.state),token=f.ctx.watchToken;
+ let durationReads=0,draftRestores=0,cancels=0;
+ f.ctx.consumeDuration=()=>{durationReads++;return 5;};
+ f.ctx.restoreDraft=async()=>{draftRestores++;};
+ f.ctx.pendingDrafts.set(path,'owner draft');
+ f.ctx.answerWaitSlot={cancel(){cancels++;}};
+ for(let i=0;i<4;i++){f.tick();await f.flush();}
+ assert.equal(f.notices.length,1,'one visible error notice while retry state is unknown');
+ assert.equal(f.notices[0].e.requestId,'failed-request');
+ assert.equal(f.notices[0].e.attemptId,'100000');
+ assert.match(f.notices[0].reason,/не подтверждено/);
+ assert.deepEqual(f.state,before);assert.equal(f.ctx.watchToken,token);
+ assert.equal(durationReads,0);assert.equal(draftRestores,0);assert.equal(cancels,0);
+ assert.equal(f.ctx.visibleErrors.size,0);assert.equal(f.delegated.length,0);assert.equal(f.handoffs.length,0);
+ assert.equal(f.audits.length,0,'notification-only path never journals a retry authorization');
+ f.ctx.pendingDrafts.clear();f.ctx.retryStateReady=()=>true;
+ f.tick();await f.flush();
+ assert.equal(f.delegated.length,1,'successful state read still admits the banner through normal proof');
+ assert.equal(f.state.remainingRetries,1);assert.equal(durationReads,1);assert.equal(cancels,1);
+ for(let i=0;i<4;i++){f.tick();await f.flush();}
+ assert.equal(f.delegated.length,1);
+}
+{
+ const f=await fixture();f.reveal();f.ctx.retryStateReady=()=>false;
+ f.ctx.manuallyStoppedRequest={url,requestId:'failed-request',startedAt:100000};
+ f.tick();await f.flush();assert.equal(f.notices.length,0,'manual Stop suppresses unknown-state error notices too');
+ f.ctx.manuallyStoppedRequest=null;f.tick();await f.flush();assert.equal(f.notices.length,1);
+ const duplicate=f.alert.cloneNode(true) as HTMLElement;f.alert.replaceWith(duplicate);
+ f.ctx.currentErrors=()=>[duplicate];
+ f.tick();await f.flush();assert.equal(f.notices.length,1,'remount cannot repeat the same notification-only witness');
+ assert.equal(f.delegated.length,0);assert.equal(f.handoffs.length,0);
 }

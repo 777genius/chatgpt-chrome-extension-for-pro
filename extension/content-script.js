@@ -30,6 +30,7 @@
   const recoveryFirstSeen = new Map();
   const retryStates = new Map();
   let visibleErrors = new Set();
+  const retryReadNotices = new Set();
   let errorScanTimer = null;
   let errorObserver = null;
   let goalRecoveryTimer=null,goalRecoveryBusy=false,goalRecoveryAgain=false,goalRecoveryPath='',goalRecoveryFirstAt=0;
@@ -110,6 +111,7 @@
     errorObserver = null;
     recoveryFirstSeen.clear();
     visibleErrors.clear();
+    retryReadNotices.clear();
     errorScanTimer = null;
   }
   globalThis.__chatgptNotifierDispose = stopContext;
@@ -1860,10 +1862,10 @@
   }
 
   function checkErrors() {
-    if(!retryStateReady())return;
     errorScanTimer = null;
     if (!runtimeAvailable()) { stopContext(); return; }
-    if (!replacingDraft && pendingDrafts.has(location.pathname)) {
+    const retryReady=retryStateReady();
+    if (retryReady && !replacingDraft && pendingDrafts.has(location.pathname)) {
       void restoreDraft().catch(()=>{});
     }
     const next = new Set();
@@ -1921,6 +1923,22 @@
       const fingerprint = `error|${promptKey}|${errorText}`;
       next.add(fingerprint);
       if (visibleErrors.has(fingerprint)) continue;
+      if(!retryReady) {
+        // Reporting a visible error is not permission to retry it. Keep the
+        // request, duration, watch token and durable retry state untouched.
+        // In particular, do not mark this error as routed: after a successful
+        // state observation the ordinary guarded path must still see it.
+        const requestId=globalThis.__chatgptNotifierRequestId||null,attemptId=globalThis.__chatgptNotifierAttemptId||'';
+        const key=JSON.stringify([location.pathname,requestId,attemptId,fingerprint]);
+        if(!retryReadNotices.has(key)) {
+          retryReadNotices.add(key);
+          if(retryReadNotices.size>64)retryReadNotices.delete(retryReadNotices.values().next().value);
+          notifyError({durationMs:null,sessionTitle:document.title,response:errorText,sourceUrl:location.href,
+            recovery:Boolean(alert.querySelector('.text-chatgpt-recovery')),fingerprint,requestId,attemptId},
+            'Состояние автоповтора не подтверждено; автоматическая отправка пока не разрешена');
+        }
+        continue;
+      }
       // Cancel a pending success notification for this failed attempt.
       const deferred=retryState().goalPreparationRetry;
       const sameUnadmitted=deferred&&!deferred.ready&&watchToken===deferred.watchToken&&Date.now()<deferred.deadlineAt&&
@@ -1945,7 +1963,7 @@
         fingerprint
       }, promptKey, alert);
     }
-    visibleErrors = next;
+    if(retryReady)visibleErrors = next;
   }
 
   function scheduleErrorCheck(delay = ANSWER_CHECK_THROTTLE_MS) {
