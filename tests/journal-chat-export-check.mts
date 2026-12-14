@@ -3,6 +3,25 @@ import {readFileSync} from 'node:fs';
 import {createContext,runInContext} from 'node:vm';
 import {parseHTML} from 'linkedom';
 const id='11111111-1111-1111-1111-111111111111',other='22222222-2222-2222-2222-222222222222';
+// A raw ROOT row may be positively foreign. Diagnostics must use the same
+// classifier without exporting its foreign identities or authorizing writes.
+{
+ const url='https://chatgpt.com/c/'+id,meta={sequence:3,startedAt:1,tabs:{7:{url}}},data:Record<string,any>={
+  'chatgpt-journal:meta':meta,['chatgpt-goal:'+url]:{id:'own-goal',url,expectedPromptKey:'/c/'+id+'|u',manualStart:{userId:'u'}},
+  'chatgpt-completion-checkpoint:7':{schema:1,state:'complete',url,requestId:'r',startedAt:10,requestSequence:1,promptKey:'/c/'+id+'|u'},
+  'chatgpt-request-receipts':[],
+  'chatgpt-journal:event:000000000001':{sequence:1,kind:'request.started',tabId:7,requestId:'r',eventAt:10,sourceUrl:url},
+  'chatgpt-journal:event:000000000002':{sequence:2,kind:'request.started',tabId:8,requestId:'foreign-secret',eventAt:11,sourceUrl:'https://chatgpt.com/',observedTabUrl:'https://chatgpt.com/'},
+  'chatgpt-journal:event:000000000003':{sequence:3,kind:'watcher.started',tabId:8,previousWriteError:'foreign private error',sourceUrl:'https://chatgpt.com/c/'+other}};
+ let classifications=0,writes=0;
+ const storage={get:async(keys:string|string[])=>Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(key=>[key,data[key]])),set:async()=>{writes++;}};
+ const c=createContext({URL,URLSearchParams,Date,setTimeout,clearTimeout,ChatGPTGoalRecoveryJournal:{foreignSuffixEvents:async(input:any)=>{classifications++;assert.equal(input.goalId,'own-goal');assert.equal(input.fence.userId,'u');return {requestSequences:[2],writeErrorSequences:[3]};}}});
+ runInContext(readFileSync('extension/journal-reader.js','utf8'),c);
+ const result=await c.ChatGPTJournalReader.chatState(storage,{meta},id,{waitSuffix:true});
+ assert.equal(classifications,1);assert.deepEqual(JSON.parse(JSON.stringify(result.proofMetadata.tabs[0].waitSuffix.classification)),
+  {status:'observed',resolvedForeignRequests:1,unresolvedUnknownRequests:0,resolvedForeignWriteErrors:1,unresolvedWriteErrors:0,firstUnresolvedRequestSequence:null,firstUnresolvedWriteErrorSequence:null});
+ assert.equal(writes,0);const exported=JSON.stringify(result.proofMetadata);for(const secret of ['foreign-secret','foreign private error',other])assert.ok(!exported.includes(secret));
+}
 async function fixture(search:string,automatic=false,withProof:boolean|'bindings'=false) {
  const {document,window}=parseHTML(readFileSync('extension/journal.html','utf8'));
  const rows=[{sourceUrl:'https://chatgpt.com/c/'+other,text:'other private payload'},

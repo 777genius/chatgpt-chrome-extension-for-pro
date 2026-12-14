@@ -57,6 +57,13 @@ function journalVersionMetadata() {
 const journalIngressByTab = new Map(), journalIngressByChat = new Map(), journalIngressRoutes = new Map();
 const JOURNAL_INGRESS_MAX_ROUTES = 2048;
 let journalUnknownIngress = 0, journalIngressSerial = 0;
+function requestWireUrl(url,userId) {
+  return typeof url==='string'&&/^https:\/\/chatgpt\.com\/c\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(url)&&
+    typeof userId==='string'&&/^[a-z0-9-]{16,64}$/i.test(userId)?url:null;
+}
+function requestWireSource(event) {
+  return event?.kind==='request.started'&&event.wireSourceProof==='captured-conversation-id'?requestWireUrl(event.wireSourceUrl,event.wireUserId):null;
+}
 function compactJournalIngress() {
   // Old snapshots must fail closed after compaction; new snapshots start from
   // a clean bounded index and only need to observe ingress after their barrier.
@@ -67,10 +74,10 @@ function compactJournalIngress() {
 }
 function recordJournalIngress(event,tab) {
   const tabId=tab?.id??event?.tabId,source=retryDraftUrl(event?.sourceUrl||event?.url||''),
-    observed=retryDraftUrl(tab?.url||''),chat=source||observed;
+    observed=retryDraftUrl(tab?.url||''),wire=requestWireSource(event),chat=source||observed||wire;
   // A network request can name chat B while the durable tab snapshot still
   // observes chat A. Retain both identities until protected writes finish.
-  const route=JSON.stringify([Number.isInteger(tabId)?tabId:null,source,observed]);
+  const route=JSON.stringify([Number.isInteger(tabId)?tabId:null,source,observed,...(wire?[wire]:[])]);
   if(!journalIngressRoutes.has(route)&&journalIngressRoutes.size>=JOURNAL_INGRESS_MAX_ROUTES)
     compactJournalIngress();
   journalIngressRoutes.set(route,++journalIngressSerial);
@@ -89,10 +96,10 @@ function journalIngressChanged(snapshot,tabId,url,knownTabs) {
   if(!url||snapshot.serial===journalIngressSerial)return false;
   for(const [route,lastIngress] of journalIngressRoutes) {
     if(lastIngress<=snapshot.serial)continue;
-    const [owner,source,observed]=JSON.parse(route),saved=retryDraftUrl(knownTabs?.[owner]?.url||'');
+    const [owner,source,observed,wire]=JSON.parse(route),saved=retryDraftUrl(knownTabs?.[owner]?.url||'');
     // Match the persisted request rule: either route identifying this chat
     // conflicts, while an unknown route conflicts only if no route is known.
-    if(owner===tabId||source===url||observed===url||saved===url||!source&&!observed&&!saved)return true;
+    if(owner===tabId||source===url||observed===url||wire===url||saved===url||!source&&!observed&&!wire&&!saved)return true;
   }
   return false;
 }
@@ -455,7 +462,7 @@ function recordCanonicalRequestSource({tabId,url,expectedCheckpoint,nextCheckpoi
   const refuse=()=>Object.assign(Error('Canonical request source is not proven'),{journalPolicy:true,code:'REQUEST_SOURCE_UNPROVEN'});
   const expected=JSON.parse(JSON.stringify(expectedCheckpoint||null)),next=JSON.parse(JSON.stringify(nextCheckpoint||null));
   const currentProof=()=>{try{return journalFailure===''&&typeof proofStillCurrent==='function'&&proofStillCurrent()===true;}catch{return false;}};
-  if(!Number.isSafeInteger(tabId)||tabId<0||retryDraftUrl(url)!==url||!expected||!next||expected.schema!==1||expected.state!=='active'||
+  if(!Number.isSafeInteger(tabId)||tabId<0||retryDraftUrl(url)!==url||!expected||!next||expected.schema!==1||!['active','complete'].includes(expected.state)||
       expected.url!==url||expected.requestSourceUrl!=='https://chatgpt.com/'||typeof expected.requestId!=='string'||!expected.requestId||
       !Number.isSafeInteger(expected.requestSequence)||expected.requestSequence<1||!Number.isFinite(expected.startedAt)||expected.startedAt<=0||
       typeof submittedUserId!=='string'||!/^[a-z0-9-]{16,64}$/i.test(submittedUserId)||expected.submittedUserId!==submittedUserId||next.nativeUserId!==submittedUserId||
@@ -474,7 +481,8 @@ function recordCanonicalRequestSource({tabId,url,expectedCheckpoint,nextCheckpoi
     if(!live()||!Number.isSafeInteger(meta?.sequence)||meta.sequence<expected.requestSequence||meta.sequence>=Number.MAX_SAFE_INTEGER||
         saved[GOAL_CAS_RECEIPT]!=null||saved[RETRY_CAS_RECEIPT]!=null||request?.schema!==1||request.sequence!==expected.requestSequence||
         request.kind!=='request.started'||request.tabId!==tabId||request.requestId!==expected.requestId||request.eventAt!==expected.startedAt||
-        request.sourceUrl!=='https://chatgpt.com/'||retryDraftUrl(request.observedTabUrl)&&retryDraftUrl(request.observedTabUrl)!==url)
+        request.sourceUrl!=='https://chatgpt.com/'||requestWireSource(request)&&(requestWireSource(request)!==url||request.wireUserId!==submittedUserId)||
+        retryDraftUrl(request.observedTabUrl)&&retryDraftUrl(request.observedTabUrl)!==url)
       throw refuse();
     const event={kind:'request.source_bound',tabId,operationId:request.operationId||null,requestSequence:expected.requestSequence,
       requestId:expected.requestId,startedAt:expected.startedAt,userId:submittedUserId,promptKey:expected.promptKey,sourceUrl:url,
@@ -578,6 +586,7 @@ function appendJournal(event, tab = {}, options = {}) {
           if(!entry||entry.sequence!==number||number>fence.requestSequence&&entry.previousWriteError&&!foreign.writeErrorSequences.has(number))return false;
           if(number===fence.requestSequence) {
             const source=retryDraftUrl(entry.sourceUrl),observed=retryDraftUrl(entry.observedTabUrl);
+            if(requestWireSource(entry)&&(requestWireSource(entry)!==canonical||entry.wireUserId!==fence.userId))return false;
             let boundSource=source===canonical||!source&&(!entry.sourceUrl||entry.sourceUrl==='https://chatgpt.com/')&&observed===canonical;
             if(!boundSource&&entry.sourceUrl==='https://chatgpt.com/') {
               const goal=goalCAS?.expected||(await chrome.storage.local.get('chatgpt-goal:'+url))['chatgpt-goal:'+url],proof=goal?.restoredOriginal;
@@ -596,7 +605,7 @@ function appendJournal(event, tab = {}, options = {}) {
                 entry.requestId!==fence.requestId||entry.eventAt!==fence.startedAt)return false;
           } else if(entry.kind==='request.started') {
             const source=retryDraftUrl(entry.sourceUrl),observed=retryDraftUrl(entry.observedTabUrl);
-            if((entry.tabId===anchorTabId||source===canonical||observed===canonical||!source&&!observed)&&!foreign.requestSequences.has(number))return false;
+            if((entry.tabId===anchorTabId||source===canonical||observed===canonical||requestWireSource(entry)===canonical||!source&&!observed)&&!foreign.requestSequences.has(number))return false;
           }
           if(rootProof&&number===rootProof.allocationSequence) {
             if(entry.kind!=='tab.updated'||entry.tabId!==anchorTabId||entry.operationId||retryDraftUrl(entry.changes?.url)!==url)return false;
@@ -1229,11 +1238,13 @@ async function readRetryState(url) {
   return read;
 }
 function journalInBackground(event, tab) { void appendJournal(event, tab).catch(() => {}); }
-function journalRequest(kind, details) {
-  // Queue immediately, preserving request order; documentUrl is the URL at send time.
-  const requestId=details.requestId,eventAt=details.timeStamp;
+function journalRequest(kind, details, capturedWire=null) {
+  // Wire evidence is additive. Keep the original document/send-page semantics
+  // used by ROOT consent and handoff acknowledgement unchanged.
+  const wire=kind==='request.started'&&capturedWire?requestWireUrl(capturedWire.url,capturedWire.userId):null;
+  const requestId=details.requestId,eventAt=details.timeStamp,documentUrl=details.documentUrl||details.initiator||'';
   const write=appendJournal({kind, tabId:details.tabId, requestId, attemptId:String(eventAt),
-    eventAt, sourceUrl:details.documentUrl || details.initiator || '',
+    eventAt, sourceUrl:documentUrl,...(wire?{wireSourceUrl:wire,wireUserId:capturedWire.userId,wireSourceProof:'captured-conversation-id'}:{}),
     statusCode:details.statusCode, error:details.error});
   return kind==='request.started'?write.then(result=>({...result,kind,tabId:details.tabId,requestId,eventAt})):write;
 }

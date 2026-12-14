@@ -27,3 +27,61 @@ const bytes=new TextEncoder().encode(JSON.stringify(body)),cut=Math.floor(bytes.
 assert.deepEqual(JSON.parse(JSON.stringify(identity({requestBody:{raw:[{bytes:bytes.slice(0,cut).buffer},{bytes:bytes.slice(cut).buffer}]}}))),idOnly);
 assert.equal(read(details({...body,messages:[{...body.messages[0],content:{content_type:'multimodal_text',parts:['not consent']}}]})),null);
 console.log('Request identity: bounded unique next-user ID only; text/file consent readers remain unchanged.');
+
+const wireId='ABCDEF01-2345-6789-ABCD-EF0123456789',wireUrl='https://chatgpt.com/c/'+wireId.toLowerCase();
+assert.deepEqual(JSON.parse(JSON.stringify(identity(details({...body,conversation_id:wireId})))),{...idOnly,conversationId:wireId.toLowerCase()});
+assert.deepEqual(JSON.parse(JSON.stringify(read(details({...body,conversation_id:wireId})))),{userId:body.messages[0].id,userText:'Exact original goal'},'wire identity never expands Goal consent output');
+for(const conversation_id of [null,undefined,'local-chatgpt:alias','abcdef01','https://chatgpt.com/c/'+wireId,wireId+'-extra',2,{},wireId.replace('A','Z')])
+ assert.deepEqual(JSON.parse(JSON.stringify(identity(details({...body,conversation_id})))),idOnly,'invalid wire conversation cannot create a canonical URL');
+
+const worker=readFileSync('extension/service-worker.js','utf8');
+const beforeSource=worker.slice(worker.indexOf('chrome.webRequest.onBeforeRequest.addListener'),worker.indexOf('chrome.webRequest.onCompleted.addListener'));
+async function wireStart(conversation_id:unknown,documentUrl='https://chatgpt.com/',withGoal=false) {
+ const data:Record<string,any>={},receipts=new Map<number,any>();let listener:(d:any)=>void,captured:any;
+ const c=createContext({URL,TextDecoder,Uint8Array,CHATGPT_REQUEST_FILTER:{urls:[]},isAnswerStreamRequest:()=>true,
+  statusReceipt:()=>({epoch:'wire-fixture',order:1}),manualRequestReceiptsByTab:receipts,rememberRequestReceipt:async()=>{},
+  goalRequestObservations:new Map(),stageObservedGoalFollowup:async()=>{},observeSubmittedGoalRequest:async()=>{},markChatLoading:async()=>({}),broadcastChatStatus:async()=>{},signalConversationRequestEvent:async()=>{},
+  journalRequest:async(kind:string,d:any,wire?:{url:string;userId:string})=>{captured={kind,wire,documentUrl:d.documentUrl};return {sequence:1,sourceUrl:d.documentUrl};},
+  chrome:{storage:{local:{get:async(k:string)=>structuredClone({[k]:data[k]}),set:async(v:any)=>Object.assign(data,structuredClone(v))}},
+   tabs:{get:async()=>({id:7,url:wireUrl}),sendMessage:async()=>{throw Error('No dispatch authorized in wire capture fixture');}},scripting:{executeScript:async()=>[{result:true}]},webRequest:{onBeforeRequest:{addListener:(fn:typeof listener)=>{listener=fn;}}}}});
+ for(const name of ['handoff-title','completion-checkpoint','goal-request-proof'])runInContext(readFileSync('extension/'+name+'.js','utf8'),c);
+ if(withGoal) {
+  for(const name of ['goal-policy','goal-store'])runInContext(readFileSync('extension/'+name+'.js','utf8'),c);
+  runInContext("const goalController=ChatGPTGoalStore.create({storage:chrome.storage.local,tabs:chrome.tabs,appendJournal:async()=>({ok:true}),now:()=>1002,uuid:()=> 'wire-goal-arm'});",c);
+  await runInContext("goalController.composerArm({tabId:7,url:'https://chatgpt.com/'})",c);
+  c.goalIntent={tabId:7,url:'https://chatgpt.com/',armId:'wire-goal-arm',eventAt:1002,text:body.messages[0].content.parts[0],baselineKey:''};
+  await runInContext('goalController.composerIntent(goalIntent)',c);
+  runInContext(worker.slice(worker.indexOf('function observeSubmittedGoalRequest('),worker.indexOf('// Submitted-body evidence survives')),c);
+ }
+ runInContext(beforeSource,c);
+ c.intent={url:documentUrl,at:999,baselineKey:documentUrl==='https://chatgpt.com/'?'':new URL(documentUrl).pathname+'|old'};
+ await runInContext('completionCheckpointIntent(7,intent)',c);
+ const input={...details({...body,conversation_id}),tabId:7,requestId:'wire-request',timeStamp:withGoal?1003:1000,documentUrl};
+ const original=Array.from(new Uint8Array(input.requestBody.raw[0].bytes));listener!(input);await new Promise<void>(resolve=>setImmediate(resolve));
+ assert.deepEqual(Array.from(new Uint8Array(input.requestBody.raw[0].bytes)),original,'capturing source never mutates the request');
+ return {cp:await runInContext('completionCheckpointRead(7)',c),receipt:receipts.get(7),captured,c};
+}
+for(const documentUrl of ['https://chatgpt.com/','https://chatgpt.com/c/different-observed']) {
+ const f=await wireStart(wireId,documentUrl);assert.equal(f.cp.url,documentUrl);assert.equal(f.cp.requestSourceUrl,documentUrl);
+ assert.equal(f.receipt.url,documentUrl==='https://chatgpt.com/'?'':documentUrl);
+ assert.deepEqual(JSON.parse(JSON.stringify(f.captured.wire)),{url:wireUrl,userId:idOnly.userId});assert.equal(f.captured.documentUrl,documentUrl);
+ assert.equal(f.cp.submittedUserId,idOnly.userId);
+ assert.equal(f.cp.baselineKey,documentUrl==='https://chatgpt.com/'?'':new URL(documentUrl).pathname+'|old','wire evidence preserves original trusted send-page intent');
+}
+for(const value of [null,undefined,'local-chatgpt:alias','invalid']) {
+ const f=await wireStart(value);assert.equal(f.cp.url,'https://chatgpt.com/');assert.equal(f.captured.wire,undefined);
+}
+console.log('Captured wire evidence: exact UUID/user metadata only; receipt/checkpoint/Goal intent keep original document route and request bytes.');
+
+{
+ const f=await wireStart(wireId,'https://chatgpt.com/',true);
+ const pending=await runInContext('goalController.composerGet({tabId:7})',f.c);
+ assert.equal(pending.phase,'intent');assert.equal(pending.url,'https://chatgpt.com/');
+ assert.equal(pending.request.url,'https://chatgpt.com/','actual request observer retains ROOT consent despite additive wire destination');
+ f.c.binding={tabId:7,armId:pending.id,url:wireUrl,requestId:'wire-request',startedAt:1003,promptKey:new URL(wireUrl).pathname+'|native-user',
+  userId:idOnly.userId,userText:body.messages[0].content.parts[0],userSentAtMs:1004,firstTurn:true,nativeVerified:true};
+ assert.equal((await runInContext('goalController.composerBind(binding)',f.c)).ok,true);
+ assert.equal((await runInContext('goalController.get(binding.url)',f.c)).phase,'waiting');
+ assert.equal(f.cp.baselineKey,'','quick-final ROOT checkpoint retains its trusted empty baseline');
+}
+console.log('Additive wire evidence preserves actual ROOT Goal intent/request/native binding and quick-final empty baseline.');

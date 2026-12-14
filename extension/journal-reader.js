@@ -90,7 +90,7 @@ globalThis.ChatGPTJournalReader = (() => {
         const category=source=>canonical(source)===url?'same':canonical(source)?'foreign':source===undefined||source===null||source===''?'missing':(()=>{try{return new URL(source).origin==='https://chatgpt.com'&&new URL(source).pathname==='/'?'root':'noncanonical';}catch{return 'noncanonical';}})();
         const check=()=>{if(Date.now()>=suffixDeadline)throw {code:'WAIT_SUFFIX_TIMEOUT'};};
         const boundedStorage={get:async keys=>{check();const values=await storage.get(keys);check();return values;}};
-        const unknownRoots=[];
+        const unknownRoots=[],unknownSequences=[],writeErrorSequences=[];
         const descriptor=(row,sequence,kind)=>({sequence,kind,ownerCategory:Number.isSafeInteger(row?.tabId)&&row.tabId>=0?(row.tabId===tabId?'same':'other'):'invalid',sourceCategory:category(row?.sourceUrl),observedCategory:category(row?.observedTabUrl),recordedCurrentRouteCategory:category(suffixMeta?.tabs?.[row?.tabId]?.url)});
         const conflict=(row,sequence,kind)=>{out.firstConflict||=descriptor(row,sequence,kind);};
         try {
@@ -102,6 +102,7 @@ globalThis.ChatGPTJournalReader = (() => {
               if(!row||row.sequence!==sequence){out.counts.corrupt++;conflict(null,sequence,'corrupt');continue;}
               const source=canonical(row.sourceUrl),observed=canonical(row.observedTabUrl),kind=['request.started','goal.send_intent','send.authorized','send.dispatched'].includes(row.kind)?row.kind:'other';
               if(row.previousWriteError){
+                writeErrorSequences.push(sequence);
                 out.counts.writeError++;conflict(row,sequence,kind);
                 if(!out.firstWriteError)out.firstWriteError={...descriptor(row,sequence,kind),
                   previousWriteErrorCategory:/\bNoSW\b|no service worker/i.test(String(row.previousWriteError))?'NoSW':/\bIO\b|I\/O|leveldb|ENOSPC|disk is full/i.test(String(row.previousWriteError))?'IO':'other',
@@ -120,12 +121,33 @@ globalThis.ChatGPTJournalReader = (() => {
               } else if(row.kind==='request.started') {
                 const sameTab=row.tabId===tabId,sameChat=source===url||observed===url,unknown=!source&&!observed;
                 if(unknown&&(category(row.sourceUrl)==='root'||category(row.observedTabUrl)==='root'))unknownRoots.push({owner:row.tabId,requestId:row.requestId,eventAt:row.eventAt,sequence,bindings:new Set()});
-                if(sameTab)out.counts.sameTabRequests++;if(sameChat)out.counts.sameChatRequests++;if(unknown)out.counts.unknownSourceRequests++;
+                if(sameTab)out.counts.sameTabRequests++;if(sameChat)out.counts.sameChatRequests++;if(unknown){out.counts.unknownSourceRequests++;unknownSequences.push(sequence);}
                 if(sameTab||sameChat||unknown)conflict(row,sequence,kind);
               }
             }
           }
           for(const request of unknownRoots){const bindings=[...request.bindings];if(bindings.length>1)out.unknownRootManualBindings.conflicting++;else if(!bindings.length)out.unknownRootManualBindings.unresolved++;else if(JSON.parse(bindings[0])[0]===url)out.unknownRootManualBindings.currentResolved++;else out.unknownRootManualBindings.foreignResolved++;}
+          // Raw ROOT/error counts are not authorization failures by themselves:
+          // the production reader may have exact immutable foreign evidence.
+          // Export only aggregate classifications and sequence numbers.
+          out.classification={status:'unavailable'};
+          const binding=goal?.manualSupplementBinding?.promptKey===checkpoint.promptKey?goal.manualSupplementBinding:goal?.manualStart;
+          const fence=goal?.queuedResumeFence||{requestId:checkpoint.requestId,startedAt:checkpoint.startedAt,requestSequence:firstSequence,userId:binding?.userId};
+          if(!out.counts.missing&&!out.counts.corrupt&&goal?.expectedPromptKey===checkpoint.promptKey&&
+              fence.requestId===checkpoint.requestId&&fence.startedAt===checkpoint.startedAt&&fence.requestSequence===firstSequence&&
+              typeof fence.userId==='string'&&typeof globalThis.ChatGPTGoalRecoveryJournal?.foreignSuffixEvents==='function') {
+            let timer;
+            try {
+              const classified=await Promise.race([globalThis.ChatGPTGoalRecoveryJournal.foreignSuffixEvents({storage:boundedStorage,url,tabId,fence,meta:suffixMeta,goalId:goal.id,operationId:goal.operation?.id}),
+                new Promise((_,reject)=>{timer=setTimeout(()=>reject({code:'WAIT_SUFFIX_TIMEOUT'}),Math.max(0,suffixDeadline-Date.now()));})]);
+              const requests=new Set(classified.requestSequences),errors=new Set(classified.writeErrorSequences);
+              const unresolvedRequests=unknownSequences.filter(sequence=>!requests.has(sequence)),unresolvedErrors=writeErrorSequences.filter(sequence=>!errors.has(sequence));
+              out.classification={status:'observed',resolvedForeignRequests:unknownSequences.length-unresolvedRequests.length,
+                unresolvedUnknownRequests:unresolvedRequests.length,resolvedForeignWriteErrors:writeErrorSequences.length-unresolvedErrors.length,
+                unresolvedWriteErrors:unresolvedErrors.length,firstUnresolvedRequestSequence:unresolvedRequests[0]??null,firstUnresolvedWriteErrorSequence:unresolvedErrors[0]??null};
+            }catch(error){out.classification={status:'unavailable',code:error?.code==='WAIT_SUFFIX_TIMEOUT'?error.code:'WAIT_SUFFIX_CLASSIFICATION_UNAVAILABLE'};}
+            finally{clearTimeout(timer);}
+          }
           return {...out,status:'observed',code:out.firstConflict?'WAIT_SUFFIX_CONFLICT':'WAIT_SUFFIX_CLEAR'};
         }catch(error){return {...out,status:'unavailable',code:error?.code==='WAIT_SUFFIX_TIMEOUT'?error.code:'WAIT_SUFFIX_READ_UNAVAILABLE'};}
       };

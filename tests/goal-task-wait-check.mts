@@ -203,6 +203,19 @@ for(const conflict of ['', 'missing-proof','current-route','wrong-user-time','le
  const result=await other.complete();assert.equal(result.ok,!conflict,conflict||'foreign proven suffix');
  assert.equal(Boolean(other.data[key].taskWait),!conflict);assert.equal(other.sent.length,0);
 }
+// Captured wire routing is additive: other-tab ROOT send pages stay ROOT,
+// while exact foreign conversation IDs do not strand this wait.
+for(const invalid of [false,true]) {
+ const wire=fixture();await wire.setup();wire.data['chatgpt-journal:meta'].tabs[99]={id:99,url:'https://chatgpt.com/'};
+ await wire.call("journalRequest('request.started',details,captured)",{details:{tabId:99,requestId:'wire-foreign',timeStamp:1000000,documentUrl:'https://chatgpt.com/'},
+  captured:{url:'https://chatgpt.com/c/11111111-1111-1111-1111-111111111111',userId:invalid?'short':'wire-foreign-user-0001'}});
+ const result=await wire.complete();assert.equal(result.ok,!invalid);assert.equal(Boolean(wire.data[key].taskWait),!invalid);assert.equal(wire.sent.length,0);
+}
+{
+ const wire=fixture();await wire.setup();const sequence=wire.checkpoint().requestSequence;
+ Object.assign(wire.data['chatgpt-journal:event:'+String(sequence).padStart(12,'0')],{wireSourceProof:'captured-conversation-id',wireSourceUrl:'https://chatgpt.com/c/11111111-1111-1111-1111-111111111111',wireUserId:'wire-foreign-user-0001'});
+ assert.equal((await wire.complete()).pendingWait,true,'a conflicting wire destination cannot validate the current anchor');assert.equal(wire.sent.length,0);
+}
 const hanging=fixture();await hanging.setup();await hanging.complete();hanging.hung(true);hanging.clock(hanging.data[key].taskWait.dueAt);await hanging.call('pumpTaskWaits()');const hangingOp=hanging.data[key].operation;
 assert.equal((await hanging.call('goalController.check(input)',{input:{url,tabId:7,id:hanging.data[key].id,operationId:hangingOp.id}})).ok,true);assert.equal(hanging.data[key].operation.status,'reserved');assert.ok(hanging.alarms.length>0);
 hanging.hung(false);await hanging.call('pumpTaskWaits()');assert.equal(hanging.data[key].operation.id,hangingOp.id);assert.equal(hanging.sent.length,1);

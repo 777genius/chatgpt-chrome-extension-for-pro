@@ -47,5 +47,11 @@ globalThis.ChatGPTGoalRequestProof=(()=>{
   // it must never expand the manual Goal-consent parser's original limit.
   return Object.freeze({read:details=>read(details,10000),readHandoff:details=>read(details,48000,true),
     // Identity metadata is not text/file consent and cannot authorize a Goal.
-    readUserIdentity:details=>{const user=userFrom(decode(details));return user&&typeof user.id==='string'?{userId:user.id}:null;}});
+    readUserIdentity:details=>{
+      const body=decode(details),user=userFrom(body);
+      if(!user||typeof user.id!=='string')return null;
+      const conversationId=typeof body.conversation_id==='string'&&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(body.conversation_id)?body.conversation_id.toLowerCase():null;
+      return {userId:user.id,...(conversationId?{conversationId}:{})};
+    }});
 })();

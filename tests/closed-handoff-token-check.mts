@@ -170,19 +170,23 @@ for(const kind of ['legacy','root','missing-observed','missing-goal','overflow',
  assert.equal(row.previousWriteContexts.length,1);assert.equal(row.previousWriteContexts[0].unknown,true,kind+' cannot acquire scope from the carrier');
 }
 
-async function sourceFixture() {
+async function sourceFixture(state='active') {
  const f=await fixture(),tabId=32,uid='captured-native-user-0001',url='https://chatgpt.com/c/canonical-source';
  const request=await f.append('request.started',{sourceUrl:'https://chatgpt.com/',operationId:null,requestId:'source-request',eventAt:90000},{id:tabId,url:'https://chatgpt.com/'});
  const key='chatgpt-completion-checkpoint:'+tabId;
- const cp={schema:1,state:'active',url,requestSourceUrl:'https://chatgpt.com/',submittedUserId:uid,requestId:'source-request',startedAt:90000,
+ const cp={schema:1,state,url,requestSourceUrl:'https://chatgpt.com/',submittedUserId:uid,requestId:'source-request',startedAt:90000,
   requestSequence:request.sequence,baselineKey:'',promptKey:'/c/canonical-source|'+uid,httpCompleted:false};
  f.data[key]=cp;f.context().chrome.tabs.get=async()=>({id:tabId,url});
  const input={tabId,url,expectedCheckpoint:structuredClone(cp),nextCheckpoint:{...cp,nativeUserId:uid,nativeUserSentAtMs:90003},submittedUserId:uid,proofStillCurrent:()=>true};
  return {...f,key,input,stamp:()=>f.context().recordCanonicalRequestSource(input)};
 }
-{
- const f=await sourceFixture(),before=structuredClone(f.data),result=await f.stamp(),event=f.rows().find(row=>row.kind==='request.source_bound')!;
+for(const [state,bound] of [['active',false],['complete',false],['complete',true]] as const) {
+ const f=await sourceFixture(state);
+ if(bound)Object.assign(f.data[f.key],{nativeUserId:f.input.submittedUserId,nativeUserSentAtMs:90003});
+ if(bound)Object.assign(f.input.expectedCheckpoint,{nativeUserId:f.input.submittedUserId,nativeUserSentAtMs:90003});
+ const before=structuredClone(f.data),result=await f.stamp(),event=f.rows().find(row=>row.kind==='request.source_bound')!;
  assert.equal(result.ok,true);assert.equal(f.data[f.key].sourceBindingSequence,result.sequence);assert.equal(event.userId,f.input.submittedUserId);
+ assert.equal(f.data[f.key].state,state,'metadata adoption never reopens a completed checkpoint');
  assert.equal(event.requestSequence,f.input.expectedCheckpoint.requestSequence);assert.equal(event.sourceUrl,f.input.url);assert.equal(event.operationId,null);
  assert.equal(event.proof,'captured-native-user');assert.equal(event.nativeUserSentAtMs,90003);
  const writes=f.writes.length;await f.stamp();assert.equal(f.writes.length,writes,'exact CP/event replay does not append another source binding');
@@ -190,8 +194,9 @@ async function sourceFixture() {
  assert.deepEqual(f.data[metaKey].active,before[metaKey].active,'typed source observation grants or consumes no send');
  await assert.rejects(()=>f.append('request.source_bound'));
 }
-for(const kind of ['uid','time','request','cp','mutation','route','proof','ingress','provisional']) {
- const f=await sourceFixture();
+for(const kind of ['uid','time','request','cp','mutation','route','proof','ingress','provisional','failed-state',
+ 'complete-missing-capture','complete-missing-source','complete-replaced','complete-native-conflict','complete-ingress','complete-reopen']) {
+ const f=await sourceFixture(kind.startsWith('complete')?'complete':kind==='failed-state'?'failed':'active');
  if(kind==='uid')f.input.submittedUserId='different-native-user';
  if(kind==='time')f.input.nextCheckpoint.nativeUserSentAtMs+=10001;
  if(kind==='request')f.data[prefix+String(f.input.expectedCheckpoint.requestSequence).padStart(12,'0')].requestId='different-request';
@@ -201,11 +206,22 @@ for(const kind of ['uid','time','request','cp','mutation','route','proof','ingre
  if(kind==='proof')f.input.proofStillCurrent=()=>false;
  if(kind==='ingress')f.onRead((_keys,count)=>{if(count===2)f.context().recordJournalIngress({kind:'request.started'},{id:32,url:'https://chatgpt.com/'});});
  if(kind==='provisional')f.data['chatgpt-goal-cas:provisional']=false;
+ if(kind==='complete-missing-capture'||kind==='complete-missing-source')for(const value of [f.data[f.key],f.input.expectedCheckpoint,f.input.nextCheckpoint] as Value[])
+  delete value[kind==='complete-missing-capture'?'submittedUserId':'requestSourceUrl'];
+ if(kind==='complete-replaced')Object.assign(f.data[f.key],{state:'active',requestId:'newer-captured-request'});
+ if(kind==='complete-reopen')f.input.nextCheckpoint.state='active';
+ if(kind==='complete-native-conflict')for(const value of [f.data[f.key],f.input.expectedCheckpoint] as Value[])value.nativeUserId='different-existing-native-user';
+ if(kind==='complete-ingress')f.onRead((_keys,count)=>{if(count===2)f.context().recordJournalIngress({kind:'request.started'},{id:32,url:'https://chatgpt.com/'});});
  const before=structuredClone(f.data);await assert.rejects(()=>f.stamp(),kind+' cannot create a typed native source binding');
  assert.deepEqual(f.data,before);assert.equal(f.rows().some(row=>row.kind==='request.source_bound'),false);
 }
 {
- const f=await sourceFixture();f.onWrite(values=>{Object.assign(f.data,structuredClone(values));throw Error('Synthetic source-binding ACK lost');});
+ const f=await sourceFixture('complete');f.onRead((_keys,count)=>{if(count===1)f.data[f.key].state='failed';});
+ await assert.rejects(()=>f.stamp());assert.equal(f.data[f.key].state,'failed');
+ assert.equal(f.data[f.key].sourceBindingSequence,undefined,'a newer terminal state cannot be overwritten during a metadata read');
+}
+for(const state of ['active','complete']) {
+ const f=await sourceFixture(state);f.onWrite(values=>{Object.assign(f.data,structuredClone(values));throw Error('Synthetic source-binding ACK lost');});
  await assert.rejects(()=>f.stamp());f.onWrite(null);f.boot();await f.stamp();
  assert.equal(f.rows().filter(row=>row.kind==='request.source_bound').length,1,'atomic CP flag identifies a committed write after restart/ACK loss');
 }
@@ -254,3 +270,51 @@ for(const lane of ['goal','typed','missing-binding'])for(const error of ['none',
  else {await assert.rejects(commit);assert.equal(f.data['chatgpt-goal:'+url].phase,'waiting');}
 }
 console.log('Scoped future errors and native ROOT source binding: actual producers, atomic checkpoint/Goal CAS, strict legacy/current/unknown and race refusals passed.');
+
+const wireA='https://chatgpt.com/c/10000000-0000-4000-8000-000000000031',wireB='https://chatgpt.com/c/10000000-0000-4000-8000-000000000032';
+const wireUid='captured-wire-user-0001';
+for(const wire of [{url:wireB,userId:wireUid},null,undefined,{url:'https://chatgpt.com/',userId:wireUid},
+ {url:'https://chatgpt.com/c/not-a-uuid',userId:wireUid},{url:wireB+'?model=synthetic',userId:wireUid},{url:wireB+'#fragment',userId:wireUid},
+ {url:'http://chatgpt.com/c/10000000-0000-4000-8000-000000000032',userId:wireUid},{url:wireB,userId:'short'},wireB]) {
+ const f=await fixture(),details={tabId:32,requestId:'wire-request',timeStamp:90000,documentUrl:'https://chatgpt.com/'};
+ f.data[metaKey].tabs[32]={id:32,url:details.documentUrl};
+ const result=await f.context().journalRequest('request.started',details,wire),row=f.rows().find(row=>row.requestId===details.requestId)!;
+ const valid=typeof wire==='object'&&wire?.url===wireB&&wire.userId===wireUid;
+ assert.equal(result.requestId,details.requestId);assert.equal(result.eventAt,details.timeStamp);
+ assert.equal(row.sourceUrl,details.documentUrl);assert.equal(row.observedTabUrl,details.documentUrl);
+ assert.equal(row.wireSourceUrl,valid?wireB:undefined);assert.equal(row.wireUserId,valid?wireUid:undefined);
+ assert.equal(row.wireSourceProof,valid?'captured-conversation-id':undefined);
+ assert.equal(f.data[metaKey].tabs[32].url,details.documentUrl,'wire evidence cannot rewrite the original tab/document route');
+}
+for(const [documentUrl,wire,blocked,observedUrl] of [['https://chatgpt.com/',wireB,false,'https://chatgpt.com/'],
+ [wireA,wireB,true,wireA],[wireB,wireA,true,wireB],['https://chatgpt.com/',wireB,true,wireA]] as const) {
+ const f=await fixture(),start=await f.append('request.started',{sourceUrl:wireA,operationId:null,requestId:'own-wire-anchor',eventAt:80000},{id:31,url:wireA});
+ const fence={requestId:'own-wire-anchor',startedAt:80000,requestSequence:start.sequence,userId:'own-wire-user'};
+ const expected={id:'wire-goal',url:wireA,phase:'waiting',operation:null,queuedResumeFence:fence};f.data['chatgpt-goal:'+wireA]=expected;
+ f.data[metaKey].tabs[32]={id:32,url:observedUrl};
+ await f.context().journalRequest('request.started',{tabId:32,requestId:'later-wire-request',timeStamp:90000,documentUrl},{url:wire,userId:wireUid});
+ const row=f.rows().find(row=>row.requestId==='later-wire-request')!;assert.equal(row.sourceUrl,documentUrl);assert.equal(row.observedTabUrl,observedUrl);assert.equal(row.wireSourceUrl,wire);
+ assert.equal(f.data[metaKey].tabs[32].url,observedUrl,'a stale document URL never replaces the observed tab route');
+ const next={...expected,phase:'completed',queuedResumeFence:null};
+ const commit=()=>f.context().appendJournal({kind:'goal.answer_complete',sourceUrl:wireA,goalId:expected.id,operationId:expected.id},{id:31,url:wireA},
+  {goalCAS:{url:wireA,expected,next,fence}});
+ if(blocked)await assert.rejects(commit);else await assert.doesNotReject(commit);
+}
+{
+ const f=await fixture();await f.context().journalRequest('request.completed',{tabId:32,requestId:'terminal-without-start',timeStamp:90000,documentUrl:'https://chatgpt.com/'},{url:wireB,userId:wireUid});
+ const row=f.rows().find(row=>row.requestId==='terminal-without-start')!;assert.equal(row.sourceUrl,'https://chatgpt.com/');assert.equal(row.wireSourceUrl,undefined);
+}
+console.log('Wire request source: strict captured UUID conversation, preserved document scope, ROOT fallback and both navigation conflict directions passed.');
+{
+ const f=await fixture();await f.append('send.authorized');
+ await f.context().journalRequest('request.started',{tabId:owner,requestId:'wire-handoff-post',timeStamp:100001,documentUrl:'https://chatgpt.com/'},{url:wireB,userId:wireUid});
+ const row=f.rows().find(row=>row.requestId==='wire-handoff-post')!;
+ assert.equal(row.operationId,operationId);assert.equal(row.sourceUrl,'https://chatgpt.com/');assert.equal(row.wireSourceUrl,wireB);
+ assert.equal(f.data[metaKey].active[owner].requestBinding.sourceUrl,'https://chatgpt.com/','handoff acknowledgement still correlates its original send page');
+}
+for(const [documentUrl,wire,affectsA,affectsB] of [['https://chatgpt.com/',{url:wireB,userId:wireUid},false,true],
+ [wireA,{url:wireB,userId:wireUid},true,true],['https://chatgpt.com/',{url:wireB,userId:'short'},true,true]] as const) {
+ const f=await fixture(),a=f.context().journalIngressSnapshot(31,wireA),b=f.context().journalIngressSnapshot(31,wireB);
+ await f.context().journalRequest('request.started',{tabId:32,requestId:'wire-ingress',timeStamp:90000,documentUrl},wire);
+ assert.equal(f.context().journalIngressChanged(a,31,wireA),affectsA);assert.equal(f.context().journalIngressChanged(b,31,wireB),affectsB);
+}

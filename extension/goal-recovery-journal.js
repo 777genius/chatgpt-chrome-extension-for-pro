@@ -215,7 +215,10 @@ globalThis.ChatGPTGoalRecoveryJournal = (() => {
       if(e.previousWriteError&&foreignError(e.previousWriteContexts))errors.push(sequence);
       if(e.kind==='request.started'&&page(e.sourceUrl)===root&&page(e.observedTabUrl)===root&&validOwner(e.tabId)&&e.tabId!==tabId&&
           (e.operationId==null||nonempty(e.operationId))&&!excluded(e)&&nonempty(e.requestId)&&e.requestId!==fence.requestId&&Number.isFinite(e.eventAt)&&e.eventAt>0) {
-        requests.push({sequence,tabId:e.tabId,requestId:e.requestId,eventAt:e.eventAt,operationId:e.operationId??null});
+        const wire=e.schema===1&&e.wireSourceProof==='captured-conversation-id'&&typeof e.wireSourceUrl==='string'&&
+          /^https:\/\/chatgpt\.com\/c\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(e.wireSourceUrl||'')&&
+          typeof e.wireUserId==='string'&&/^[a-z0-9-]{16,64}$/i.test(e.wireUserId)?{url:e.wireSourceUrl,userId:e.wireUserId}:null;
+        requests.push({sequence,tabId:e.tabId,requestId:e.requestId,eventAt:e.eventAt,operationId:e.operationId??null,wire});
         if(requests.length>limit)fail('GOAL_JOURNAL_OVERFLOW','Too many ROOT requests in the fixed suffix');
       }
       if(errors.length>limit)fail('GOAL_JOURNAL_OVERFLOW','Too many scoped write errors in the fixed suffix');
@@ -240,28 +243,29 @@ globalThis.ChatGPTGoalRecoveryJournal = (() => {
     const resolved=[];
     for(const request of requests) {
       const candidates=proofs.filter(p=>p.sequence>request.sequence&&p.requestId===request.requestId);
-      if(counts.get(request.requestId)!==1||!candidates.length||candidates.some(p=>p.tabId!==request.tabId||p.startedAt!==request.eventAt)||
+      const wire=request.wire;
+      if(wire&&(wire.url===url||wire.userId===fence.userId)||counts.get(request.requestId)!==1||!candidates.length&&!wire||candidates.some(p=>p.tabId!==request.tabId||p.startedAt!==request.eventAt)||
           ['goal.manual_started','request.source_bound'].some(kind=>candidates.filter(p=>p.kind===kind).length>1))continue;
       const typed=candidates.find(p=>p.kind==='request.source_bound');
-      const destinations=candidates.map(p=>{
+      const destinations=[...(wire?[wire.url]:[]),...candidates.map(p=>{
         const binding=p.kind==='goal.manual_started'?bindings.get('chatgpt-goal-composer-binding:'+p.goalId):null;
-        const route=chat(p.kind==='goal.manual_started'&&typed?(p.sourceUrl===root?p.observedTabUrl:p.sourceUrl):binding?binding.url:p.sourceUrl),boundSource=p.sourceUrl===route||
+        const route=chat(p.kind==='goal.manual_started'&&(typed||wire)?(p.sourceUrl===root?p.observedTabUrl:p.sourceUrl):binding?binding.url:p.sourceUrl),boundSource=p.sourceUrl===route||
           p.kind==='goal.manual_started'&&p.sourceUrl===root&&p.observedTabUrl===route;
-        if(!route||!boundSource||route===url||excluded(p)||!nonempty(p.userId)||p.userId===fence.userId||
+        if(!route||!boundSource||route===url||excluded(p)||!nonempty(p.userId)||p.userId===fence.userId||wire&&p.userId!==wire.userId||
             chat(p.observedTabUrl)&&chat(p.observedTabUrl)!==route||typeof p.promptKey!=='string'||!p.promptKey.startsWith(new URL(route).pathname+'|'))return null;
         if(p.kind==='request.source_bound')return p.requestSequence===request.sequence&&p.proof==='captured-native-user'&&
           (p.operationId??null)===request.operationId&&Number.isFinite(p.nativeUserSentAtMs)&&Math.abs(p.nativeUserSentAtMs-p.startedAt)<=10000?route:null;
         const clock=Number.isFinite(p.userSentAtMs)&&Math.abs(p.userSentAtMs-p.startedAt)<=10000||
           p.userSentAtMs===null&&p.bindingProof==='request-user-id';
         const manual=goalId!==null&&nonempty(p.goalId)&&request.operationId===null&&p.operationId===p.goalId&&p.composerSourceUrl===root&&p.text!==null&&clock;
-        // A typed immutable native proof outlives the mutable composer index.
+        // Captured immutable source proof outlives the mutable composer index.
         // Its matching immutable manual witness may not contradict identity.
-        if(typed)return manual&&p.userId===typed.userId&&p.promptKey===typed.promptKey&&
-          (p.userSentAtMs===null||p.userSentAtMs===typed.nativeUserSentAtMs)?route:null;
+        if(typed||wire)return manual&&p.userId===(typed?typed.userId:wire.userId)&&(!typed||p.promptKey===typed.promptKey)&&
+          (!typed||p.userSentAtMs===null||p.userSentAtMs===typed.nativeUserSentAtMs)?route:null;
         return manual&&binding?.url===route&&
           binding.tabId===p.tabId&&binding.requestId===p.requestId&&binding.startedAt===p.startedAt&&binding.userId===p.userId&&
           binding.promptKey===p.promptKey&&binding.userSentAtMs===p.userSentAtMs&&binding.userText===p.text&&binding.bindingProof===p.bindingProof?route:null;
-      });
+      })];
       if(destinations.every(route=>route&&route===destinations[0]))resolved.push(request.sequence);
     }
     const latest=await header(storage);

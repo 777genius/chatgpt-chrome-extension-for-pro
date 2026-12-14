@@ -469,6 +469,63 @@ for(const kind of ['manual','automatic','both','index-moved','index-deleted','im
  assert.equal(f.storage.writes,0);
 }
 console.log('Foreign suffix classification: persisted Goal/native ROOT source proof, strict identities/reuse/lineage/gaps, scoped errors only and zero writes passed.');
+const wireRoute='https://chatgpt.com/c/abcdef01-2345-6789-abcd-ef0123456789',wireUser='10000000-0000-0000-0000-000000000008';
+for(const kind of ['foreign','automatic','missing','null','bad-url','array-url','bad-uid','bad-proof','bad-schema','bad-clock','current-route','current-user','current-goal','current-op','duplicate',
+ 'native-matches','native-route-conflict','native-uid-conflict','native-request-conflict','manual-matches','manual-route-conflict','manual-uid-conflict']) {
+ const f=foreignFixture();delete f.storage.data[key(115)];delete f.storage.data[foreignBinding];
+ Object.assign(f.request,{schema:1,wireSourceUrl:wireRoute,wireUserId:wireUser,wireSourceProof:'captured-conversation-id'});
+ if(kind==='automatic')f.request.operationId='foreign-automatic-wire';
+ if(kind==='missing')delete f.request.wireSourceUrl;
+ if(kind==='null')f.request.wireSourceUrl=null;
+ if(kind==='bad-url')f.request.wireSourceUrl='https://chatgpt.com/c/not-a-uuid';
+ if(kind==='array-url')f.request.wireSourceUrl=[wireRoute];
+ if(kind==='bad-uid')f.request.wireUserId='short';
+ if(kind==='bad-proof')f.request.wireSourceProof='url-guess';
+ if(kind==='bad-schema')delete f.request.schema;
+ if(kind==='bad-clock')f.request.eventAt=Number.NaN;
+ if(kind==='current-route'){f.input.url=wireRoute;f.storage.data[key(100)].sourceUrl=wireRoute;}
+ if(kind==='current-user')f.fence.userId=wireUser;
+ if(kind==='current-goal')f.request.goalId=scope.goalId;
+ if(kind==='current-op')f.request.operationId=scope.operationId;
+ if(kind==='duplicate')f.storage.put({...f.request,sequence:111});
+ if(kind.startsWith('native-')) {
+  const proof:Row={schema:1,sequence:115,kind:'request.source_bound',tabId:8,requestSequence:110,requestId:f.request.requestId,startedAt:100000,
+   sourceUrl:wireRoute,promptKey:new URL(wireRoute).pathname+'|wire-user:0:user',userId:wireUser,nativeUserSentAtMs:100005,proof:'captured-native-user'};
+  if(kind==='native-route-conflict'){proof.sourceUrl=foreign;proof.promptKey='/c/foreign-fixture|wire-user:0:user';}
+  if(kind==='native-uid-conflict')proof.userId='10000000-0000-0000-0000-000000000009';
+  if(kind==='native-request-conflict')proof.startedAt++;
+  f.storage.put(proof);
+ }
+ if(kind.startsWith('manual-')) {
+  const proof:Row={...f.proof,sequence:115,sourceUrl:rootUrl,observedTabUrl:wireRoute,userId:wireUser,promptKey:new URL(wireRoute).pathname+'|wire-user:0:user'};
+  if(kind==='manual-route-conflict')proof.observedTabUrl=foreign;
+  if(kind==='manual-uid-conflict')proof.userId='10000000-0000-0000-0000-000000000009';
+  f.storage.put(proof);
+ }
+ const result=await reader.foreignSuffixEvents(f.input);
+ assert.deepEqual(Array.from(result.requestSequences),['foreign','automatic','native-matches','manual-matches'].includes(kind)?[110]:[],kind+' additive wire authority');
+ assert.equal(f.request.sourceUrl,rootUrl);assert.equal(f.request.observedTabUrl,rootUrl);assert.equal(f.storage.writes,0);
+}
+// The real journal producer must keep ROOT semantics while stamping wire
+// provenance. Resolve that committed row without a later CP/native witness.
+for(const kind of ['foreign','missing','null','malformed','current']) {
+ const data:Row={},writes:Row[]=[];
+ const storage={get:async(names:string|string[])=>structuredClone(Object.fromEntries((Array.isArray(names)?names:[names]).map(name=>[name,data[name]]))),
+  set:async(values:Row)=>{writes.push(structuredClone(values));Object.assign(data,structuredClone(values));}};
+ const context=createContext({URL,console,chrome:{runtime:{getManifest:()=>({version:'synthetic-wire'})},storage:{local:storage}}});
+ runInContext(readFileSync('extension/journal-store.js','utf8'),context);runInContext(readFileSync('extension/goal-recovery-journal.js','utf8'),context);
+ const currentUrl=kind==='current'?wireRoute:url;
+ const anchor=await context.appendJournal({kind:'request.started',sourceUrl:currentUrl,requestId:'actual-current',eventAt:1},{id:7,url:currentUrl});
+ await context.appendJournal({kind:'tab.updated'},{id:8,url:rootUrl});
+ const details={tabId:8,requestId:'actual-wire-root',timeStamp:100000,documentUrl:rootUrl};
+ const captured=kind==='missing'?undefined:kind==='null'?null:{url:kind==='malformed'?wireRoute+'-bad':wireRoute,userId:wireUser};
+ const started=await context.journalRequest('request.started',details,captured),record=data[key(started.sequence)],before=JSON.stringify(data),count=writes.length;
+ assert.equal(record.sourceUrl,rootUrl);assert.equal(record.observedTabUrl,rootUrl);
+ const result=await context.ChatGPTGoalRecoveryJournal.foreignSuffixEvents({storage,url:currentUrl,tabId:7,
+  fence:{requestSequence:anchor.sequence,requestId:'actual-current',userId:'actual-current-user'},meta:data[metaKey],goalId:scope.goalId,operationId:scope.operationId});
+ assert.deepEqual(Array.from(result.requestSequences),kind==='foreign'?[started.sequence]:[],kind+' actual additive wire producer');
+ assert.equal(JSON.stringify(data),before);assert.equal(writes.length,count,'wire classification never writes');
+}
 {
  const f=foreignFixture();f.storage.meta.sequence=300;f.input.meta=structuredClone(f.storage.meta);
  for(let i=0;i<65;i++)f.storage.put({sequence:150+i,kind:'request.started',tabId:8,requestId:'bounded-root-'+i,eventAt:100000+i,sourceUrl:rootUrl,observedTabUrl:rootUrl});
