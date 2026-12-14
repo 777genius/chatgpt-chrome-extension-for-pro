@@ -379,7 +379,7 @@
     return retryStates.get(key);
   }
 
-  function retryStateReady(refreshBlocked=false) {
+  function retryStateReady(refreshBlocked=false,onUnavailable=null) {
     const path=location.pathname,url=location.href;
     const state=retryStates.get(path);
     const busy=()=>replacingDraft||stoppingRecovery||draftRestoreBusy||pendingDrafts.has(path)||
@@ -398,6 +398,9 @@
     }
     if(busy()){scheduleErrorCheck(1000);return false;}
     if(retryRestoreTask)return false;
+    // A normal initial/pending read and an active preparation are not a
+    // storage failure. Only a previously failed read opens the notice lane.
+    if(retryRestoreUrl===url&&retryRestoreNextAt>0)onUnavailable?.();
     if(retryRestoreUrl===url&&Date.now()<retryRestoreNextAt) {
       scheduleErrorCheck(retryRestoreNextAt-Date.now());return false;
     }
@@ -412,7 +415,7 @@
         ?Array.isArray(state[key])&&state[key].length===value.length&&value.every((v,i)=>v===state[key][i])
         :state[key]===value));
     let observationSucceeded=false,observationDelay=30000;
-    retryRestoreStartedAt=Date.now();retryRestoreUrl=url;
+    retryRestoreStartedAt=Date.now();retryRestoreUrl=url;retryRestoreNextAt=0;
     retryRestoreTask=runtimeMessage({type:'CHATGPT_RETRY_STATE',url}).then(result=>{
       if(result?.ok===true){observationSucceeded=true;observationDelay=busy()?1000:150;}
       if(!runtimeAvailable()||generation!==retryRestoreGeneration||location.href!==url||watchToken!==token||
@@ -430,7 +433,9 @@
       if(generation!==retryRestoreGeneration)return;
       retryRestoreTask=null;
       retryRestoreNextAt=observationSucceeded?0:Date.now()+observationDelay;
-      if(runtimeAvailable())scheduleErrorCheck(observationDelay);
+      // Observe the failure once promptly; retryStateReady retains the 30s
+      // backoff and schedules the next state read, not another send.
+      if(runtimeAvailable())scheduleErrorCheck(observationSucceeded?observationDelay:0);
     });
     return false;
   }
@@ -1864,7 +1869,9 @@
   function checkErrors() {
     errorScanTimer = null;
     if (!runtimeAvailable()) { stopContext(); return; }
-    const retryReady=retryStateReady();
+    let readUnavailable=false;
+    const retryReady=retryStateReady(false,()=>{readUnavailable=true;});
+    if(!retryReady&&!readUnavailable)return;
     if (retryReady && !replacingDraft && pendingDrafts.has(location.pathname)) {
       void restoreDraft().catch(()=>{});
     }

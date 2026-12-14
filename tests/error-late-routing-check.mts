@@ -95,7 +95,13 @@ console.log('Late native errors: real MAIN probe + scanner + router + periodic t
 // Unknown retry-state observation is a notification-only lane. It does not
 // consume duration, cancel an attempt, spend a retry or mark an error routed.
 {
- const f=await fixture();f.bind();f.reveal();f.ctx.retryStateReady=()=>false;
+ const f=await fixture();f.bind();f.reveal();
+ // A slow successful initial read must not notify before the shared retry
+ // claim has been evaluated (the losing tab must remain silent).
+ f.ctx.retryStateReady=()=>false;
+ f.tick();await f.flush();
+ assert.equal(f.notices.length,0,'ordinary pending state read is not a reporting failure');
+ f.ctx.retryStateReady=(force:boolean,onUnavailable?:()=>void)=>{onUnavailable?.();return false;};
  const before=structuredClone(f.state),token=f.ctx.watchToken;
  let durationReads=0,draftRestores=0,cancels=0;
  f.ctx.consumeDuration=()=>{durationReads++;return 5;};
@@ -119,7 +125,7 @@ console.log('Late native errors: real MAIN probe + scanner + router + periodic t
  assert.equal(f.delegated.length,1);
 }
 {
- const f=await fixture();f.reveal();f.ctx.retryStateReady=()=>false;
+ const f=await fixture();f.reveal();f.ctx.retryStateReady=(force:boolean,onUnavailable?:()=>void)=>{onUnavailable?.();return false;};
  f.ctx.manuallyStoppedRequest={url,requestId:'failed-request',startedAt:100000};
  f.tick();await f.flush();assert.equal(f.notices.length,0,'manual Stop suppresses unknown-state error notices too');
  f.ctx.manuallyStoppedRequest=null;f.tick();await f.flush();assert.equal(f.notices.length,1);
