@@ -3701,15 +3701,28 @@ async function reconcileConfirmedGoalRetry(tabId,url,event) {
   const one=kind=>{const rows=own.filter(e=>e.kind===kind);return rows.length===1?rows[0]:null;};
   const plan=one('retry.planned'),intent=one('retry.send_intent'),grant=one('send.authorized'),sent=one('send.dispatched'),
     clicked=one('retry.clicked'),request=one('request.started'),confirmed=one('retry.confirmed');
-  const scopedRequest=e=>e.kind==='request.started'&&(e.tabId===tabId||e.sourceUrl===url||e.observedTabUrl===url||
-    !ChatGPTGoalPolicy.canonical(e.sourceUrl)&&!ChatGPTGoalPolicy.canonical(e.observedTabUrl));
-  const complete=value=>{
+  const scopedRequest=(e,foreign)=>{
+    if(e.kind!=='request.started')return false;
+    const source=ChatGPTGoalPolicy.canonical(e.sourceUrl),observed=ChatGPTGoalPolicy.canonical(e.observedTabUrl),
+      wire=requestWireSource(e);
+    return e.tabId===tabId||source===url||observed===url||wire===url||
+      e.requestId===receipt.requestId||wire&&e.wireUserId===receipt.submittedUserId||
+      !source&&!observed&&!foreign.has(e.sequence);
+  };
+  // Use the same immutable foreign evidence as the wait writer on BOTH
+  // snapshots. A ROOT document alone is not a foreign-chat proof.
+  const checkedSuffix=async value=>{
     const suffix=value?.events?.filter(e=>e.sequence>=plan?.sequence);
-    return value?.ok&&!value.storageError&&Number.isSafeInteger(plan?.sequence)&&plan.sequence>goal.queuedResumeFence.requestSequence&&
-      Number.isSafeInteger(value.meta?.sequence)&&suffix?.length===value.meta.sequence-plan.sequence+1&&
-      suffix.every((e,i)=>e.sequence===plan.sequence+i&&(!e.previousWriteError||i===0))&&
-      !suffix.some(e=>scopedRequest(e)&&(e.sequence!==request.sequence||e.requestId!==receipt.requestId))&&
-      !Object.entries(value.meta.active||{}).some(([owner,a])=>a&&(Number(owner)===tabId||a.chatUrl===url||a.sourceUrl===url||!a.chatUrl&&!a.sourceUrl));
+    if(!value?.ok||value.storageError||!Number.isSafeInteger(plan?.sequence)||plan.sequence<=goal.queuedResumeFence.requestSequence||
+      !Number.isSafeInteger(value.meta?.sequence)||suffix?.length!==value.meta.sequence-plan.sequence+1||
+      !suffix.every((e,i)=>e.sequence===plan.sequence+i&&(!e.previousWriteError||i===0))||
+      Object.entries(value.meta.active||{}).some(([owner,a])=>a&&(Number(owner)===tabId||a.chatUrl===url||a.sourceUrl===url||!a.chatUrl&&!a.sourceUrl)))return null;
+    let foreign;
+    try {foreign=new Set((await ChatGPTGoalRecoveryJournal.foreignSuffixEvents({
+      storage:chrome.storage.local,url,tabId,fence:goal.queuedResumeFence,meta:value.meta,firstSequence:plan.sequence,
+      goalId:goal.id,operationId:event.operationId})).requestSequences);}catch{return null;}
+    if(suffix.some(e=>scopedRequest(e,foreign)&&(e.sequence!==request.sequence||e.requestId!==receipt.requestId)))return null;
+    return suffix.filter(e=>scopedRequest(e,foreign)||e.tabId===tabId&&e.operationId===event.operationId);
   };
   const claims=Object.values(j.meta.retrySendClaims||{}).filter(c=>c.operationId===event.operationId&&c.tabId===tabId&&
     c.sourceUrl===url&&c.phase==='consumed'&&c.retryUserId===goal.queuedResumeFence.userId);
@@ -3720,12 +3733,17 @@ async function reconcileConfirmedGoalRetry(tabId,url,event) {
       confirmed.requestId!==plan.requestId||clicked.requestId!==plan.requestId||
       typeof grant.text!=='string'||!grant.text||grant.text!==(sent.requestedText===undefined?sent.text:sent.requestedText)||
       sent.text!==native.userText||!(plan.sequence<intent.sequence&&intent.sequence<grant.sequence&&grant.sequence<request.sequence&&
-        grant.sequence<sent.sequence&&sent.sequence<clicked.sequence&&clicked.sequence<confirmed.sequence&&request.sequence<confirmed.sequence)||!complete(j))return {ok:false};
-  const again=await probe(),finalJournal=await readJournal();
-  const relevant=value=>value.events.filter(e=>e.sequence>=plan.sequence&&(scopedRequest(e)||
-    e.tabId===tabId&&e.operationId===event.operationId));
-  if(!complete(finalJournal)||finalJournal.meta.startedAt!==j.meta.startedAt||
-      JSON.stringify(relevant(finalJournal))!==JSON.stringify(relevant(j))||JSON.stringify(again)!==JSON.stringify(native)||
+        grant.sequence<sent.sequence&&sent.sequence<clicked.sequence&&clicked.sequence<confirmed.sequence&&request.sequence<confirmed.sequence)||
+      requestWireSource(request)&&(requestWireSource(request)!==url||request.wireUserId!==native.userId))return {ok:false};
+  const firstSuffix=await checkedSuffix(j);if(!firstSuffix)return {ok:false};
+  const again=await probe(),finalJournal=await readJournal(),lastSuffix=await checkedSuffix(finalJournal);
+  // Assistant streaming/completion is not user/request identity. Require the
+  // same exact writable native user and prompt while allowing its answer to
+  // progress between observation and commit.
+  const sameUser=again?.ok===true&&['url','isLatest','isReadOnly','userId','promptKey','userSentAtMs','userText',
+    'lastUserSentAtMs','nativeUserRequestIdentity','nativeConversationId'].every(key=>again[key]===native[key]);
+  if(!lastSuffix||finalJournal.meta.startedAt!==j.meta.startedAt||
+      JSON.stringify(lastSuffix)!==JSON.stringify(firstSuffix)||!sameUser||
       JSON.stringify(await latestRequestReceipt(tabId))!==JSON.stringify(receipt)||
       JSON.stringify(await goalController.get(url))!==JSON.stringify(goal)||
       ChatGPTGoalPolicy.canonical((await chrome.tabs.get(tabId)).url)!==url||!proofStillCurrent())return {ok:false};
