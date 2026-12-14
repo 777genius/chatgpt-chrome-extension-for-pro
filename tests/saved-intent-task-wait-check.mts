@@ -27,6 +27,11 @@ async function fixture(missingClock=false,offscreen=false) {
     if(expected.userId!==native.userId||!expected.userTexts.includes(native.userText))return [{result:{ok:false}}];
     if(/^local-chatgpt:/.test(native.nativeConversationId)&&(!expected.sourceProof||expected.sourceProof.url!==url||expected.sourceProof.userId!==native.userId))return [{result:{ok:false}}];
     if(expected.conversationAlias&&expected.conversationAlias!==native.nativeConversationId)return [{result:{ok:false}}];
+    if(expected.userSentAtMs!==undefined&&expected.userSentAtMs!==native.userSentAtMs&&
+        !(expected.mode!=='user-identity'&&expected.allowClockHydration===true&&expected.sourceProof&&
+          Number.isFinite(expected.userSentAtMs)&&Number.isFinite(native.userSentAtMs)&&
+          Math.abs(expected.userSentAtMs-expected.startedAt)<=10000&&Math.abs(native.userSentAtMs-expected.startedAt)<=10000&&
+          Math.abs(expected.userSentAtMs-native.userSentAtMs)<=10000))return [{result:{ok:false}}];
     if(expected.mode==='user-identity')return [{result:{ok:true,nativeRequestIdentityOnly:true,url,nativeConversationId:native.nativeConversationId,
      userId:native.userId,userText:native.userText,userSentAtMs:native.userSentAtMs,lastUserSentAtMs:native.lastUserSentAtMs,promptKey:native.promptKey,
      isLatest:true,isReadOnly:false,nativeUserRequestIdentity:true,...strictChange}}];
@@ -141,20 +146,23 @@ console.log('Saved intent → actual request/checkpoint/native source writer →
 }
 console.log('Actual automatic wire/request/send/ACK/complete checkpoint → lost cache + native local alias → fresh TASK_WAIT 10, without replay or backdating passed.');
 
-for(const mode of ['server','alias','captured-null-clock']) {
+for(const mode of ['server','alias','captured-null-clock','hydrated']) {
  const f=await fixture(mode==='captured-null-clock',true),cp=structuredClone(f.data[cpKey]);
  const pending=await f.message({type:'CHATGPT_GOAL_RECOVER',url});
  assert.equal(pending.pending,true);assert.equal(pending.canRetry,true,'waiting without a mounted final answer retains the existing hidden recovery loop');
  assert.equal(Boolean(f.data[goalKey].taskWait),false);assert.deepEqual(f.data[cpKey],cp);
- f.native({generating:false,turnStatus:'complete',assistantCompleted:true,...(mode==='alias'?{nativeConversationId:'local-chatgpt:unmounted-saved'}:{})});
+ f.native({generating:false,turnStatus:'complete',assistantCompleted:true,...(mode==='alias'?{nativeConversationId:'local-chatgpt:unmounted-saved'}:{}),
+  ...(mode==='hydrated'?{userSentAtMs:1000838.301,lastUserSentAtMs:1000838.301}:{})});
  const before=new Set(Object.values(f.data).filter(v=>v?.kind).map(v=>v.sequence));
  assert.equal((await f.message({type:'CHATGPT_GOAL_RECOVER',url})).ok,true);
  const wait=structuredClone(f.data[goalKey].taskWait);assert.equal(wait.minutes,2);assert.equal(wait.nativeOnly,true);assert.equal(wait.nativeAssistantId,'synthetic-final-id');
+ if(mode==='hydrated'){assert.equal(wait.nativeUserSentAtMs,1000838.301);assert.equal(f.data[goalKey].manualStart.userSentAtMs,1000000);}
  assert.equal(wait.startedAt,1000000);assert.equal(wait.dueAt,1120000);assert.deepEqual(f.data[cpKey],cp,'WAIT-only observation never completes or promotes the checkpoint');
  assert.equal(f.sent.length,0);
  const added=Object.values(f.data).filter(v=>v?.kind&&!before.has(v.sequence));
  assert.equal(added.some(v=>['completion.confirmed','response.complete','notification.result','goal.answer_complete'].includes(v.kind)),false,'no ordinary completion or notification claim');
  await f.message({type:'CHATGPT_GOAL_RECOVER',url});assert.deepEqual(f.data[goalKey].taskWait,wait,'observation does not restart or backdate the wait');
+ if(mode==='hydrated')f.native({userSentAtMs:1000900,lastUserSentAtMs:1000900});
  await f.call('pumpTaskWaits()');
  f.clock(wait.dueAt);await f.call('pumpTaskWaits()');assert.equal(f.sent.length,1,'the same strict proof matures while the latest native row is still absent');
  const op=f.data[goalKey].operation,input={url,tabId:7,id:f.data[goalKey].id,operationId:op.id,text:op.text,baselineKey};
@@ -278,3 +286,35 @@ for(const variant of ['valid','lost-receipt','changed-user','changed-text','chan
  else assert.equal(f.data[goalKey].operation,null,variant+' cannot grant a continuation');
 }
 console.log('Captured null-clock steering wait: real manual binding, checkpoint and journal, lost receipt, terminal priority and changed-evidence refusals.');
+
+for(const mismatch of ['source','checkpoint-clock','typed-clock','observed-clock','delta','finite-to-null','null-to-finite','changed-second']) {
+ const f=await fixture(mismatch==='null-to-finite',true);
+ f.native({generating:false,turnStatus:'complete',assistantCompleted:true,userSentAtMs:1000838.301,lastUserSentAtMs:1000838.301});
+ const request=Object.values(f.data).find(v=>v?.kind==='request.started'&&v.requestId==='saved-request')!;
+ if(mismatch==='source'){delete request.wireSourceProof;delete request.wireSourceUrl;delete request.wireUserId;delete f.data[cpKey].sourceBindingSequence;}
+ if(mismatch==='checkpoint-clock')f.data[cpKey].nativeUserSentAtMs=1100000;
+ if(mismatch==='typed-clock')Object.values(f.data).find(v=>v?.kind==='request.source_bound')!.nativeUserSentAtMs=1100000;
+ if(mismatch==='observed-clock')f.native({userSentAtMs:1020000,lastUserSentAtMs:1020000});
+ if(mismatch==='delta') {
+  f.data[goalKey].manualStart.userSentAtMs=990001;f.data[cpKey].nativeUserSentAtMs=990001;
+  Object.values(f.data).find(v=>v?.kind==='request.source_bound')!.nativeUserSentAtMs=990001;
+  f.native({userSentAtMs:1009999,lastUserSentAtMs:1009999});
+ }
+ if(mismatch==='finite-to-null')f.native({userSentAtMs:null,lastUserSentAtMs:null});
+ if(mismatch==='changed-second')f.onStrict(n=>{if(n===2)f.native({userSentAtMs:1000900,lastUserSentAtMs:1000900});});
+ const cp=structuredClone(f.data[cpKey]),binding=structuredClone(f.data[goalKey].manualStart);
+ await f.call('reconcileWaitingGoalAnswer(7,url)',{url});
+ assert.equal(Boolean(f.data[goalKey].taskWait),false,mismatch+' cannot replace durable request-clock authority');
+ assert.deepEqual(f.data[cpKey],cp);assert.deepEqual(f.data[goalKey].manualStart,binding);assert.equal(f.sent.length,0);
+}
+{
+ const f=await offscreenConsumedSend(),cp=f.data[cpKey];cp.nativeUserId=cp.submittedUserId;cp.nativeUserSentAtMs=f.wait.dueAt;
+ assert.equal((await f.message({type:'CHATGPT_GOAL_STATUS',url,goalId:f.input.id,operationId:f.input.operationId,status:'confirmed',requestId:'offscreen-next-request',startedAt:f.wait.dueAt})).ok,true);
+ const captured=structuredClone(f.data[cpKey]);
+ f.native({generating:false,turnStatus:'complete',assistantCompleted:true,userSentAtMs:f.wait.dueAt+838.301,lastUserSentAtMs:f.wait.dueAt+838.301,
+  goalResponse:'Hydrated automatic native reply TASK_WAIT 15'});f.strict({minutes:15});f.clock(f.wait.dueAt+5000);
+ await f.call('reconcileWaitingGoalAnswer(7,url)',{url});const wait=f.data[goalKey].taskWait;
+ assert.equal(wait.minutes,15);assert.equal(wait.nativeUserSentAtMs,f.wait.dueAt+838.301);
+ assert.equal(wait.startedAt,f.wait.dueAt+5000);assert.deepEqual(f.data[cpKey],captured,'automatic WAIT hydration retains the captured CP clock');
+}
+console.log('Private WAIT finite-clock hydration: same captured request/source/payload, manual and automatic current timestamps, unchanged CP/consent, exact fresh-double clocks; null transitions, missing proof and out-of-window/delta clocks refused.');

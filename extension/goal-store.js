@@ -1173,7 +1173,7 @@
         if(outcome==='wait')next={...next,phase:record.phase==='paused'?'paused':'waiting',operation:null,pendingCompletion:null,
           queuedResumeFence:evidence.fence,taskWait:{id:completionKey,completionKey,promptKey,userId,assistantKey:evidence.assistantKey,
             replyDigest:evidence.replyDigest,minutes:evidence.minutes,startedAt:completedAt,dueAt:completedAt+evidence.minutes*60000,tabId,
-            ...(evidence.nativeOnly===true?{nativeOnly:true,nativeAssistantId:evidence.assistantId}:{})},
+            ...(evidence.nativeOnly===true?{nativeOnly:true,nativeAssistantId:evidence.assistantId,nativeUserSentAtMs:evidence.nativeUserSentAtMs}:{})},
           reason:record.phase==='paused'?record.reason:'Waiting · '+evidence.minutes+' min'};
         else if(outcome==='blocked')next={...next,phase:'blocked',reason:'Модель ответила точным маркером GOAL_BLOCKED',pendingCompletion:null};
         else if(outcome==='complete')next={...next,phase:'completed',reason:'Модель ответила точным маркером GOAL_COMPLETE'};

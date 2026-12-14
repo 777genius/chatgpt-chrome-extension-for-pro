@@ -632,7 +632,7 @@ async function taskWaitConfirmedAutomatic(goal,checkpoint,n,url,tabId,promptKey)
       !Number.isSafeInteger(checkpoint.requestSequence)||checkpoint.requestSequence<1||typeof n.userText!=='string')return null;
   return taskWaitAutomaticJournal(goal,checkpoint,n,url,tabId,promptKey);
 }
-async function taskWaitAutomaticJournal(goal,checkpoint,n,url,tabId,promptKey) {
+async function taskWaitAutomaticJournal(goal,checkpoint,n,url,tabId,promptKey,nativeAnchor=null) {
   const op=goal.lastConfirmedOperation;
   let journal;try{journal=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,{url,goalId:goal.id,operationId:op.id,tabIds:[tabId]});}catch{return null;}
   const own=journal.events.filter(e=>e.operationId===op.id),one=kind=>own.filter(e=>e.kind===kind),
@@ -655,7 +655,7 @@ async function taskWaitAutomaticJournal(goal,checkpoint,n,url,tabId,promptKey) {
       checkpoint.sourceBindingSequence<=journal.head&&typed?.schema===1&&typed.kind==='request.source_bound'&&typed.tabId===tabId&&typed.operationId===op.id&&
       typed.requestSequence===request.sequence&&typed.requestId===request.requestId&&typed.startedAt===request.eventAt&&
       typed.sourceUrl===url&&typed.userId===n.userId&&typed.promptKey===promptKey&&typed.proof==='captured-native-user'&&
-      typed.nativeUserSentAtMs===n.userSentAtMs;
+      (typed.nativeUserSentAtMs===n.userSentAtMs||nativeAnchor&&nativeTaskWaitClockMatches(nativeAnchor,typed.nativeUserSentAtMs,n.userSentAtMs,checkpoint.startedAt));
   // A native local alias is not a route. It additionally needs an immutable
   // captured wire or typed source proof, independent of the tab URL snapshot.
   if(n.nativeConversationId!==new URL(url).pathname.split('/').at(-1)&&
@@ -720,10 +720,18 @@ async function nativeTaskWaitAnchor(goal,checkpoint,receipt,url,tabId) {
   }
   if(!userTexts?.length||userTexts.some(text=>text.length>(manual?10000:2000000)))return null;
   const expected={userId:cp.submittedUserId,userTexts,promptKey:goal.expectedPromptKey,requestId:cp.requestId,
-    requestSequence:cp.requestSequence,startedAt:cp.startedAt,...(manual?{userSentAtMs:binding.userSentAtMs}:{}),
+    requestSequence:cp.requestSequence,startedAt:cp.startedAt,
+    ...(manual?{userSentAtMs:binding.userSentAtMs}:Number.isFinite(cp.nativeUserSentAtMs)?{userSentAtMs:cp.nativeUserSentAtMs}:
+      typedSource&&Number.isFinite(typed.nativeUserSentAtMs)?{userSentAtMs:typed.nativeUserSentAtMs}:{}),
     ...(wire===url&&request.wireUserId===cp.submittedUserId||typedSource?{sourceProof:{kind:wire?'wire':'typed',url,userId:cp.submittedUserId,
       requestId:cp.requestId,requestSequence:cp.requestSequence,startedAt:cp.startedAt}}:{})};
+  if(expected.sourceProof&&Number.isFinite(expected.userSentAtMs)&&ChatGPTGoalPolicy.nativeTimeMatches(expected.userSentAtMs,cp.startedAt))
+    expected.allowClockHydration=true;
   return {expected,manual,typedSource,typed,binding};
+}
+function nativeTaskWaitClockMatches(anchor,captured,actual,startedAt) {
+  return captured===actual||anchor.expected.allowClockHydration===true&&Number.isFinite(captured)&&Number.isFinite(actual)&&
+    ChatGPTGoalPolicy.nativeTimeMatches(captured,startedAt)&&ChatGPTGoalPolicy.nativeTimeMatches(actual,startedAt)&&Math.abs(actual-captured)<=10000;
 }
 async function prepareTaskWait(store,url,tabId,minutes,completionKey,promptKey,live=()=>true) {
   const proof=goalRecoveryProof([journalIngressSnapshot(tabId,url)],url);
@@ -758,7 +766,7 @@ async function prepareTaskWait(store,url,tabId,minutes,completionKey,promptKey,l
   if(nativeWaitOnly) {
     durableManual=nativeAnchor.manual;
     if(!durableManual) {
-      durableAutomatic=await taskWaitAutomaticJournal(goal,checkpoint,n,url,tabId,promptKey);
+      durableAutomatic=await taskWaitAutomaticJournal(goal,checkpoint,n,url,tabId,promptKey,nativeAnchor);
       if(!durableAutomatic)return null;
     }
     if(/^local-chatgpt:/.test(n.nativeConversationId||''))nativeAnchor.expected.conversationAlias=n.nativeConversationId;
@@ -786,9 +794,9 @@ async function prepareTaskWait(store,url,tabId,minutes,completionKey,promptKey,l
   if(fence.userId!==n.userId||!ChatGPTGoalPolicy.nativeTimeMatches(n.userSentAtMs,fence.startedAt)&&!capturedFence||
       receipt&&(receipt.requestId!==fence.requestId||receipt.startedAt!==fence.startedAt))return null;
   if(nativeWaitOnly&&(n.userId!==checkpoint.submittedUserId||checkpoint.nativeUserId&&checkpoint.nativeUserId!==n.userId||
-      checkpoint.nativeUserSentAtMs!==undefined&&checkpoint.nativeUserSentAtMs!==n.userSentAtMs||
-      n.userSentAtMs!==n.lastUserSentAtMs||nativeAnchor.manual&&nativeAnchor.binding.userSentAtMs!==n.userSentAtMs||
-      nativeAnchor.typedSource&&nativeAnchor.typed.nativeUserSentAtMs!==n.userSentAtMs))return null;
+      checkpoint.nativeUserSentAtMs!==undefined&&!nativeTaskWaitClockMatches(nativeAnchor,checkpoint.nativeUserSentAtMs,n.userSentAtMs,checkpoint.startedAt)||
+      n.userSentAtMs!==n.lastUserSentAtMs||nativeAnchor.manual&&!nativeTaskWaitClockMatches(nativeAnchor,nativeAnchor.binding.userSentAtMs,n.userSentAtMs,checkpoint.startedAt)||
+      nativeAnchor.typedSource&&!nativeTaskWaitClockMatches(nativeAnchor,nativeAnchor.typed.nativeUserSentAtMs,n.userSentAtMs,checkpoint.startedAt)))return null;
   const meta=(await chrome.storage.local.get(JOURNAL_META))[JOURNAL_META],head=meta?.sequence;
   if(!Number.isSafeInteger(head)||head<fence.requestSequence||Object.entries(meta.active||{}).some(([owner,value])=>value&&
       (Number(owner)===tabId||[value.chatUrl,value.sourceUrl,meta.tabs?.[owner]?.url].some(x=>ChatGPTGoalPolicy.canonical(x)===url)||
@@ -852,7 +860,7 @@ async function prepareTaskWait(store,url,tabId,minutes,completionKey,promptKey,l
   // The atomic writer revalidates the entire exact suffix before acceptance,
   // maturity and intent. Unrelated appended rows do not invalidate native proof.
   return {goal,nativeWaitOnly,proof:()=>live()&&proof(),evidence:{minutes,completionKey,promptKey,userId:n.userId,assistantKey:n.assistantKey,replyDigest:digest,tabId,fence,
-    ...(nativeWaitOnly?{nativeOnly:true,assistantId:n.assistantId}:{})}};
+    ...(nativeWaitOnly?{nativeOnly:true,assistantId:n.assistantId,nativeUserSentAtMs:n.userSentAtMs}:{})}};
 }
 async function boundedTaskWaitProof(goal,tabId) {
   let live=true,timer;

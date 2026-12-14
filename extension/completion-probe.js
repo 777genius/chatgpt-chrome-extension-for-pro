@@ -466,10 +466,40 @@ function inspectNativeTaskWait(expectedUrl,expectedIdentity) {
   const rows=Array.from(root.querySelectorAll('[data-content-search-turn-key],[data-testid^="conversation-turn-"]'));
   if(rows.length>200)return refuse('wait-rows-overflow');
   const anchors=rows.filter(visible),controllers=[];
+  // DOM host pointers can retain the previous React branch. Select a branch
+  // only through actual child membership all the way to FiberRoot.current.
+  let fiberSteps=50000;
+  const currentPath=start=>{
+    const path=[],seen=new Set();let fiber=start;
+    while(fiber) {
+      if(--fiberSteps<0)return {limit:true};
+      if(path.length>=512||seen.has(fiber))return {invalid:true};
+      seen.add(fiber);path.push(fiber);
+      const parent=fiber.return;
+      if(!parent)return fiber.tag===3&&fiber.stateNode?.current===fiber?{path}:{invalid:true};
+      const siblings=new Set();let child=parent.child;
+      while(child&&child!==fiber) {
+        if(--fiberSteps<0)return {limit:true};
+        if(siblings.has(child))return {invalid:true};
+        siblings.add(child);child=child.sibling;
+      }
+      if(child!==fiber)return {invalid:true};
+      fiber=parent;
+    }
+    return {invalid:true};
+  };
   for(const row of anchors) {
     const fiberKey=Object.keys(row).find(name=>name.startsWith('__reactFiber$'));
-    let fiber=fiberKey&&row[fiberKey];const linkedEntries=new Set();
-    for(let depth=0;fiber&&depth<64;depth++,fiber=fiber.return) {
+    const host=fiberKey&&row[fiberKey],paths=[];
+    for(const candidate of new Set([host,host?.alternate].filter(Boolean))) {
+      const result=currentPath(candidate);
+      if(result.limit)return refuse('wait-fiber-limit');
+      if(result.path)paths.push(result.path);
+    }
+    if(paths.length>1)return refuse('wait-current-fiber-ambiguous');
+    if(!paths.length)continue;
+    const linkedEntries=new Set();
+    for(const fiber of paths[0]) {
       const props=fiber.memoizedProps;
       if(Array.isArray(props?.entries)&&props.isChatConversation!==true)linkedEntries.add(props.entries);
       if(props?.isChatConversation!==true||!Array.isArray(props.entries))continue;
@@ -518,8 +548,14 @@ function inspectNativeTaskWait(expectedUrl,expectedIdentity) {
   // A previously captured steering request may have no per-user clock. Its
   // explicit WAIT-only proof keeps null; identity ACK never takes this lane.
   const capturedNoClock=!identityOnly&&at===null&&expected.userSentAtMs===null&&sourceMatches;
+  // Native hydration can refine a finite user timestamp. Only this private
+  // WAIT capability may opt in, against the same independently bound request.
+  // Keep the fresh clock; never rewrite captured consent or invent a clock.
+  const hydrationRequested=!identityOnly&&expected.allowClockHydration===true;
+  const hydratedClock=hydrationRequested&&sourceMatches&&Number.isFinite(expected.userSentAtMs)&&Number.isFinite(at)&&
+    Math.abs(expected.userSentAtMs-expected.startedAt)<=10000&&Math.abs(at-expected.startedAt)<=10000&&Math.abs(at-expected.userSentAtMs)<=10000;
   if(user?.messageId!==expected.userId||user.serverMessageId!==expected.userId||!texts.includes(user.message)||!Number.isFinite(at)&&!capturedNoClock||
-      expected.userSentAtMs!==undefined&&expected.userSentAtMs!==at||
+      hydrationRequested&&!hydratedClock||expected.userSentAtMs!==undefined&&expected.userSentAtMs!==at&&!hydratedClock||
       !capturedNoClock&&expected.startedAt!==undefined&&(!Number.isFinite(expected.startedAt)||Math.abs(at-expected.startedAt)>10000))return refuse('wait-user-mismatch');
   let itemCount=0,userCount=0;
   for(const entry of entries) {

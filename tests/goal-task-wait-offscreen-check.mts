@@ -18,12 +18,14 @@ function fixture() {
   isConversationFetching:false,isConversationLoading:false,loadError:null,isTurnActive:false,awaitingGptContinuation:false,showPendingLoadingMessage:false,
   isComposerDisabled:false,isSubmitDisabled:false,isWorkConversation:false,isSharedConversation:false};
  const row=document.querySelector('article')!,fiber:V={memoizedProps:{entries},return:{memoizedProps:controller,return:null}};
+ const hostRoot:V={tag:3,return:null,stateNode:{},child:fiber.return};hostRoot.stateNode.current=hostRoot;
+ fiber.return.child=fiber;fiber.return.return=hostRoot;
  Object.assign(row,{__reactFiber$fixture:fiber});
  const expected:V={userId:uid,userText:payload,promptKey:'/c/'+chat+'|'+uid+':0:user',userSentAtMs:1000001,startedAt:1000000,requestId:'native-request',requestSequence:12};
  const c=createContext({URL,document,location:{origin:'https://chatgpt.com',pathname:'/c/'+chat}});
  runInContext(readFileSync('extension/completion-probe.js','utf8'),c);
  const inspect=(patch:V={})=>{c.expected={...expected,...patch};return runInContext(`inspectNativeTaskWait('${url}',expected)`,c);};
- return {document,row,earlier,latest,entries,controller,user,assistant,expected,fiber,inspect,general:()=>runInContext(`inspectCompletedTurn('${url}',true)`,c)};
+ return {document,row,earlier,latest,entries,controller,user,assistant,expected,fiber,hostRoot,inspect,general:()=>runInContext(`inspectCompletedTurn('${url}',true)`,c)};
 }
 {
  const f=fixture();assert.equal(f.general().reason,'native-turn-missing','general completion still requires the mounted latest row');
@@ -106,3 +108,68 @@ for(const kind of ['wire','typed']) {
  f.user.sentAtMs=1000001;assert.equal(f.inspect({promptKey,userSentAtMs:null,sourceProof:proof}).ok,false,'finite native time cannot contradict expected explicit null');
 }
 console.log('Offscreen captured steering: explicit null WAIT clock needs immutable source proof; no borrowed time or no-clock ACK.');
+
+{
+ const f=fixture(),sourceProof={kind:'wire',url,userId:uid,requestId:'native-request',requestSequence:12,startedAt:1000000};
+ f.latest.timestampTurns[0].sentAtMs=1000839.301;const before=structuredClone(f.expected);
+ assert.equal(f.inspect({sourceProof}).ok,false,'finite hydration is opt-in, not a generic clock relaxation');
+ const n=f.inspect({allowClockHydration:true,sourceProof});assert.equal(n.ok,true);assert.equal(n.userSentAtMs,1000839.301);assert.equal(n.lastUserSentAtMs,1000839.301);
+ assert.deepEqual(f.expected,before,'the captured clock is never changed');
+ assert.equal(f.inspect({allowClockHydration:true,sourceProof,mode:'user-identity'}).ok,false,'ACK remains strict on its captured finite clock');
+ for(const patch of [{sourceProof:undefined},{sourceProof:{...sourceProof,requestId:'different-request'}},{userSentAtMs:null},{userSentAtMs:undefined},
+  {userSentAtMs:900000},{startedAt:undefined},{userText:'Different payload'},{userId:'different-native-user-001'}])
+  assert.equal(f.inspect({allowClockHydration:true,sourceProof,...patch}).ok,false,'hydration requires every exact independent request/payload field');
+ f.latest.timestampTurns[0].sentAtMs=1010001;assert.equal(f.inspect({allowClockHydration:true,sourceProof}).ok,false,'fresh native clock must remain inside request window');
+ f.latest.timestampTurns[0].sentAtMs=1009000;assert.equal(f.inspect({allowClockHydration:true,sourceProof,userSentAtMs:991000}).ok,false,'opposite ends of request window cannot exceed native clock skew');
+ f.latest.timestampTurns=[];assert.equal(f.inspect({allowClockHydration:true,sourceProof}).ok,false,'finite-to-null is refused');
+}
+console.log('Offscreen native clock hydration: opt-in WAIT-only finite clocks stay in exact source/request window; no consent mutation or null/ACK widening.');
+
+{
+ const f=fixture(),currentController=f.fiber.return,currentHosts=[f.fiber];
+ for(let i=1;i<3;i++) {
+  const id='mounted-older-'+i,userId='mounted-older-user-00'+i,row=f.row.cloneNode(true) as any;
+  row.setAttribute('data-content-search-turn-key',id);row.querySelector('div').setAttribute('data-chatgpt-search-unit-key',id+':0:user');
+  row.querySelector('div').setAttribute('data-chatgpt-search-message-ids',userId);f.row.after(row);
+  f.entries.splice(i,0,{...f.earlier,id,turn:{status:'complete',items:[{type:'user-message',messageId:userId,serverMessageId:userId,message:'Older request '+i}]}});
+  currentHosts.push({memoizedProps:{entries:f.entries},return:currentController,stateNode:row});
+ }
+ currentController.child=currentHosts[0];currentHosts.forEach((host,i)=>{host.sibling=currentHosts[i+1]||null;});
+ for(let i=0;i<3;i++) {
+  const current=currentHosts[i],row=i===0?f.row:current.stateNode,staleEntries=structuredClone(f.entries);
+  staleEntries.at(-1)!.turn.items.at(-1)!.content='Stale differing body TASK_WAIT 99';
+  const staleController:V={memoizedProps:{...f.controller,entries:staleEntries}},staleRoot:V={tag:3,stateNode:f.hostRoot.stateNode,return:null,child:staleController};
+  const stale:V={memoizedProps:{entries:staleEntries},return:staleController};staleController.child=stale;staleController.return=staleRoot;
+  current.alternate=stale;stale.alternate=current;row.__reactFiber$fixture=i===0?stale:current;
+ }
+ const n=f.inspect();assert.equal(n.ok,true);assert.equal(n.minutes,2,'mixed retained pointers select only the shared current controller');
+ assert.equal(n.taskWaitResponse,'Progress saved. TASK_WAIT 2. More context remains.');assert.equal(f.general().reason,'native-turn-missing');
+}
+{
+ const f=fixture(),row=f.row.cloneNode(true) as any,id='other-current-anchor',otherUid='other-current-user-001';
+ row.setAttribute('data-content-search-turn-key',id);row.querySelector('div').setAttribute('data-chatgpt-search-unit-key',id+':0:user');
+ row.querySelector('div').setAttribute('data-chatgpt-search-message-ids',otherUid);f.row.after(row);
+ const entries=structuredClone(f.entries);entries[0]={...entries[0],id,turn:{status:'complete',items:[{type:'user-message',messageId:otherUid}]}};
+ entries.at(-1)!.turn.items.at(-1)!.content='Different CURRENT body TASK_WAIT 9';
+ const controller:V={memoizedProps:{...f.controller,entries}},host:V={memoizedProps:{entries},return:controller};
+ const root:V={tag:3,stateNode:{},child:controller,return:null};root.stateNode.current=root;controller.child=host;controller.return=root;
+ row.__reactFiber$fixture=host;assert.equal(f.inspect().reason,'wait-controller-ambiguous','different current snapshots still refuse even with identical latest IDs');
+}
+{
+ const f=fixture();let child=f.fiber.return;
+ for(let i=0;i<350;i++){const parent:V={memoizedProps:{},child,return:null};child.return=parent;child=parent;}
+ f.hostRoot.child=child;child.return=f.hostRoot;assert.equal(f.inspect().ok,true,'current root beyond the old 64-depth controller scan remains proven');
+}
+for(const mutate of [
+ (f:ReturnType<typeof fixture>)=>{f.hostRoot.stateNode.current={};},
+ (f:ReturnType<typeof fixture>)=>{f.fiber.return.child={};},
+ (f:ReturnType<typeof fixture>)=>{f.fiber.return.return=f.fiber;f.fiber.child=f.fiber.return;},
+ (f:ReturnType<typeof fixture>)=>{let child=f.fiber.return;for(let i=0;i<512;i++){const parent:V={child,return:null};child.return=parent;child=parent;}f.hostRoot.child=child;child.return=f.hostRoot;},
+ (f:ReturnType<typeof fixture>)=>{const alternate:V={memoizedProps:{entries:f.entries},return:f.fiber.return};f.fiber.sibling=alternate;f.fiber.alternate=alternate;},
+ (f:ReturnType<typeof fixture>)=>{const sibling:V={};sibling.sibling=sibling;f.fiber.return.child=sibling;}
+]) {const f=fixture();mutate(f);assert.equal(f.inspect().ok,false,'unproven/ambiguous/cyclic/overdeep current branches refuse');}
+{
+ const f=fixture();let sibling:V=f.fiber;for(let i=0;i<50000;i++)sibling={sibling};f.fiber.return.child=sibling;
+ assert.equal(f.inspect().reason,'wait-fiber-limit','all rows/branches share one bounded traversal budget');
+}
+console.log('Offscreen current React proof: mixed stale host pointers converge on exact current controller; membership, root, ambiguity, depth and shared-work limits fail closed.');
