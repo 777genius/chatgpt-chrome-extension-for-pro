@@ -15,7 +15,7 @@ function fixture() {
   RETRY_WINDOW_MS:120000,runtimeAvailable:()=>alive,scheduleErrorCheck:(n=150)=>scheduled.push(n),
   runtimeMessage:()=>new Promise((resolve,reject)=>pending.push({resolve,reject}))});
  runInContext(part,ctx);
- return {ctx,pending,scheduled,ready:(force=false)=>ctx.retryStateReady(force),advance:()=>{now+=300000;},dispose:()=>{alive=false;},
+ return {ctx,pending,scheduled,ready:(force=false,onUnavailable?:()=>void)=>ctx.retryStateReady(force,onUnavailable),advance:()=>{now+=300000;},dispose:()=>{alive=false;},
   flush:async()=>{for(let i=0;i<4;i++)await tick();},state:()=>ctx.retryStates.get(path)};
 }
 for(const reject of [false,true]) {
@@ -89,4 +89,20 @@ console.log('Retry observation: failed/lost reads, bounded retry, stale reply/re
  assert.equal(f.scheduled.at(-1),30000);
  f.advance();f.ready();await f.flush();f.pending[1].resolve({ok:true,state:{blocked:true,remainingRetries:0}});await f.flush();
  assert.equal(f.ready(),true,'state observation resumes after a coalesced early wake without discarding the durable block');
+}
+
+// The scanner's callback distinguishes real failure from an ordinary pending
+// read or a busy retry/handoff. It is not a retry authorization.
+{
+ const f=fixture();let unavailable=0;const notice=()=>{unavailable++;};
+ assert.equal(f.ready(false,notice),false);assert.equal(f.ready(false,notice),false);
+ assert.equal(unavailable,0,'initial or in-flight state observation must not paint a failure');
+ f.pending[0].resolve({ok:false});await f.flush();
+ f.ctx.pendingDrafts.set(path,'protected draft');f.ready(false,notice);
+ assert.equal(unavailable,0,'busy local preparation suppresses the notice lane');
+ f.ctx.pendingDrafts.clear();f.ready(false,notice);assert.equal(unavailable,1);
+ f.advance();f.ready(false,notice);assert.equal(unavailable,2,'the actual prior failure remains observable at the next read boundary');
+ f.ready(false,notice);assert.equal(unavailable,2,'the replacement read itself is not another failure');
+ f.pending[1].resolve({ok:true,state:{blocked:false,remainingRetries:2}});await f.flush();
+ assert.equal(f.ready(false,notice),true);assert.equal(unavailable,2);
 }

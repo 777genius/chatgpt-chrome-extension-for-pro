@@ -379,7 +379,7 @@
     return retryStates.get(key);
   }
 
-  function retryStateReady(refreshBlocked=false) {
+  function retryStateReady(refreshBlocked=false,onUnavailable=null) {
     const path=location.pathname,url=location.href;
     const state=retryStates.get(path);
     const busy=()=>replacingDraft||stoppingRecovery||draftRestoreBusy||pendingDrafts.has(path)||
@@ -398,6 +398,7 @@
     }
     if(busy()){scheduleErrorCheck(1000);return false;}
     if(retryRestoreTask)return false;
+    if(retryRestoreUrl===url&&retryRestoreNextAt>0)onUnavailable?.();
     if(retryRestoreUrl===url&&Date.now()<retryRestoreNextAt) {
       scheduleErrorCheck(retryRestoreNextAt-Date.now());return false;
     }
@@ -412,7 +413,7 @@
         ?Array.isArray(state[key])&&state[key].length===value.length&&value.every((v,i)=>v===state[key][i])
         :state[key]===value));
     let observationSucceeded=false,observationDelay=30000;
-    retryRestoreStartedAt=Date.now();retryRestoreUrl=url;
+    retryRestoreStartedAt=Date.now();retryRestoreUrl=url;retryRestoreNextAt=0;
     retryRestoreTask=runtimeMessage({type:'CHATGPT_RETRY_STATE',url}).then(result=>{
       if(result?.ok===true){observationSucceeded=true;observationDelay=busy()?1000:150;}
       if(!runtimeAvailable()||generation!==retryRestoreGeneration||location.href!==url||watchToken!==token||
@@ -1869,7 +1870,9 @@
   function checkErrors() {
     errorScanTimer = null;
     if (!runtimeAvailable()) { stopContext(); return; }
-    const retryReady=retryStateReady();
+    let readUnavailable=false;
+    const retryReady=retryStateReady(false,()=>{readUnavailable=true;});
+    if(!retryReady&&!readUnavailable)return;
     if (retryReady && !replacingDraft && pendingDrafts.has(location.pathname)) {
       void restoreDraft().catch(()=>{});
     }
@@ -1929,9 +1932,6 @@
       next.add(fingerprint);
       if (visibleErrors.has(fingerprint)) continue;
       if(!retryReady) {
-        // An ordinary in-flight initial read is not a storage failure. Report
-        // only an observed failed read or a genuinely stalled observation.
-        if(!(retryRestoreNextAt>Date.now()||retryRestoreTask&&Date.now()-retryRestoreStartedAt>=30000))continue;
         // Reporting a visible error is not permission to retry it. Keep the
         // request, duration, watch token and durable retry state untouched.
         // In particular, do not mark this error as routed: after a successful

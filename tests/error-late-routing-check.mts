@@ -98,6 +98,7 @@ console.log('Late native errors: real MAIN probe + scanner + router + periodic t
  const f=await fixture();f.bind();f.reveal();f.ctx.retryStateReady=()=>false;
  f.ctx.retryRestoreNextAt=0;f.ctx.retryRestoreTask={};f.ctx.retryRestoreStartedAt=runInContext('Date.now()',f.ctx);
  f.tick();await f.flush();assert.equal(f.notices.length,0,'a healthy in-flight initial read is not an error notification');
+ f.ctx.retryStateReady=(force:boolean,onUnavailable?:()=>void)=>{onUnavailable?.();return false;};
  f.ctx.retryRestoreNextAt=Infinity;f.ctx.retryRestoreTask=null;
  const before=structuredClone(f.state),token=f.ctx.watchToken;
  let durationReads=0,draftRestores=0,cancels=0;
@@ -122,7 +123,7 @@ console.log('Late native errors: real MAIN probe + scanner + router + periodic t
  assert.equal(f.delegated.length,1);
 }
 {
- const f=await fixture();f.reveal();f.ctx.retryStateReady=()=>false;f.ctx.retryRestoreNextAt=Infinity;f.ctx.retryRestoreTask=null;
+ const f=await fixture();f.reveal();f.ctx.retryStateReady=(force:boolean,onUnavailable?:()=>void)=>{onUnavailable?.();return false;};f.ctx.retryRestoreNextAt=Infinity;f.ctx.retryRestoreTask=null;
  f.ctx.manuallyStoppedRequest={url,requestId:'failed-request',startedAt:100000};
  f.tick();await f.flush();assert.equal(f.notices.length,0,'manual Stop suppresses unknown-state error notices too');
  f.ctx.manuallyStoppedRequest=null;f.tick();await f.flush();assert.equal(f.notices.length,1);
