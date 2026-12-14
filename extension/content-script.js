@@ -173,8 +173,9 @@
       ? Date.now() - startedAt : null;
   }
 
+  const ERROR_SELECTOR = 'aside[role="alert"].text-danger, [role="status"]:has(.text-chatgpt-recovery)';
   let activeStatusRequest=null,manuallyStoppedRequest=null;
-  statusIndicator=globalThis.ChatGPTStatusIndicator?.create({document,getUrl:()=>location.href,composerActivity,
+  statusIndicator=globalThis.ChatGPTStatusIndicator?.create({document,getUrl:()=>location.href,composerActivity,hasVisibleError:()=>currentErrors().length>0,
     hasActiveRequest:(url,startedAt)=>activeStatusRequest?.path===new URL(url).pathname&&activeStatusRequest.startedAt===startedAt,
     load:url=>runtimeMessage({type:'CHATGPT_STATUS_GET',url,generating:composerActivity()==='generating',startedAt:Number(globalThis.__chatgptNotifierAttemptId)||null,requestId:globalThis.__chatgptNotifierRequestId||null}),alive:runtimeAvailable})||null;
 
@@ -355,7 +356,6 @@
 
   // Match the error component, not localized wording. Never interpret an
   // example inside an answer or an error belonging to an older turn as live UI.
-  const ERROR_SELECTOR = 'aside[role="alert"].text-danger, [role="status"]:has(.text-chatgpt-recovery)';
   const RECOVERY_GRACE_MS = 3000;
   const RETRY_WINDOW_MS = 120000;
   let retryRestoredPath = '';
@@ -1844,13 +1844,15 @@
   }
 
   function currentErrors() {
+    const alerts = Array.from(document.querySelectorAll(ERROR_SELECTOR)).filter(alert =>
+      isElementVisible(alert) && !alert.closest('.markdown, pre, code, [data-markdown-text-style="assistant-message"]'));
+    if (!alerts.length) return [];
     const turns = turnNodes();
     let latestUser = null;
     for (const turn of turns) {
       if (roleOf(turn) === 'user') latestUser = turn;
     }
-    return Array.from(document.querySelectorAll(ERROR_SELECTOR)).filter((alert) => {
-      if (!isElementVisible(alert) || alert.closest('.markdown, pre, code, [data-markdown-text-style="assistant-message"]')) return false;
+    return alerts.filter((alert) => {
       if (!latestUser) return true;
       if (latestUser.contains(alert)) return false;
       const errorTurnIndex = turns.findIndex((turn) => turn.contains(alert));

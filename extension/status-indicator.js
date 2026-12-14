@@ -1,7 +1,7 @@
 'use strict';
 
 globalThis.ChatGPTStatusIndicator=Object.freeze({
-  create({document,getUrl,load,alive=()=>true,composerActivity=()=>'unknown',hasActiveRequest=()=>false}) {
+  create({document,getUrl,load,alive=()=>true,composerActivity=()=>'unknown',hasActiveRequest=()=>false,hasVisibleError=()=>false}) {
     let disposed=false,url='',revision=-1,status=null,icon=null,request=0,frame=0;
     const window=document.defaultView;
     const ownedAttribute='data-chatgpt-notifier-status',retiredAttribute='data-chatgpt-notifier-status-retired';
@@ -74,7 +74,7 @@ globalThis.ChatGPTStatusIndicator=Object.freeze({
     function render() {
       if(!active())return;
       const root=document.querySelector('[data-app-shell-active-page="true"]')||document;
-      const interrupted=Boolean(url)&&Array.from(root.querySelectorAll('[role="status"] .text-chatgpt-recovery')).some(node=>node.isConnected&&!node.closest('[hidden],[inert],[aria-hidden="true"],[data-app-shell-active-page="false"]')&&node.getClientRects().length);
+      const interrupted=Boolean(url)&&(hasVisibleError()||Array.from(root.querySelectorAll('[role="status"] .text-chatgpt-recovery')).some(node=>node.isConnected&&!node.closest('[hidden],[inert],[aria-hidden="true"],[data-app-shell-active-page="false"]')&&node.getClientRects().length));
       if(!interrupted&&(!status||status.kind==='loading'&&(loadFailureVisible()||composerActivity()==='idle'&&!hasActiveRequest(url,status.eventAt)))) {icon?.remove();icon=null;restoreNativeIcons();return;}
       if(!document.head)return;
       maskNativeIcons();
@@ -107,7 +107,7 @@ globalThis.ChatGPTStatusIndicator=Object.freeze({
       if(canonical(getUrl())!==url)void refresh();else render();
     });
     const pageObserver=new window.MutationObserver(()=>{if(canonical(getUrl())===url)render();});
-    pageObserver.observe(document.documentElement,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['hidden','aria-hidden','inert']});
+    pageObserver.observe(document.documentElement,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['hidden','aria-hidden','inert','class','role','style']});
     observeHead();
     if(!observingHead)observer.observe(document,{childList:true,subtree:true});
     const route=()=>{void refresh();};
