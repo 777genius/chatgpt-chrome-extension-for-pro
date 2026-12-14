@@ -136,7 +136,23 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
       record=await commitHandoffTitle(tabId,record,next,{kind:'handoff.title_no_click_recovered',operationId:id,sourceUrl:record.sourceUrl,
         targetUrl:record.targetUrl});
     }
-    const noSaveIntent=!Object.hasOwn(record,'previousTitle')&&!Object.hasOwn(record,'titleSaveStartedAt');
+    const noSaveIntent=!record.titleInlineSaveIntent&&!Object.hasOwn(record,'previousTitle')&&!Object.hasOwn(record,'titleSaveStartedAt');
+    // This exact native refusal occurs before opening any rename UI. Older
+    // versions made it terminal even when readiness merely remounted.
+    if(record.titleStatus==='failed'&&record.titleReason==='chat-not-ready'&&noSaveIntent&&
+        typeof record.titlePreparationTitle==='string') {
+      const tab=await chrome.tabs.get(tabId);
+      if(ChatGPTHandoffTitle.chatUrl(tab.url)!==url)return {ok:true,skipped:true};
+      const [checked]=await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:controlChatTitle,
+        args:[{action:'inspect',url,operationId:id,title:record.naming.title}]});
+      if(!checked?.result?.ok||checked.result.title!==record.titlePreparationTitle)return {ok:true,skipped:true};
+      if(checked.result.modalOpen!==false)return {ok:true,waiting:true,retryable:true};
+      if(JSON.stringify((await chrome.storage.local.get(key))[key])!==JSON.stringify(record))
+        return {ok:false,reason:'Передача изменилась'};
+      record=await commitHandoffTitle(tabId,record,{...record,titleStatus:'waiting',titlePreparationVersion:1,
+        titleRetryable:true,titleRetryAfter:0},{kind:'handoff.title_no_click_recovered',operationId:id,
+        sourceUrl:record.sourceUrl,targetUrl:record.targetUrl});
+    }
     const recoverFailed=record.titleStatus==='failed'&&recoverTemporaryTarget&&targetAlias&&noSaveIntent&&
       record.titleReason==='Открыт другой чат; переименование отменено';
     if(record.titleStatus==='failed'&&!recoverFailed)return {ok:true,skipped:true};
@@ -163,13 +179,14 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
           throw error;
         }
       }
-      if(record.titlePrepareAttempts>=3||Date.now()<record.titleRetryAfter)return {ok:true,waiting:true,retryable:record.titlePrepareAttempts<3};
+      if(Date.now()<record.titleRetryAfter)return {ok:true,waiting:true,retryable:true};
     }
     if ((!url&&!targetAlias) || url===ChatGPTHandoffTitle.chatUrl(record.sourceUrl)) return {ok:false,reason:'Не сохранён адрес нового чата'};
     if(targetAlias&&!noSaveIntent)return {ok:false,reason:'Предыдущая попытка переименования не подтверждена; повторная запись отключена'};
     const pending={id,url,title:record.naming.title,requestId:null,ack:false,failure:''};
     let deadline=0;
-    const previousAttempts=record.titlePrepareAttempts||0;
+    let previousAttempts=record.titlePrepareAttempts||0;
+    const passiveReadiness=record.titleStatus==='waiting'&&previousAttempts>=3;
     const notReady=reason=>Object.assign(new Error(reason),{titleRetryable:true});
     const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
     async function update(titleStatus,extra={},additionalRecords={}) {
@@ -188,6 +205,29 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
       return result[0]?.result||{ok:false,reason:'Страница не ответила'};
     }
     try {
+      if(passiveReadiness) {
+        // Exhausting a preparation window is not a terminal native outcome.
+        // Existing background/focus events may make one read-only observation;
+        // an unavailable page never starts another polling/menu job here.
+        const snapshot=await probe('inspect');
+        if(snapshot.ok&&typeof record.titlePreparationTitle==='string'&&snapshot.title!==record.titlePreparationTitle)
+          throw new Error('Название изменилось во время ожидания; переименование отменено');
+        const wasUnavailable=record.titleNativeReadinessUnavailable===true||
+          ['Новый чат ещё не готов к переименованию','chat-not-ready'].includes(record.titleReason);
+        const unavailable=snapshot.ok&&(!snapshot.ready||snapshot.streaming===true);
+        if(!snapshot.ok||!snapshot.ready||snapshot.streaming||snapshot.modalOpen!==false||
+            !wasUnavailable||(record.titleReadinessRecoveries||0)>=1) {
+          await update('waiting',{titleRetryable:true,titleRetryAfter:Date.now()+300000,
+            ...(unavailable?{titleNativeReadinessUnavailable:true}:{})});
+          return {ok:true,waiting:true,retryable:true};
+        }
+        // A still-ready header with a missing Rename item is not a new
+        // capability. Permit only one bounded window after observed native
+        // unavailability; exact new Goal/completion opportunities stay separate.
+        await update('waiting',{titlePrepareAttempts:0,titleRetryable:true,titleRetryAfter:0,titleReason:'',
+          titleNativeReadinessUnavailable:false,titleReadinessRecoveries:(record.titleReadinessRecoveries||0)+1});
+        previousAttempts=0;
+      }
       await update('waiting',{titlePreparationVersion:1,titlePrepareAttempts:(record.titlePrepareAttempts||0)+1,titleRetryable:false,
         ...(goalOperationId?{titleLastGoalProbeOperationId:goalOperationId}:{})});
       // A conversation URL may be allocated before the server exposes actions.
@@ -241,9 +281,9 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
         if(Date.now()>=deadline)throw notReady('Истекло время подготовки переименования');
         let result;
         do {if(Date.now()>=deadline)throw notReady('Истекло время подготовки переименования');result=await probe(action,{previousTitle});if(!result.ok&&result.retryable)await wait(250);} while(!result.ok&&result.retryable&&Date.now()<deadline);
-        if(!result.ok)throw result.retryable?notReady(result.reason):new Error(result.reason);
+        if(!result.ok)throw result.retryable||action==='open'&&result.reason==='chat-not-ready'?notReady(result.reason):new Error(result.reason);
         if(result.saveIntentRequired) {
-          if(goalOperationId)deadline=Date.now()+60000;
+          deadline=Date.now()+60000;
           await update('saving',{previousTitle,titleSaveStartedAt:Date.now(),titleInlineSaveIntent:true});
           pendingTitles.set(tabId,pending);
           result=await probe(action,{previousTitle});
@@ -255,7 +295,7 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
       if(Date.now()>=deadline)throw notReady('Истекло время подготовки переименования');
       // Menu and form preparation share the short Goal delivery deadline.
       // Once prepared, a native save and its ACK retain their full window.
-      if(goalOperationId)deadline=Date.now()+60000;
+      if(record.titleStatus!=='saving')deadline=Date.now()+60000;
       if(record.titleStatus!=='saving')await update('saving',{previousTitle,titleSaveStartedAt:Date.now()});
       pendingTitles.set(tabId,pending);
       let saved;
@@ -292,9 +332,9 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
             titlePrepareAttempts:previousAttempts,titleRetryAfter:0});
           return {ok:true,waiting:true,retryable:true,reason:String(error.message||error)};
         }
-        const retryable=record.titlePrepareAttempts<3;
-        await update('waiting',{titleReason:String(error.message||error),titleRetryable:retryable,titleRetryAfter:Date.now()+10000});
-        return {ok:true,waiting:true,retryable,reason:String(error.message||error)};
+        await update('waiting',{titleReason:String(error.message||error),titleRetryable:true,
+          titleRetryAfter:Date.now()+(record.titlePrepareAttempts>=3?300000:10000)});
+        return {ok:true,waiting:true,retryable:true,reason:String(error.message||error)};
       }
       await update('failed',{titleReason:String(error.message||error)});
       return {ok:false,reason:String(error.message||error)};

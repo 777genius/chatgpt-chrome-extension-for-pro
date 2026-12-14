@@ -23,7 +23,8 @@ for(const reject of [false,true]) {
  if(reject)f.pending[0].reject(Error('Synthetic transient worker failure'));else f.pending[0].resolve({ok:false});
  await f.flush();assert.equal(f.ctx.retryRestoredPath,'','a failed read is never a restored state');
  assert.equal(f.state(),undefined,'a transport failure must not fabricate a permanent retry block');
- assert.ok((f.scheduled.at(-1)??0)>=30000,'failure observation is backed off');
+ assert.equal(f.scheduled.at(-1),0,'a failed read schedules an immediate notification-only observation');
+ assert.ok(f.ctx.retryRestoreNextAt>=130000,'another storage read remains backed off');
  for(let i=0;i<5;i++)f.ready();await f.flush();
  assert.equal(f.pending.length,1,'mutations cannot bypass the failure backoff');
  f.advance();f.ready();await f.flush();f.pending[1].resolve({ok:true,state:{blocked:false,remainingRetries:2}});await f.flush();

@@ -218,6 +218,7 @@ function reduceRetrySummary(retryByChat, event) {
         state.lastAttemptId!==event.attemptId||state.lastPromptKey!==event.promptKey||
         (state.cancelledRecoveries||0)>=2)return retryByChat;
     return {...retryByChat,[chatId]:{...state,preparationRecovered:true,
+      ...(event.legacyRetryProof?.kind==='confirmed-goal'?{lastPromptKey:'',lastAttemptId:''}:{}),
       cancelledRecoveries:(state.cancelledRecoveries||0)+1}};
   }
   if(event.kind==='retry.late_recovered') {
@@ -516,6 +517,77 @@ function recordCanonicalRequestSource({tabId,url,expectedCheckpoint,nextCheckpoi
   journalQueue=work;
   return work.catch(error=>{if(!error?.journalPolicy)rememberJournalFailure(error);throw error;});
 }
+// A positively confirmed Goal send is a distinct successor to an old retry
+// whose native user identity was never retained. This observes that successor;
+// it never releases the old consumed claim or certifies its unknown outcome.
+async function proveConfirmedGoalRetry(url,tabId,proof,binding,expectedMeta=null) {
+  if(proof?.kind!=='confirmed-goal'||retryDraftUrl(url)!==url||!proof.goalId||!proof.priorOperationId||
+      !proof.userId||proof.requestId!==binding.requestId||String(proof.startedAt)!==String(binding.attemptId)||
+      proof.promptKey!==binding.promptKey||typeof proof.userText!=='string'||proof.userText.length>10000)return false;
+  if(binding.kind==='retry.cancelled_recovered'&&(typeof proof.cancelledOperationId!=='string'||!proof.cancelledOperationId||
+      proof.cancelledOperationId!==binding.operationId))return false;
+  const cpKey='chatgpt-completion-checkpoint:'+tabId,goalKey='chatgpt-goal:'+url;
+  const saved=await chrome.storage.local.get([cpKey,goalKey]),cp=saved[cpKey],goal=saved[goalKey];
+  if(JSON.stringify(cp)!==JSON.stringify(proof.checkpoint)||cp?.schema!==1||cp.state!=='active'||cp.url!==url||
+      cp.promptKey!==binding.promptKey||cp.requestId!==proof.requestId||cp.startedAt!==proof.startedAt||
+      cp.requestSequence!==proof.requestSequence||cp.nativeUserId!==proof.userId||cp.submittedUserId!==proof.userId||
+      !/^[a-z0-9-]{16,64}$/i.test(cp.submittedUserId||'')||cp.nativeUserSentAtMs!==proof.userSentAtMs||
+      !Number.isFinite(proof.userSentAtMs)||Math.abs(proof.userSentAtMs-proof.startedAt)>10000||
+      goal?.id!==proof.goalId||!['waiting','recovering'].includes(goal.phase)||goal.pauseRequested||goal.stopRequested||goal.manualOverride||
+      goal.expectedPromptKey!==binding.promptKey||goal.lastConfirmedOperation?.id!==proof.priorOperationId||
+      goal.lastConfirmedOperation.tabId!==tabId||goal.operation||goal.manualPending||goal.handoffPending)return false;
+  let journal;try {journal=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,
+    {url,tabIds:[tabId],goalId:proof.goalId,operationId:proof.priorOperationId});}catch{return false;}
+  if(expectedMeta&&(journal.head!==expectedMeta.sequence||journal.meta.startedAt!==expectedMeta.startedAt))return false;
+  const own=journal.events.filter(e=>e.operationId===proof.priorOperationId),one=kind=>{
+    const rows=own.filter(e=>e.kind===kind);return rows.length===1?rows[0]:null;};
+  const intent=one('goal.send_intent'),grant=one('send.authorized'),request=one('request.started'),sent=one('send.dispatched'),
+    clicked=one('goal.clicked'),confirmed=one('goal.confirmed');
+  if(!intent||!grant||!request||!sent||!clicked||!confirmed||own.some(e=>e.tabId!==tabId||e.sourceUrl!==url||e.goalId&&e.goalId!==proof.goalId)||
+      intent.goalId!==proof.goalId||confirmed.goalId!==proof.goalId||confirmed.promptKey!==binding.promptKey||
+      request.sequence!==proof.requestSequence||request.requestId!==proof.requestId||request.eventAt!==proof.startedAt||
+      !(intent.sequence<grant.sequence&&grant.sequence<request.sequence&&grant.sequence<sent.sequence&&
+        sent.sequence<clicked.sequence&&clicked.sequence<confirmed.sequence&&request.sequence<confirmed.sequence)||
+      typeof grant.text!=='string'||!grant.text||intent.text!==grant.text||
+      grant.text!==(sent.requestedText===undefined?sent.text:sent.requestedText)||
+      ![sent.text,sent.requestedText].includes(proof.userText))return false;
+  const wire=requestWireSource(request),typed=journal.events.find(e=>e.sequence===cp.sourceBindingSequence);
+  if(wire&&(wire!==url||request.wireUserId!==proof.userId))return false;
+  const typedSource=typed?.kind==='request.source_bound'&&typed.schema===1&&typed.sequence>request.sequence&&
+    typed.operationId===proof.priorOperationId&&typed.tabId===tabId&&typed.requestSequence===request.sequence&&
+    typed.requestId===proof.requestId&&typed.startedAt===proof.startedAt&&typed.userId===proof.userId&&
+    typed.nativeUserSentAtMs===proof.userSentAtMs&&typed.sourceUrl===url&&typed.promptKey===binding.promptKey&&typed.proof==='captured-native-user';
+  if(proof.nativeConversationId!==new URL(url).pathname.split('/').at(-1)&&
+      !(/^local-chatgpt:[a-z0-9-]+$/.test(proof.nativeConversationId||'')&&(wire===url&&request.wireUserId===proof.userId||typedSource)))return false;
+  let foreign;try {foreign=await ChatGPTGoalRecoveryJournal.foreignSuffixEvents({storage:chrome.storage.local,url,tabId,
+    fence:{requestSequence:request.sequence,requestId:request.requestId,startedAt:request.eventAt,userId:proof.userId},
+    meta:journal.meta,goalId:proof.goalId,operationId:proof.priorOperationId});}catch{return false;}
+  const foreignRequests=new Set(foreign.requestSequences);
+  // Retained operation events omit unrelated routes. Captured wire routing
+  // can contradict those routes, so inspect the exact request suffix too.
+  for(let first=request.sequence+1;first<=journal.head;first+=50) {
+    const keys=Array.from({length:Math.min(50,journal.head-first+1)},(_,i)=>JOURNAL_PREFIX+String(first+i).padStart(12,'0'));
+    const rows=await chrome.storage.local.get(keys);
+    for(let i=0;i<keys.length;i++) {
+      const e=rows[keys[i]];
+      if(!e||e.sequence!==first+i||e.previousWriteError)return false;
+      if(e.kind==='request.started'&&(e.tabId===tabId||retryDraftUrl(e.sourceUrl)===url||retryDraftUrl(e.observedTabUrl)===url||
+          requestWireSource(e)===url||!retryDraftUrl(e.sourceUrl)&&!retryDraftUrl(e.observedTabUrl)&&!foreignRequests.has(e.sequence)))return false;
+    }
+  }
+  if(proof.cancelledOperationId) {
+    const cancelled=journal.events.filter(e=>e.operationId===proof.cancelledOperationId);
+    const oneCancelled=kind=>cancelled.filter(e=>e.kind===kind);
+    const duplicate=oneCancelled('retry.duplicate_suppressed'),cancel=oneCancelled('retry.cancelled'),finished=oneCancelled('retry.finished');
+    if(cancelled.length!==3||duplicate.length!==1||cancel.length!==1||finished.length!==1||
+        cancelled.some(e=>e.tabId!==tabId||e.sourceUrl!==url||e.requestId!==undefined&&e.requestId!==proof.requestId||
+          e.attemptId!==undefined&&e.attemptId!==String(proof.startedAt))||
+        !(request.sequence<duplicate[0].sequence&&duplicate[0].sequence<cancel[0].sequence&&cancel[0].sequence<finished[0].sequence)||
+        duplicate[0].requestId!==proof.requestId||finished[0].clicked!==false||finished[0].confirmed!==false)return false;
+  }
+  return JSON.stringify(await chrome.storage.local.get([cpKey,goalKey]))===JSON.stringify(saved)&&
+    retryDraftUrl((await chrome.tabs.get(tabId)).url)===url;
+}
 function appendJournal(event, tab = {}, options = {}) {
   if(['handoff.unspent_token_revoked','request.source_bound'].includes(event?.kind))return Promise.reject(Object.assign(
     Error('Handoff token revocation requires the internal writer'),{journalPolicy:true,code:'HANDOFF_TOKEN_INTERNAL'}));
@@ -721,6 +793,9 @@ function appendJournal(event, tab = {}, options = {}) {
           confirmed.confirmation==='native-user-and-request'&&confirmed.newPromptKey===binding.promptKey&&
           finished.clicked===true&&finished.confirmed===true);
       }
+      if(proof.kind==='confirmed-goal')return (binding!==event||event.kind!=='retry.planned'||
+        Number.isFinite(proof.observedAt)&&Date.now()>=proof.observedAt&&Date.now()-proof.observedAt<=3000)&&
+        await proveConfirmedGoalRetry(retrySource,tabId,proof,binding,meta);
       let seenSuperseded=0;
       for(let first=proof.requestSequence;first<=meta.sequence;first+=RETRY_MIGRATION_BATCH_SIZE) {
         const keys=[];
@@ -847,6 +922,10 @@ function appendJournal(event, tab = {}, options = {}) {
           (state.cancelledRecoveries||0)>=2||retryPreparingByChat[retrySource]||handoffSourceClaims[retrySource]||
           Object.values(active).some(a=>a&&(a.sourceUrl===retrySource||a.chatUrl===retrySource)))
         throw Object.assign(new Error('Отменённый повтор изменился до восстановления'),{journalPolicy:true,code:'RETRY_CANCELLED_RACE'});
+      if(event.legacyRetryProof?.kind==='confirmed-goal'&&(savedDraft||event.operationId!==event.legacyRetryProof.cancelledOperationId||
+          !Number.isFinite(event.legacyRetryProof.observedAt)||Date.now()<event.legacyRetryProof.observedAt||Date.now()-event.legacyRetryProof.observedAt>3000||
+          !await proveConfirmedGoalRetry(retrySource,tabId,event.legacyRetryProof,event,meta)))
+        throw Object.assign(new Error('Отменённый повтор не подтверждён'),{journalPolicy:true,code:'RETRY_CANCELLED_RACE'});
     }
     if(event.kind==='retry.late_recovered') {
       if(!Number.isInteger(event.expectedSequence)||meta.sequence!==event.expectedSequence)
@@ -1121,7 +1200,8 @@ function appendJournal(event, tab = {}, options = {}) {
       expected:meta.retryByChat?.[journalChatId(retrySource)]}:null;
     const protectedDraftClaim=event.kind==='draft.restore_intent'&&unknownDraftClaim;
     const protectedUrl=goalCAS?.url||(protectedGoalGrant?active[tabId]?.chatUrl:null)||
-      (protectedRetryGrant?active[tabId]?.sourceUrl:null)||retryCAS?.url||(protectedDraftClaim?retrySource:null);
+      (protectedRetryGrant?active[tabId]?.sourceUrl:null)||retryCAS?.url||(protectedDraftClaim?retrySource:null)||
+      (['retry.planned','retry.cancelled_recovered'].includes(event.kind)&&event.legacyRetryProof?.kind==='confirmed-goal'?retrySource:null);
     const protectedIngressChanged=()=>journalIngressChanged(ingressAtEnqueue,tabId,protectedUrl,meta.tabs)||
       protectedGoalGrant&&(ingressAtEnqueue.tabs.get(protectedAnchorTab)||0)!==(journalIngressByTab.get(protectedAnchorTab)||0);
     const grantRace=()=>Object.assign(new Error('Запрос изменился до разрешения автоповтора'),{journalPolicy:true,code:'RETRY_GRANT_RACE'});

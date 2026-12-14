@@ -8,7 +8,7 @@ type Completion = { tabId: number; url: string; requestId: string; statusCode: n
 type ProbeOptions = { action: string; url: string; operationId: string; title: string; previousTitle?: string };
 type Result = {ok: boolean; reason?: string; clicked?: boolean; ready?: boolean; waiting?:boolean;retryable?:boolean; streaming?:boolean; title?: string; conversationId?: string};
 type Stored = {id: string; stage: string; sourceUrl: string; targetUrl: string; sentAt: number; naming: unknown; titleStatus?: string; titleReason?: string; previousTitle?: string; titleSaveStartedAt?: number; titlePreviousTargetUrl?: string; titleTargetAlias?: string; titleRetryable?:boolean;titleRetryAfter?:number;titlePrepareAttempts?:number;titlePreparationVersion?:number;titlePreparationTitle?:string;titleRefusalRetries?:number};
-type Mode = 'late-ack' | 'success' | 'no-ack' | 'failed-ack' | 'wrong-request' | 'wrong-path' | 'split-utf8' | 'wrong-cache' | 'missing-cache' | 'error-cache' | 'unsaved' | 'navigate' | 'deadline' | 'optimistic' | 'temporary-to-server' | 'wrong-alias' | 'query-normalization' | 'plural' | 'plural-post' | 'plural-wrong-id' | 'plural-wrong-title' | 'plural-failed-ack' | 'plural-get' | 'plural-wrong-tab' | 'native' | 'native-wrong-id' | 'native-wrong-title' | 'native-patch' | 'native-failed-ack' | 'native-wrong-tab' | 'streaming' | 'late-menu' | 'no-header' | 'sidebar-no-header' | 'sidebar-hidden-no-header' | 'sidebar-outside-header' | 'sidebar-menu' | 'sidebar-svg' | 'sidebar-inline' | 'sidebar-inline-blur' | 'sidebar-inline-blur-delayed' | 'sidebar-inline-blur-late-request' | 'sidebar-inline-no-ack' | 'sidebar-inline-owner-edit' | 'sidebar-hidden' | 'sidebar-wrong-chat' | 'sidebar-hidden-delayed-cancel' | 'sidebar-modal' | 'sidebar-native-title' | 'sidebar-stale-visible' | 'sidebar-stale-title' | 'sidebar-stale-no-ack' | 'sidebar-stale-failed-ack';
+type Mode = 'readiness-race' | 'late-ack' | 'success' | 'no-ack' | 'failed-ack' | 'wrong-request' | 'wrong-path' | 'split-utf8' | 'wrong-cache' | 'missing-cache' | 'error-cache' | 'unsaved' | 'navigate' | 'deadline' | 'optimistic' | 'temporary-to-server' | 'wrong-alias' | 'query-normalization' | 'plural' | 'plural-post' | 'plural-wrong-id' | 'plural-wrong-title' | 'plural-failed-ack' | 'plural-get' | 'plural-wrong-tab' | 'native' | 'native-wrong-id' | 'native-wrong-title' | 'native-patch' | 'native-failed-ack' | 'native-wrong-tab' | 'streaming' | 'late-menu' | 'no-header' | 'sidebar-no-header' | 'sidebar-hidden-no-header' | 'sidebar-outside-header' | 'sidebar-menu' | 'sidebar-svg' | 'sidebar-inline' | 'sidebar-inline-blur' | 'sidebar-inline-blur-delayed' | 'sidebar-inline-blur-late-request' | 'sidebar-inline-no-ack' | 'sidebar-inline-owner-edit' | 'sidebar-hidden' | 'sidebar-wrong-chat' | 'sidebar-hidden-delayed-cancel' | 'sidebar-modal' | 'sidebar-native-title' | 'sidebar-stale-visible' | 'sidebar-stale-title' | 'sidebar-stale-no-ack' | 'sidebar-stale-failed-ack';
 const sourceUrl = 'https://chatgpt.com/c/source';
 const targetUrl = 'https://chatgpt.com/c/target';
 const temporaryUrl='https://chatgpt.com/c/local-chatgpt%3Alocal-target-id';
@@ -21,7 +21,7 @@ const scripts = ['handoff-title.js','chat-title-probe.js','handoff-renamer.js'].
 function harness(mode: Mode = 'success') {
   const {document,window} = parseHTML(`<html><head><title>${evidence.title}</title></head><body>${evidence.header}<main><form data-composer-body><div contenteditable="true">Owner draft\nKeep this exact</div><button type="submit">Send</button></form></main></body></html>`);
   Object.defineProperty(window.HTMLElement.prototype,'getClientRects',{value(){return this.hidden ? [] : [{width:240,height:32}];},configurable:true});
-  let time = 100;
+  let time = 100, inspections = 0, readinessRaced = false;
   const location = {href:mode==='temporary-to-server'?temporaryUrl:mode==='query-normalization'?`${targetUrl}/?model=pro#latest`:targetUrl};
   const events: Record<string,unknown>[] = [];
   const storage: Record<string,unknown> = {};
@@ -167,6 +167,8 @@ function harness(mode: Mode = 'success') {
           readiness.isReady=time>=69100;
           if(args[0].action!=='inspect')time+=250;
         }
+        if(args[0].action==='inspect')inspections++;
+        if(mode==='readiness-race'&&args[0].action==='open'&&!readinessRaced){readinessRaced=true;readiness.isReady=false;}
         return [{result:func(args[0])}];
       }}
     }});
@@ -179,7 +181,7 @@ function harness(mode: Mode = 'success') {
   return {rename,probe,events,storage,storageWrites,document,location,handoffWrites,
     onJournal:(hook:typeof journalHook)=>{journalHook=hook;},
     advance(ms:number){time+=ms;},allowReady(){readiness.isReady=true;readiness.isStreaming=false;(share as unknown as HTMLButtonElement).disabled=false;},allowMenu(){menuReady=true;},
-    get record(){return storage['handoff:7'] as Stored;},get time(){return time;},get opened(){return opened;},get selected(){return selected;},get saved(){return saved;},get sent(){return sent;},get clickAt(){return clickAt;}};
+    setNativeReady(value:boolean){readiness.isReady=value;},get inspections(){return inspections;},get record(){return storage['handoff:7'] as Stored;},get time(){return time;},get opened(){return opened;},get selected(){return selected;},get saved(){return saved;},get sent(){return sent;},get clickAt(){return clickAt;}};
 }
 
 {
@@ -457,9 +459,14 @@ for(const mode of ['streaming','late-menu'] as const) {
 {
   const h=harness('unsaved');
   for(let i=0;i<3;i++){await h.rename();h.advance(10000);}
-  assert.equal(h.record.titlePrepareAttempts,3);assert.equal(h.record.titleRetryable,false);
-  h.allowReady();const before=h.time;
-  await h.rename();assert.equal(h.time,before);assert.equal(h.opened,0);assert.equal(h.saved,0,'exhausted preparation never starts an unbounded background job');
+  assert.equal(h.record.titlePrepareAttempts,3);assert.equal(h.record.titleRetryable,true);
+  h.advance(300000);const before=h.time,inspections=h.inspections;
+  await h.rename();assert.equal(h.time,before);assert.equal(h.inspections,inspections+1,'exhausted preparation makes only one passive readiness observation');
+  assert.equal(h.opened,0);assert.equal(h.saved,0);assert.equal(h.record.titlePrepareAttempts,3);
+  await h.rename();assert.equal(h.inspections,inspections+1,'duplicate events obey the passive cooldown');
+  h.allowReady();h.advance(300000);await h.rename();
+  assert.equal(h.record.titleStatus,'confirmed');assert.equal(h.saved,1,'late concrete native readiness can prepare exactly one save');
+  await h.rename();assert.equal(h.saved,1);
 }
 {
   const h=harness('unsaved');
@@ -687,7 +694,7 @@ for(const mode of ['sidebar-stale-no-ack','sidebar-stale-failed-ack'] as const){
 // The rename job shares the handoff writer without holding it during native
 // ACK waits. A replaced handoff can never be restored by an older title write.
 for(const phase of ['waiting','saving','confirmed']) {
- const h=harness();const replacement={...h.record,id:'newer-handoff',stage:'navigating',targetUrl:'https://chatgpt.com/c/next'};
+ const h=harness();const replacement=structuredClone({...h.record,id:'newer-handoff',stage:'navigating',targetUrl:'https://chatgpt.com/c/next'});
  let raced=false;
  h.onJournal(event=>{if(!raced&&event.kind==='handoff.title_'+phase){raced=true;h.storage['handoff:7']=structuredClone(replacement);}});
  const result=await h.rename();
@@ -716,4 +723,73 @@ for(const phase of ['waiting','saving','confirmed']) {
  await h.rename();
  assert.equal(h.saved,0);assert.equal(h.opened,0);
  assert.equal(h.record.titleSaveStartedAt,100,'uncertain inline blur/save intent cannot be erased by preparation recovery');
+}
+
+// Losing native readiness after inspect is an explicit pre-open refusal.
+{
+ const h=harness('readiness-race');const first=await h.rename();
+ assert.equal(first.waiting,true);assert.equal(first.retryable,true);assert.equal(h.opened,0);assert.equal(h.saved,0);
+ assert.equal(h.record.titleSaveStartedAt,undefined);h.allowReady();h.advance(10000);
+ await h.rename();assert.equal(h.record.titleStatus,'confirmed');assert.equal(h.saved,1);
+}
+// Legacy pre-open failures may resume only without any durable save intent.
+for(const unsafe of [false,'previousTitle','titleSaveStartedAt','titleInlineSaveIntent'] as const){
+ const h=harness();Object.assign(h.record,{titleStatus:'failed',titleReason:'chat-not-ready',titlePreparationTitle:h.document.title});
+ if(unsafe)(h.record as any)[unsafe]=unsafe==='titleInlineSaveIntent'?true:100;
+ await h.rename();assert.equal(h.saved,unsafe?0:1);assert.equal(h.opened,unsafe?0:1);
+}
+for(const change of ['owner-title','foreign-modal','new-handoff','route'] as const){
+ const h=harness('unsaved');for(let i=0;i<3;i++){await h.rename();h.advance(10000);}
+ h.allowReady();h.advance(300000);h.record.titlePreparationTitle=h.document.title;
+ if(change==='owner-title')h.document.title='Owner changed title';
+ if(change==='foreign-modal'){const modal=h.document.createElement('div');modal.setAttribute('role','dialog');modal.setAttribute('aria-modal','true');h.document.body.append(modal);}
+ if(change==='new-handoff')h.record.id='replacement-handoff';
+ if(change==='route')h.location.href='https://chatgpt.com/c/other';
+ await h.rename();assert.equal(h.saved,0,change);assert.equal(h.opened,0,change);
+}
+
+// The real content trigger can run before the native first response settles,
+// including when no legacy Stop test-id is mounted. Native streaming wins;
+// a later completion/focus trigger observes readiness and saves only once.
+{
+ const h=harness('streaming'),content=readFileSync('extension/content-script.js','utf8');
+ const first=content.indexOf('  async function renameHandoff() {'),last=content.indexOf('  function errorTextForAlert(',first);
+ assert.ok(first>0&&last>first);let calls=0;
+ const ctx=createContext({URL,location:h.location,document:h.document,handoffRecord:h.record,
+  isGenerating:()=>false,notifyOperationWarning:()=>{},runtimeMessage:async(message:{type:string})=>{
+   assert.equal(message.type,'CHATGPT_HANDOFF_RENAME');calls++;return h.rename();
+  }});
+ runInContext(readFileSync('extension/handoff-title.js','utf8'),ctx);runInContext(content.slice(first,last),ctx);
+ await runInContext('renameHandoff()',ctx);assert.equal(h.saved,0);assert.equal(h.opened,0);
+ assert.equal(h.record.titlePrepareAttempts,0,'native streaming does not consume preparation');
+ h.allowReady();await runInContext('renameHandoff()',ctx);
+ assert.equal(h.saved,1);assert.equal(h.record.titleStatus,'confirmed');
+ await runInContext('renameHandoff()',ctx);assert.equal(h.saved,1);assert.equal(calls,2,'confirmed content trigger is idempotent');
+}
+
+
+// A permanently ready header is not new evidence that an unsupported menu
+// gained Rename. Passive checks cannot renew intrusive preparation forever.
+{
+ const h=harness('late-menu');for(let i=0;i<3;i++){await h.rename();h.advance(10000);}
+ const opened=h.opened;assert.equal(opened,3);
+ for(let i=0;i<4;i++){h.advance(300000);const probes=h.inspections;await h.rename();assert.equal(h.inspections,probes+1);assert.equal(h.opened,opened);}
+ h.setNativeReady(false);h.advance(300000);await h.rename();assert.equal(h.opened,opened);
+ h.allowReady();h.allowMenu();h.advance(300000);await h.rename();
+ assert.equal(h.saved,1,'a proven native not-ready to ready transition permits one bounded recovery window');
+}
+{
+ const h=harness('late-menu');for(let i=0;i<3;i++){await h.rename();h.advance(10000);}
+ h.setNativeReady(false);h.advance(300000);await h.rename();h.allowReady();h.advance(300000);
+ for(let i=0;i<3;i++){await h.rename();h.advance(10000);}
+ const opened=h.opened;assert.equal(opened,6,'one readiness recovery retains a bounded menu budget');
+ h.setNativeReady(false);h.advance(300000);await h.rename();h.allowReady();h.advance(300000);await h.rename();
+ assert.equal(h.opened,opened,'unsupported UI cannot recycle readiness recovery windows');assert.equal(h.saved,0);
+}
+
+for(const change of ['missing-baseline','owner-title'] as const){
+ const h=harness();Object.assign(h.record,{titleStatus:'failed',titleReason:'chat-not-ready'});
+ if(change==='owner-title'){h.record.titlePreparationTitle=h.document.title;h.document.title='Owner changed title';}
+ await h.rename();assert.equal(h.opened,0,change);assert.equal(h.saved,0,change);
+ assert.equal(h.record.titleStatus,'failed','legacy refusal cannot acquire a new owner-title baseline');
 }

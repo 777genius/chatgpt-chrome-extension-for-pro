@@ -2663,10 +2663,57 @@ async function restoreUnknownRetryDraft(tabId,url) {
 // Re-arm only a positively unclicked retry against the same failed native
 // reasoning turn. This records permission to observe again; the ordinary
 // retry coordinator still owns the next draft backup and the only send.
+async function prepareConfirmedGoalRetryEvent(event,tabId,url) {
+  const ingress=journalIngressSnapshot(tabId,url);
+  if(await latestRequestReceipt(tabId))return null;
+  const checkpoint=await completionCheckpointRead(tabId),goal=await goalController.get(url),observedAt=Date.now();
+  const live=()=>Date.now()-observedAt<=3000&&ingress&&goalRecoveryProof([ingress],url)();
+  const probe=async()=>{
+    const [turn]=await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectCompletedTurn,args:[url,true]});
+    const [error]=await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:inspectChatError,args:[0,false]});
+    return {turn:turn?.result,error:error?.result};
+  };
+  const native=await probe(),n=native.turn;
+  if(!n?.ok||n.isLatest!==true||n.isReadOnly!==false||n.nativeUserRequestIdentity!==true||n.hasError!==true||
+      n.promptKey!==event.promptKey||n.userSentAtMs!==n.lastUserSentAtMs||native.error?.action!=='retry'||
+      native.error.deliveryUserSentAtMs!==n.userSentAtMs||!live())return null;
+  const proof={kind:'confirmed-goal',goalId:goal?.id,priorOperationId:goal?.lastConfirmedOperation?.id,
+    requestId:event.requestId,startedAt:checkpoint?.startedAt,requestSequence:checkpoint?.requestSequence,
+    promptKey:n.promptKey,userId:n.userId,userText:n.userText,userSentAtMs:n.userSentAtMs,
+    nativeConversationId:n.nativeConversationId,checkpoint,observedAt,
+    ...(event.kind==='retry.cancelled_recovered'?{cancelledOperationId:event.operationId}:{})};
+  if(!await proveConfirmedGoalRetry(url,tabId,proof,event))return null;
+  const fresh=await probe();
+  if(['userId','promptKey','userText','userSentAtMs','lastUserSentAtMs','nativeConversationId','nativeUserRequestIdentity','hasError','isLatest','isReadOnly']
+      .some(field=>fresh.turn?.[field]!==n[field])||fresh.turn?.ok!==true||fresh.error?.action!=='retry'||
+      fresh.error.deliveryUserSentAtMs!==n.userSentAtMs||!live()||await latestRequestReceipt(tabId)||
+      JSON.stringify(await completionCheckpointRead(tabId))!==JSON.stringify(checkpoint)||
+      JSON.stringify(await goalController.get(url))!==JSON.stringify(goal)||ChatGPTHandoffTitle.chatUrl((await chrome.tabs.get(tabId)).url)!==url)return null;
+  return {...event,retryUserId:n.userId,legacyRetryProof:proof};
+}
+
 async function recoverCancelledReasoningRetry(tabId,url,recheck=0) {
   const state=await readRetryState(url);
   if(!state||state.blocked||state.terminal||state.remainingRetries===0||
       state.preparationRecovered||(state.cancelledRecoveries||0)>=2||!state.lastAttemptId||!state.lastPromptKey)return state;
+  const checkpoint=await completionCheckpointRead(tabId),goal=await goalController.get(url);
+  if(checkpoint?.state==='active'&&checkpoint.url===url&&checkpoint.promptKey===state.lastPromptKey&&
+      String(checkpoint.startedAt)===state.lastAttemptId&&goal?.lastConfirmedOperation?.tabId===tabId) {
+    let bounded;try {bounded=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,
+      {url,tabIds:[tabId],goalId:goal.id,operationId:goal.lastConfirmedOperation.id});}catch{}
+    const duplicates=bounded?.events.filter(e=>e.kind==='retry.duplicate_suppressed'&&e.tabId===tabId&&e.sourceUrl===url&&
+      e.requestId===checkpoint.requestId&&String(e.attemptId)===state.lastAttemptId);
+    const duplicate=duplicates?.at(-1);
+    if(typeof duplicate?.operationId==='string'&&duplicate.operationId) {
+      const binding={kind:'retry.cancelled_recovered',operationId:duplicate.operationId,sourceUrl:url,
+        requestId:checkpoint.requestId,attemptId:state.lastAttemptId,promptKey:state.lastPromptKey,expectedSequence:bounded.head};
+      const prepared=await prepareConfirmedGoalRetryEvent(binding,tabId,url);
+      if(prepared) {
+        try {await appendJournal(prepared,await chrome.tabs.get(tabId));return readRetryState(url);}
+        catch(error) {if(!error?.journalPolicy)throw error;}
+      }
+    }
+  }
   const journal=await readJournal();
   if(!journal.ok||journal.storageError||!journal.meta||journal.events.length!==journal.meta.sequence||
       journal.events.some((e,i)=>e.sequence!==i+1))return state;
@@ -2684,7 +2731,7 @@ async function recoverCancelledReasoningRetry(tabId,url,recheck=0) {
   const request=relevant.filter(e=>e.kind==='request.started'&&e.tabId===tabId&&e.requestId===planned.requestId&&String(e.eventAt)===planned.attemptId);
   const failed=relevant.filter(e=>e.kind==='request.failed'&&e.tabId===tabId&&e.requestId===planned.requestId);
   if(request.length!==1||failed.length!==1||request[0].sequence>=failed[0].sequence||failed[0].sequence>=planned.sequence)return state;
-  const tab=await chrome.tabs.get(tabId),checkpoint=await completionCheckpointRead(tabId),goal=await goalController.get(url),native=await inspectBoundNativeTurn(tabId,url);
+  const tab=await chrome.tabs.get(tabId),native=await inspectBoundNativeTurn(tabId,url);
   if(tab.url!==url||tab.status!=='complete'||checkpoint?.state!=='active'||checkpoint.url!==url||
       checkpoint.promptKey!==planned.promptKey||checkpoint.requestId!==planned.requestId||
       String(checkpoint.startedAt)!==planned.attemptId||checkpoint.requestFailedAt!==failed[0].eventAt||
@@ -4659,6 +4706,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const url=ChatGPTHandoffTitle.chatUrl(event.sourceUrl||sender.tab.url);
       const ingress=typeof journalIngressSnapshot==='function'?journalIngressSnapshot(sender.tab.id,url):null;
       const receipt=await latestRequestReceipt(sender.tab.id);
+      if(!receipt&&url&&typeof proveConfirmedGoalRetry==='function')return await prepareConfirmedGoalRetryEvent(untrusted,sender.tab.id,url)||untrusted;
       // The request observer canonicalizes the unsaved ROOT page to ''. Its
       // URL alone proves nothing; only the stored original allocation below
       // may bind that receipt to this restored Goal.

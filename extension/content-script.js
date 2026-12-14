@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const SCRIPT_VERSION = '1.8.215';
+  const SCRIPT_VERSION = '1.8.216';
   if (globalThis.__chatgptNotifierVersion === SCRIPT_VERSION && globalThis.__chatgptNotifierAlive?.()) return;
   document.dispatchEvent(new document.defaultView.Event('chatgpt-notifier-retire-invalidated'));
   globalThis.__chatgptNotifierDispose?.();
@@ -430,7 +430,7 @@
       if(generation!==retryRestoreGeneration)return;
       retryRestoreTask=null;
       retryRestoreNextAt=observationSucceeded?0:Date.now()+observationDelay;
-      if(runtimeAvailable())scheduleErrorCheck(observationDelay);
+      if(runtimeAvailable())scheduleErrorCheck(observationSucceeded?observationDelay:0);
     });
     return false;
   }
@@ -1030,6 +1030,9 @@
           const result=await runtimeMessage({type:'CHATGPT_RETRY_STATE',url:sourceUrl});
           if(!runtimeAvailable()||location.pathname!==path||retryState()!==state||!result?.ok||
               !result.state?.preparationRecovered)return;
+          // A durable no-click recovery permits observing this same banner
+          // again. The protected planner still owns the next send grant.
+          visibleErrors.clear();
           retryStates.delete(path);retryRestoredPath='';retryStateReady();
           scheduleActiveCompletionRecovery();
         },5000);
@@ -1926,6 +1929,9 @@
       next.add(fingerprint);
       if (visibleErrors.has(fingerprint)) continue;
       if(!retryReady) {
+        // An ordinary in-flight initial read is not a storage failure. Report
+        // only an observed failed read or a genuinely stalled observation.
+        if(!(retryRestoreNextAt>Date.now()||retryRestoreTask&&Date.now()-retryRestoreStartedAt>=30000))continue;
         // Reporting a visible error is not permission to retry it. Keep the
         // request, duration, watch token and durable retry state untouched.
         // In particular, do not mark this error as routed: after a successful
@@ -2492,6 +2498,9 @@
       errorScanTimer=null;
       retryStateReady(true);
       checkErrors();
+      // Discover a newly completed Goal reply even if an earlier observation
+      // chain ended. Reuse the browser wake; all native/send guards stay in force.
+      void recoverGoalState();
       // Rename readiness can arrive after completion without focus or a DOM
       // change. Reuse the existing browser tick and the worker's retry budget.
       void renameHandoff();

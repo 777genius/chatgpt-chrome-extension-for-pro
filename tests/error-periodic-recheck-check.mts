@@ -78,11 +78,11 @@ for(const existing of [null,{periodInMinutes:5}]) {
 {
  const prompt='/c/late-fixture|turn:0:user',alert={isConnected:true,querySelector:()=>null};
  const state:any={failures:[],blocked:false,lastAttempt:'',remainingRetries:1},sent:any[]=[],replies:any[]=[];
- let now=100000,banner=false,titleChecks=0;
+ let now=100000,banner=false,titleChecks=0,goalChecks=0;
  class ClockDate extends Date {static override now(){return now;}}
  const ctx=createContext({Date:ClockDate,Number,Map,Set,location:{href:url,pathname:'/c/late-fixture'},document:{title:'Fixture',querySelectorAll:()=>[alert]},
   ChatGPTHandoffTitle:{chatUrl:(s:string)=>s},runtimeAvailable:()=>true,retryStateReady:()=>true,
-  stopContext:()=>{},renameHandoff:async()=>{titleChecks++;},replacingDraft:false,pendingDrafts:new Map(),errorScanTimer:null,
+  stopContext:()=>{},recoverGoalState:async()=>{goalChecks++;},renameHandoff:async()=>{titleChecks++;},replacingDraft:false,pendingDrafts:new Map(),errorScanTimer:null,
   currentErrors:()=>banner?[alert]:[],errorTextForAlert:()=> 'Delivery failed',latestPromptSnapshot:()=>({promptKey:prompt}),
   recoveryFirstSeen:new Map(),visibleErrors:new Set(),retryState:()=>state,watchToken:0,answerWaitSlot:{cancel(){}},
   RECOVERY_GRACE_MS:3000,RETRY_WINDOW_MS:120000,ERROR_SELECTOR:'aside',normalize:(x:string)=>x,
@@ -95,15 +95,15 @@ for(const existing of [null,{periodInMinutes:5}]) {
  const a=content.indexOf("    if(message?.type==='CHATGPT_ERROR_RECHECK')"),b=content.indexOf("    if(message?.type==='CHATGPT_HANDOFF_NAVIGATION_READY')",a);
  runInContext('function tick(message,sendResponse){'+content.slice(a,b)+'}',ctx);
  const tick=(target=url)=>ctx.tick({type:'CHATGPT_ERROR_RECHECK',url:target},(r:any)=>replies.push(r));
- tick();assert.equal(sent.length,0);assert.equal(titleChecks,1,'background tick also checks deferred title readiness');
+ tick();assert.equal(sent.length,0);assert.equal(goalChecks,1,'background tick rediscovers pending Goal replies');assert.equal(titleChecks,1,'background tick also checks deferred title readiness');
  now+=8*60*60*1000;banner=true;tick();await nextTurn();
  assert.equal(sent.length,1,'an error appearing hours later reaches the existing guarded retry once');
  for(let i=0;i<5;i++){now+=300000;tick();}await nextTurn();
  assert.equal(sent.length,1,'periodic observation never resets same-request dedupe');
  assert.equal(state.remainingRetries,0,'ticks do not renew the retry budget');
- const beforeForeignTitleCheck=titleChecks;
+ const beforeForeignTitleCheck=titleChecks,beforeForeignGoalCheck=goalChecks;
  tick('https://chatgpt.com/c/foreign');assert.equal(replies.at(-1).ok,false,'foreign-route ticks cannot scan this page');
- assert.equal(titleChecks,beforeForeignTitleCheck,'foreign-route tick cannot rename this page');
+ assert.equal(titleChecks,beforeForeignTitleCheck,'foreign-route tick cannot rename this page');assert.equal(goalChecks,beforeForeignGoalCheck,'foreign-route tick cannot recover another Goal');
  ctx.manuallyStoppedRequest={url,requestId:'failed-request',startedAt:100000};
  ctx.visibleErrors.clear();tick();await nextTurn();assert.equal(sent.length,1,'a trusted manual Stop remains fenced');
  ctx.manuallyStoppedRequest=null;ctx.visibleErrors.clear();state.lastAttempt='';state.blocked=true;

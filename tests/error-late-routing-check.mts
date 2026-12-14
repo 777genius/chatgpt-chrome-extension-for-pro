@@ -20,7 +20,7 @@ async function fixture() {
  const ctx=createContext({document,URL,Date:class extends Date{static now(){return now;}},Number,Map,Set,
   location:{href:url,pathname:path},ChatGPTHandoffTitle:{chatUrl:(s:string)=>s},
   __chatgptNotifierAttemptId:'100000',__chatgptNotifierRequestId:'failed-request',__chatgptNotifierRequestStartedAt:100000,
-  retryStateReady:()=>true,runtimeAvailable:()=>true,stopContext:()=>{},renameHandoff:async()=>{},replacingDraft:false,pendingDrafts:new Map(),
+  retryStateReady:()=>true,runtimeAvailable:()=>true,stopContext:()=>{},recoverGoalState:async()=>{},renameHandoff:async()=>{},replacingDraft:false,pendingDrafts:new Map(),
   errorScanTimer:null,currentErrors:()=>banner?[alert]:[],errorTextForAlert:()=>alert.textContent!.replace(button.textContent,'').trim(),
   latestPromptSnapshot:()=>({promptKey:prompt}),recoveryFirstSeen:new Map(),visibleErrors:new Set(),retryReadNotices:new Set(),
   retryState:()=>state,watchToken:0,answerWaitSlot:{cancel(){}},RECOVERY_GRACE_MS:3000,RETRY_WINDOW_MS:120000,
@@ -96,6 +96,9 @@ console.log('Late native errors: real MAIN probe + scanner + router + periodic t
 // consume duration, cancel an attempt, spend a retry or mark an error routed.
 {
  const f=await fixture();f.bind();f.reveal();f.ctx.retryStateReady=()=>false;
+ f.ctx.retryRestoreNextAt=0;f.ctx.retryRestoreTask={};f.ctx.retryRestoreStartedAt=runInContext('Date.now()',f.ctx);
+ f.tick();await f.flush();assert.equal(f.notices.length,0,'a healthy in-flight initial read is not an error notification');
+ f.ctx.retryRestoreNextAt=Infinity;f.ctx.retryRestoreTask=null;
  const before=structuredClone(f.state),token=f.ctx.watchToken;
  let durationReads=0,draftRestores=0,cancels=0;
  f.ctx.consumeDuration=()=>{durationReads++;return 5;};
@@ -119,7 +122,7 @@ console.log('Late native errors: real MAIN probe + scanner + router + periodic t
  assert.equal(f.delegated.length,1);
 }
 {
- const f=await fixture();f.reveal();f.ctx.retryStateReady=()=>false;
+ const f=await fixture();f.reveal();f.ctx.retryStateReady=()=>false;f.ctx.retryRestoreNextAt=Infinity;f.ctx.retryRestoreTask=null;
  f.ctx.manuallyStoppedRequest={url,requestId:'failed-request',startedAt:100000};
  f.tick();await f.flush();assert.equal(f.notices.length,0,'manual Stop suppresses unknown-state error notices too');
  f.ctx.manuallyStoppedRequest=null;f.tick();await f.flush();assert.equal(f.notices.length,1);
@@ -127,4 +130,24 @@ console.log('Late native errors: real MAIN probe + scanner + router + periodic t
  f.ctx.currentErrors=()=>[duplicate];
  f.tick();await f.flush();assert.equal(f.notices.length,1,'remount cannot repeat the same notification-only witness');
  assert.equal(f.delegated.length,0);assert.equal(f.handoffs.length,0);
+}
+
+// Run the real failed observation and its scheduled scanner, not a synthetic
+// future backoff witness: reporting must not starve at the backoff boundary.
+{
+ const f=await fixture();f.bind();f.reveal();
+ Object.assign(f.ctx,{retryStates:new Map(),retryRestoredPath:'',retryRestoreTask:null,retryRestoreGeneration:0,
+  retryRestoreStartedAt:0,retryRestoreUrl:'',retryRestoreNextAt:0,stoppingRecovery:false,draftRestoreBusy:false,
+  handoffBusy:false,handoffReconcileBusy:false,handoffRecord:null});
+ let reads=0;const waits:number[]=[],previous=f.ctx.runtimeMessage;
+ f.ctx.runtimeMessage=async(m:V)=>{if(m.type==='CHATGPT_RETRY_STATE'){reads++;return {ok:false};}
+  if(m.type==='CHATGPT_WAIT')waits.push(m.delayMs);return previous(m);};
+ runInContext(section('  function retryState() {','  function notifyError('),f.ctx);
+ f.tick();await f.flush();assert.equal(f.notices.length,0,'pending initial read stays quiet');
+ assert.equal(waits.at(-1),0);
+ f.tick();await f.flush();assert.equal(f.notices.length,1,'the failed read is reported during its backoff');
+ assert.equal(reads,1,'notification observation cannot bypass storage backoff');
+ f.advance();f.tick();await f.flush();f.tick();await f.flush();
+ assert.equal(reads,2);assert.equal(f.notices.length,1,'repeated failed reads cannot repeat the same notice');
+ assert.equal(f.delegated.length,0);
 }
