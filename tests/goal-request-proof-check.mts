@@ -10,6 +10,11 @@ for(const value of [{...body,action:'continue'},{...body,messages:[...body.messa
  {...body,messages:[{...body.messages[0],content:{content_type:'text',parts:['x'.repeat(10001)]}}]}])assert.equal(read(details(value)),null);
 assert.equal(read({requestBody:{raw:[{bytes:new Uint8Array(262145).buffer}]}}),null);
 assert.equal(read({requestBody:{raw:[{file:'not read'}]}}),null);assert.equal(read({}),null);
+for(const id of [1234567890123456,['synthetic-user-id-001'],{id:'synthetic-user-id-001'},null]) {
+ const invalid=details({...body,messages:[{...body.messages[0],id}]});
+ for(const method of ['read','readHandoff','readUserIdentity'])
+  assert.equal(runInContext('ChatGPTGoalRequestProof.'+method,ctx)(invalid),null,'non-string IDs cannot become consent or identity');
+}
 console.log('Goal request proof: bounded exact user-only body, ambiguous/non-text/oversize refusal and no unrelated body storage passed.');
 
 const identity=runInContext('ChatGPTGoalRequestProof.readUserIdentity',ctx);
