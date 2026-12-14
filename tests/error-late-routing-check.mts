@@ -22,7 +22,7 @@ async function fixture() {
   __chatgptNotifierAttemptId:'100000',__chatgptNotifierRequestId:'failed-request',__chatgptNotifierRequestStartedAt:100000,
   retryStateReady:()=>true,runtimeAvailable:()=>true,stopContext:()=>{},recoverGoalState:async()=>{},renameHandoff:async()=>{},replacingDraft:false,pendingDrafts:new Map(),
   errorScanTimer:null,currentErrors:()=>banner?[alert]:[],errorTextForAlert:()=>alert.textContent!.replace(button.textContent,'').trim(),
-  latestPromptSnapshot:()=>({promptKey:prompt}),recoveryFirstSeen:new Map(),visibleErrors:new Set(),retryReadNotices:new Set(),
+  latestPromptSnapshot:()=>({promptKey:prompt}),recoveryFirstSeen:new Map(),visibleErrors:new Set(),retryReadNotices:new Map(),
   retryState:()=>state,watchToken:0,answerWaitSlot:{cancel(){}},RECOVERY_GRACE_MS:3000,RETRY_WINDOW_MS:120000,
   ERROR_SELECTOR:'aside[role="alert"].text-danger',normalize:(s:string)=>s.replace(/\s+/g,' ').trim(),
   consumeDuration:()=>null,audit:async(kind:string,event:V)=>{audits.push({kind,...event});},
@@ -161,4 +161,14 @@ console.log('Late native errors: real MAIN probe + scanner + router + periodic t
  assert.equal(restored,1,'returning to a pending draft invokes its guarded restoration even before retry state is ready');
  assert.equal(f.ctx.pendingDrafts.size,0);
  assert.equal(f.delegated.length,0);assert.equal(f.handoffs.length,0);assert.equal(f.notices.length,0);
+}
+
+// Unknown and successful deliveries remain fenced, but two positively failed
+// channels allow at most three delayed reports, without authorizing a send.
+for(const outcome of ['failed','unknown','success']) {
+ const f=await fixture();f.reveal();f.ctx.retryStateReady=(force:boolean,unavailable:()=>void)=>{unavailable?.();return false;};
+ let reports=0;f.ctx.notifyError=async()=>{reports++;return outcome==='failed'?{ok:false,retryable:true}:outcome==='unknown'?null:{ok:true};};
+ f.tick();await f.flush();f.tick();await f.flush();assert.equal(reports,1,'in-flight/cooldown fence');
+ for(let i=0;i<5;i++){f.advance();f.tick();await f.flush();}
+ assert.equal(reports,outcome==='failed'?3:1);assert.equal(f.delegated.length,0);assert.equal(f.handoffs.length,0);
 }

@@ -46,16 +46,20 @@ chrome.webRequest.onErrorOccurred.addListener(details=>{
 // Title state belongs to the same handoff record as navigation/acceptance.
 // Hold its existing per-tab writer only for a bounded storage/journal commit,
 // never while waiting for the native menu or HTTP acknowledgement.
-function commitHandoffTitle(tabId,expected,next,event,additionalRecords={},expectedRecords={}) {
+function commitHandoffTitle(tabId,expected,next,event,additionalRecords={},expectedRecords={},seal=null) {
   const key=handoffKey(tabId),previous=handoffWrites.get(tabId)||Promise.resolve();
   const conflict=()=>Object.assign(Error('Передача изменилась'),{code:'HANDOFF_TITLE_CHANGED'});
   const work=previous.catch(()=>{}).then(async()=>{
     const keys=[key,...Object.keys(expectedRecords)],matches=values=>JSON.stringify(values[key])===JSON.stringify(expected)&&
       Object.keys(expectedRecords).every(name=>JSON.stringify(values[name])===JSON.stringify(expectedRecords[name]));
     if(expected?.stage!=='sent'||next.id!==expected.id||next.stage!=='sent'||!matches(await chrome.storage.local.get(keys)))throw conflict();
-    await appendJournal(event,{id:tabId});
+    // Journal preparation as an attempt until the actual state write succeeds.
+    const completed=event&&['handoff.title_no_click_recovered','handoff.title_confirmed'].includes(event.kind);
+    if(event)await appendJournal(completed?{...event,kind:event.kind==='handoff.title_confirmed'?'handoff.title_confirmation_attempted':'handoff.title_no_click_recovery_attempted'}:event,{id:tabId});
     if(!matches(await chrome.storage.local.get(keys)))throw conflict();
+    if(seal)seal(); // synchronous observation boundary, before durable commit
     await chrome.storage.local.set({...additionalRecords,[key]:next});
+    if(completed)await appendJournal(event,{id:tabId});
     return next;
   });
   handoffWrites.set(tabId,work);
@@ -189,10 +193,10 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
     const passiveReadiness=record.titleStatus==='waiting'&&previousAttempts>=3;
     const notReady=reason=>Object.assign(new Error(reason),{titleRetryable:true});
     const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-    async function update(titleStatus,extra={},additionalRecords={}) {
+    async function update(titleStatus,extra={},additionalRecords={},journal=true,seal=null) {
       const next={...record,titleStatus,...extra};
-      record=await commitHandoffTitle(tabId,record,next,{kind:`handoff.title_${titleStatus}`,operationId:id,
-        sourceUrl:record.sourceUrl,targetUrl:url||next.targetUrl,title:pending.title,...extra},additionalRecords);
+      record=await commitHandoffTitle(tabId,record,next,journal?{kind:`handoff.title_${titleStatus}`,operationId:id,
+        sourceUrl:record.sourceUrl,targetUrl:url||next.targetUrl,title:pending.title,...extra}:null,additionalRecords,{},seal);
     }
     async function probe(action,extra={}) {
       const tab=await chrome.tabs.get(tabId);
@@ -217,8 +221,9 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
         const unavailable=snapshot.ok&&(!snapshot.ready||snapshot.streaming===true);
         if(!snapshot.ok||!snapshot.ready||snapshot.streaming||snapshot.modalOpen!==false||
             !wasUnavailable||(record.titleReadinessRecoveries||0)>=1) {
+          const newEvidence=record.titleRetryable!==true||unavailable&&record.titleNativeReadinessUnavailable!==true;
           await update('waiting',{titleRetryable:true,titleRetryAfter:Date.now()+300000,
-            ...(unavailable?{titleNativeReadinessUnavailable:true}:{})});
+            ...(unavailable?{titleNativeReadinessUnavailable:true}:{})},{},newEvidence);
           return {ok:true,waiting:true,retryable:true};
         }
         // A still-ready header with a missing Rename item is not a new
@@ -317,14 +322,19 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
       while(Date.now()<deadline) {
         if(pending.failure)throw new Error(pending.failure);
         let state=await probe('inspect');
+        if(pending.failure)throw new Error(pending.failure);
         if(pending.ack&&state.title===previousTitle&&state.sidebarTitle===pending.title) {
           const synced=await probe('sync-title',{previousTitle,serverConfirmed:true});
           if(!synced.ok)throw new Error(synced.reason||'Название вкладки изменилось');
           state=await probe('inspect');
         }
+        if(pending.failure)throw new Error(pending.failure);
         if(pending.ack&&state.title===pending.title) {
           const lineage=ChatGPTHandoffTitle.confirm(record.naming,url);
-          await update('confirmed',{},{[`chatgpt-handoff-title:${url}`]:lineage});
+          await update('confirmed',{},{[`chatgpt-handoff-title:${url}`]:lineage},true,()=>{
+            if(pending.failure||!pending.ack||pendingTitles.get(tabId)!==pending)throw Error(pending.failure||'Сервер не подтвердил новое название');
+            pendingTitles.delete(tabId);
+          });
           return {ok:true,title:pending.title};
         }
         await wait(1000);

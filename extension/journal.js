@@ -103,6 +103,11 @@ async function refresh() {
 document.getElementById('refresh').addEventListener('click', refresh);
 document.getElementById('filter').addEventListener('input', () => { if(!journal){void refresh();return;} generation++;cursor=journal?.meta?.sequence||0;document.getElementById('events').replaceChildren();void loadMore(); });
 document.getElementById('more').addEventListener('click', loadMore);
+async function revealExportFailure() {
+  if(!backgroundDownload||location.search!==exportSearch)return;
+  keepExportOpen=true;
+  try {const tab=await chrome.tabs.getCurrent();if(Number.isInteger(tab?.id)&&location.search===exportSearch)await chrome.tabs.update(tab.id,{active:true});}catch{}
+}
 async function exportJournal() {
   if(scopeError||exporting)return;
   exporting=true;
@@ -130,7 +135,8 @@ async function exportJournal() {
       }
       document.getElementById('status').textContent=`Подготовка экспорта: ${Math.min(head,first+24)} / ${head}`;
     }
-    const integrity={coverage:stateOnly?'saved-goal-state-only':chatId?'scoped-events-with-global-journal-gap-check':'full-journal',complete:!stateOnly&&missing.length===0&&damaged.length===0,...(stateOnly?{journalIncluded:false}:{}),missingRanges:missing,damagedRecords:damaged};
+    const goalReadFailed=goalState?.ok===false;
+    const integrity={coverage:stateOnly?'saved-goal-state-only':chatId?'scoped-events-with-global-journal-gap-check':'full-journal',complete:!stateOnly&&!goalReadFailed&&missing.length===0&&damaged.length===0,...(goalReadFailed?{goalStateReadFailed:true}:{}),...(stateOnly?{journalIncluded:false}:{}),missingRanges:missing,damagedRecords:damaged};
     parts.push('],"integrity":',JSON.stringify(integrity),'}');
     const url=URL.createObjectURL(new Blob(parts,{type:'application/json;charset=utf-8'}));
     const link=document.createElement('a');link.href=url;link.download=`${stateOnly?'chatgpt-goal-state':'chatgpt-journal'}-${chatId?chatId+'-':''}${new Date().toISOString().replace(/[:.]/g,'-')}.json`;link.click();setTimeout(()=>{
@@ -142,8 +148,9 @@ async function exportJournal() {
         try {window.close();}catch{}
       }
     },10000);
-    document.getElementById('status').textContent=stateOnly?'Goal diagnostics prepared. Chat history is not included.':integrity.complete?`Экспорт подготовлен: ${emitted} событий.`:`⚠️ Экспорт неполный: сохранено ${emitted} событий; пропуски и повреждённые записи указаны в integrity.`;
-  } catch(error) {document.getElementById('status').textContent=`Не удалось экспортировать журнал: ${error.message}`;}
+    document.getElementById('status').textContent=goalReadFailed?'⚠️ Экспорт неполный: не удалось прочитать сохранённую цель.':stateOnly?'Goal diagnostics prepared. Chat history is not included.':integrity.complete?`Экспорт подготовлен: ${emitted} событий.`:`⚠️ Экспорт неполный: сохранено ${emitted} событий; пропуски и повреждённые записи указаны в integrity.`;
+    if(goalReadFailed)await revealExportFailure();
+  } catch(error) {document.getElementById('status').textContent=`Не удалось экспортировать журнал: ${error.message}`;await revealExportFailure();}
   finally {exporting=false;button.disabled=false;}
 }
 document.getElementById('export').addEventListener('click',()=>void exportJournal());

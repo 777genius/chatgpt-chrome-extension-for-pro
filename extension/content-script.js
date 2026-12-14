@@ -30,7 +30,7 @@
   const recoveryFirstSeen = new Map();
   const retryStates = new Map();
   let visibleErrors = new Set();
-  const retryReadNotices = new Set();
+  const retryReadNotices = new Map();
   let errorScanTimer = null;
   let errorObserver = null;
   let goalRecoveryTimer=null,goalRecoveryBusy=false,goalRecoveryAgain=false,goalRecoveryPath='',goalRecoveryFirstAt=0;
@@ -437,9 +437,9 @@
   }
 
   function notifyError(error, retryReason = '') {
-    runtimeMessage({
+    return runtimeMessage({
       type: 'CHATGPT_RESPONSE_ERROR', ...error, url:error.sourceUrl||location.href, retryReason
-    }).catch(() => {});
+    }).catch(() => null);
   }
   function notifyOperationWarning(error,retryReason='',warningKind='handoff') {
     void runtimeMessage({type:'CHATGPT_OPERATION_WARNING',...error,url:error.sourceUrl||location.href,retryReason,
@@ -1941,12 +1941,21 @@
         // state observation the ordinary guarded path must still see it.
         const requestId=globalThis.__chatgptNotifierRequestId||null,attemptId=globalThis.__chatgptNotifierAttemptId||'';
         const key=JSON.stringify([location.pathname,requestId,attemptId,fingerprint]);
-        if(!retryReadNotices.has(key)) {
-          retryReadNotices.add(key);
-          if(retryReadNotices.size>64)retryReadNotices.delete(retryReadNotices.values().next().value);
-          notifyError({durationMs:null,sessionTitle:document.title,response:errorText,sourceUrl:location.href,
+        const prior=retryReadNotices.get(key);
+        if(!prior||Date.now()>=prior.nextAt&&prior.attempts<3) {
+          const delivery={attempts:(prior?.attempts||0)+1,nextAt:Infinity};
+          retryReadNotices.set(key,delivery);
+          if(retryReadNotices.size>64)retryReadNotices.delete(retryReadNotices.keys().next().value);
+          void Promise.resolve(notifyError({durationMs:null,sessionTitle:document.title,response:errorText,sourceUrl:location.href,
             recovery:Boolean(alert.querySelector('.text-chatgpt-recovery')),fingerprint,requestId,attemptId},
-            'Состояние автоповтора не подтверждено; автоматическая отправка пока не разрешена');
+            'Состояние автоповтора не подтверждено; автоматическая отправка пока не разрешена')).then(result=>{
+              // A positive failure of both outputs is the only permission to
+              // report again. Unknown acknowledgements stay fenced.
+              if(result?.ok===false&&result.retryable===true&&retryReadNotices.get(key)===delivery&&delivery.attempts<3) {
+                delivery.nextAt=Date.now()+30000;
+                if(runtimeAvailable())scheduleErrorCheck(30000);
+              }
+            }).catch(()=>{});
         }
         continue;
       }

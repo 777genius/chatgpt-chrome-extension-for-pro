@@ -56,15 +56,15 @@ async function fixture(search:string,automatic=false,withProof:boolean|'bindings
  window.close=()=>{closed++;};
  Object.defineProperty(window.HTMLElement.prototype,'click',{configurable:true,value(){if(this.tagName==='A'){downloads++;filename=this.download;}else this.dispatchEvent(new window.Event('click'));}});
  class TestURL extends URL {static override createObjectURL(value:Blob){blob=value;return 'blob:test';}static override revokeObjectURL(){}}
- let stateFailure=false;const readKeys:string[]=[];
- const storage={get:async(keys:string|string[])=>{readKeys.push(...(Array.isArray(keys)?keys:[keys]));if(stateFailure&&typeof keys==='string'&&keys.startsWith('chatgpt-goal:'))throw Error('Synthetic saved-state read unavailable');
+ let stateFailure=false,metaFailure=false,reveals=0;const readKeys:string[]=[];
+ const storage={get:async(keys:string|string[])=>{readKeys.push(...(Array.isArray(keys)?keys:[keys]));if(metaFailure&&keys==='chatgpt-journal:meta')throw Error('Synthetic snapshot unavailable');if(stateFailure&&typeof keys==='string'&&keys.startsWith('chatgpt-goal:'))throw Error('Synthetic saved-state read unavailable');
   return Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(k=>[k,structuredClone(data[k])]))}};
  const location={search};
- const context=createContext({document,window,URL:TestURL,URLSearchParams,location,Blob,clearTimeout:()=>{},setTimeout:(fn:()=>void)=>{timers.push(fn);return timers.length;},chrome:{runtime:{getManifest:()=>({version:'fixture-version'})},storage:{local:storage}}});
+ const context=createContext({document,window,URL:TestURL,URLSearchParams,location,Blob,clearTimeout:()=>{},setTimeout:(fn:()=>void)=>{timers.push(fn);return timers.length;},chrome:{runtime:{getManifest:()=>({version:'fixture-version'})},storage:{local:storage},tabs:{getCurrent:async()=>({id:99}),update:async(id:number,info:any)=>{assert.equal(id,99);assert.equal(info.active,true);reveals++;}}}});
  for(const file of ['goal-recovery-journal.js','journal-reader.js','journal.js'])runInContext(readFileSync('extension/'+file,'utf8'),context);
  const settle=async()=>{for(let i=0;i<20;i++)await new Promise(r=>setImmediate(r));};
  await settle();assert.equal(downloads,automatic?1:0,'only the explicit filtered download entry exports automatically');
- return {document,data,settle,location,readKeys,failState:()=>{stateFailure=true;},close:()=>{for(const timer of timers.splice(0))timer();},closed:()=>closed,
+ return {document,data,settle,location,readKeys,failState:()=>{stateFailure=true;},failMeta:()=>{metaFailure=true;},reveals:()=>reveals,close:()=>{for(const timer of timers.splice(0))timer();},closed:()=>closed,
   result:async()=>blob?JSON.parse(await blob.text()):null,
   export:async()=>{document.getElementById('export')!.click();await settle();return blob?JSON.parse(await blob.text()):null;},downloads:()=>downloads,filename:()=>filename};
 }
@@ -265,4 +265,13 @@ for(const query of ['?chat='+id+'&download=1&state=1&proof=1&proof=1','?chat='+i
   assert.deepEqual(JSON.parse(JSON.stringify(tab.sessionReceipt)),{status:'unknown-source',storageArea:'local-fallback',ttlMs:86400000});
   for(const secret of ['synthetic-foreign-user','private-unknown-request','private-unknown-user','private-unknown-operation'])assert.ok(!JSON.stringify(result).includes(secret));
  }
+}
+
+{
+ const f=await fixture('?chat='+id+'&download=1',true);assert.equal(f.reveals(),0,'healthy export never activates its helper');
+ f.failState();const partial=await f.export();assert.equal(partial.goalState.ok,false);assert.equal(partial.integrity.complete,false);assert.equal(partial.integrity.goalStateReadFailed,true);assert.equal(f.reveals(),1);
+ assert.match(f.document.getElementById('status')!.textContent!,/не удалось прочитать сохранённую цель/);f.close();assert.equal(f.closed(),0);
+}
+{
+ const f=await fixture('?chat='+id+'&download=1',true);f.failMeta();const before=f.downloads();await f.export();assert.equal(f.downloads(),before);assert.equal(f.reveals(),1);assert.match(f.document.getElementById('status')!.textContent!,/Не удалось экспортировать/);f.close();assert.equal(f.closed(),0);
 }

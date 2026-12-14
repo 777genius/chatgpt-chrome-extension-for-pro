@@ -29,7 +29,7 @@ function harness(mode: Mode = 'success') {
   let opened = 0, selected = 0, saved = 0, sent = 0, cancels = 0;
   let clickAt = 0;
   let delayedCompletion:(()=>void)|null=null;
-  let journalHook:((event:Record<string,unknown>)=>void|Promise<void>)|null=null;
+  let journalHook:((event:Record<string,unknown>)=>void|Promise<void>)|null=null,inspectHook:(()=>void)|null=null;
   const handoffWrites=new Map<number,Promise<unknown>>();
   let menuReady=mode!=='late-menu'&&!mode.startsWith('sidebar-');
   const sourceTitle=mode==='split-utf8'?'Задача 🦊':'Original';
@@ -167,7 +167,7 @@ function harness(mode: Mode = 'success') {
           readiness.isReady=time>=69100;
           if(args[0].action!=='inspect')time+=250;
         }
-        if(args[0].action==='inspect')inspections++;
+        if(args[0].action==='inspect'){inspections++;if(saved)inspectHook?.();}
         if(mode==='readiness-race'&&args[0].action==='open'&&!readinessRaced){readinessRaced=true;readiness.isReady=false;}
         return [{result:func(args[0])}];
       }}
@@ -179,7 +179,8 @@ function harness(mode: Mode = 'success') {
   const rename = (options?:{recoverTemporaryTarget?:boolean;goalOperationId?:string;recoverNativeTitle?:string})=>{ctx.renameOptions=options;return runInContext('renameSavedHandoff(7,"handoff",renameOptions)',ctx) as Promise<Result>;};
   const probe = (options:ProbeOptions)=>{ctx.options=options;return runInContext('controlChatTitle(options)',ctx) as Result;};
   return {rename,probe,events,storage,storageWrites,document,location,handoffWrites,
-    onJournal:(hook:typeof journalHook)=>{journalHook=hook;},
+    onJournal:(hook:typeof journalHook)=>{journalHook=hook;},onSavedInspect:(hook:typeof inspectHook)=>{inspectHook=hook;},
+    duplicateRequest:()=>before.forEach(fn=>fn({tabId:7,method:'POST',url:'https://chatgpt.com/backend-api/conversation/id/target/rename',requestId:'different-native-request',requestBody:{raw:[{bytes:new TextEncoder().encode(JSON.stringify({title:expectedTitle})).buffer as ArrayBuffer}]}})),
     advance(ms:number){time+=ms;},allowReady(){readiness.isReady=true;readiness.isStreaming=false;(share as unknown as HTMLButtonElement).disabled=false;},allowMenu(){menuReady=true;},
     setNativeReady(value:boolean){readiness.isReady=value;},get inspections(){return inspections;},get record(){return storage['handoff:7'] as Stored;},get time(){return time;},get opened(){return opened;},get selected(){return selected;},get saved(){return saved;},get sent(){return sent;},get clickAt(){return clickAt;}};
 }
@@ -696,7 +697,7 @@ for(const mode of ['sidebar-stale-no-ack','sidebar-stale-failed-ack'] as const){
 for(const phase of ['waiting','saving','confirmed']) {
  const h=harness();const replacement=structuredClone({...h.record,id:'newer-handoff',stage:'navigating',targetUrl:'https://chatgpt.com/c/next'});
  let raced=false;
- h.onJournal(event=>{if(!raced&&event.kind==='handoff.title_'+phase){raced=true;h.storage['handoff:7']=structuredClone(replacement);}});
+ h.onJournal(event=>{if(!raced&&event.kind===(phase==='confirmed'?'handoff.title_confirmation_attempted':'handoff.title_'+phase)){raced=true;h.storage['handoff:7']=structuredClone(replacement);}});
  const result=await h.rename();
  assert.equal(raced,true,phase);
  assert.equal(result.ok,false,phase+' refuses the replaced record');
@@ -823,4 +824,14 @@ for(const replacement of ['dialog','inline']) {
  assert.ok(foreign);assert.equal((foreign as HTMLInputElement).value,evidence.title);
  assert.equal(h.record.titleStatus,'failed');
  await h.rename();assert.equal(h.saved,0,'uncertain inline intent remains fenced');
+}
+
+// A second matching HTTP request invalidates the first ACK until the exact
+// confirmation commit seals request observation.
+for(const race of ['inspect','commit']) {
+ const h=harness();let duplicated=false;const duplicate=()=>{if(!duplicated){duplicated=true;h.duplicateRequest();}};
+ if(race==='inspect')h.onSavedInspect(duplicate);else h.onJournal(event=>{if(event.kind==='handoff.title_confirmation_attempted')duplicate();});
+ const result=await h.rename();assert.equal(duplicated,true);assert.equal(result.ok,false,race);assert.equal(h.record.titleStatus,'failed');
+ assert.equal(h.storage['chatgpt-handoff-title:'+targetUrl],undefined);assert.equal(h.events.some(event=>event.kind==='handoff.title_confirmed'),false);
+ await h.rename();assert.equal(h.saved,1,'an ambiguous save is not retried');
 }
