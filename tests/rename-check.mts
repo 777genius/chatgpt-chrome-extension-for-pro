@@ -29,8 +29,8 @@ function harness(mode: Mode = 'success') {
   let opened = 0, selected = 0, saved = 0, sent = 0, cancels = 0;
   let clickAt = 0;
   let delayedCompletion:(()=>void)|null=null;
-  let journalHook:((event:Record<string,unknown>)=>void|Promise<void>)|null=null,inspectHook:(()=>void)|null=null;
-  const handoffWrites=new Map<number,Promise<unknown>>();
+  let journalHook:((event:Record<string,unknown>)=>void|Promise<void>)|null=null,inspectHook:(()=>void)|null=null,fillRefused=false;
+  const handoffWrites=new Map<number,Promise<unknown>>();let transientFill=false;
   let menuReady=mode!=='late-menu'&&!mode.startsWith('sidebar-');
   const sourceTitle=mode==='split-utf8'?'Задача 🦊':'Original';
   const before: ((value: Request)=>void)[] = [], complete: ((value: Completion)=>void)[] = [];
@@ -168,6 +168,7 @@ function harness(mode: Mode = 'success') {
           if(args[0].action!=='inspect')time+=250;
         }
         if(args[0].action==='inspect'){inspections++;if(saved)inspectHook?.();}
+        if(mode==='sidebar-inline'&&transientFill&&args[0].action==='fill'&&(args[0] as any).saveIntent===true&&!fillRefused){fillRefused=true;return [{result:{ok:false,retryable:true,reason:'title-model-not-ready'}}];}
         if(mode==='readiness-race'&&args[0].action==='open'&&!readinessRaced){readinessRaced=true;readiness.isReady=false;}
         return [{result:func(args[0])}];
       }}
@@ -179,7 +180,7 @@ function harness(mode: Mode = 'success') {
   const rename = (options?:{recoverTemporaryTarget?:boolean;goalOperationId?:string;recoverNativeTitle?:string})=>{ctx.renameOptions=options;return runInContext('renameSavedHandoff(7,"handoff",renameOptions)',ctx) as Promise<Result>;};
   const probe = (options:ProbeOptions)=>{ctx.options=options;return runInContext('controlChatTitle(options)',ctx) as Result;};
   return {rename,probe,events,storage,storageWrites,document,location,handoffWrites,
-    onJournal:(hook:typeof journalHook)=>{journalHook=hook;},onSavedInspect:(hook:typeof inspectHook)=>{inspectHook=hook;},
+    onJournal:(hook:typeof journalHook)=>{journalHook=hook;},onSavedInspect:(hook:typeof inspectHook)=>{inspectHook=hook;},refuseFillOnce:()=>{transientFill=true;},get fillRefused(){return fillRefused;},
     duplicateRequest:()=>before.forEach(fn=>fn({tabId:7,method:'POST',url:'https://chatgpt.com/backend-api/conversation/id/target/rename',requestId:'different-native-request',requestBody:{raw:[{bytes:new TextEncoder().encode(JSON.stringify({title:expectedTitle})).buffer as ArrayBuffer}]}})),
     advance(ms:number){time+=ms;},allowReady(){readiness.isReady=true;readiness.isStreaming=false;(share as unknown as HTMLButtonElement).disabled=false;},allowMenu(){menuReady=true;},
     setNativeReady(value:boolean){readiness.isReady=value;},get inspections(){return inspections;},get record(){return storage['handoff:7'] as Stored;},get time(){return time;},get opened(){return opened;},get selected(){return selected;},get saved(){return saved;},get sent(){return sent;},get clickAt(){return clickAt;}};
@@ -834,4 +835,10 @@ for(const race of ['inspect','commit']) {
  const result=await h.rename();assert.equal(duplicated,true);assert.equal(result.ok,false,race);assert.equal(h.record.titleStatus,'failed');
  assert.equal(h.storage['chatgpt-handoff-title:'+targetUrl],undefined);assert.equal(h.events.some(event=>event.kind==='handoff.title_confirmed'),false);
  await h.rename();assert.equal(h.saved,1,'an ambiguous save is not retried');
+}
+
+{
+ const h=harness('sidebar-inline');h.refuseFillOnce();const result=await h.rename();
+ assert.equal(h.fillRefused,true,'explicit pre-mutation refusal exercised after intent');assert.equal(result.ok,true);assert.equal(h.saved,1);assert.equal(h.record.titleStatus,'confirmed');
+ await h.rename();assert.equal(h.saved,1,'bounded preparation retry does not repeat the save');
 }

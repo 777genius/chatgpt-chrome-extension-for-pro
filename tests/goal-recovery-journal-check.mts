@@ -531,3 +531,14 @@ for(const kind of ['foreign','missing','null','malformed','current']) {
  for(let i=0;i<65;i++)f.storage.put({sequence:150+i,kind:'request.started',tabId:8,requestId:'bounded-root-'+i,eventAt:100000+i,sourceUrl:rootUrl,observedTabUrl:rootUrl});
  await assert.rejects(()=>reader.foreignSuffixEvents(f.input),{code:'GOAL_JOURNAL_OVERFLOW'});assert.equal(f.storage.writes,0);
 }
+
+// More than one batch of proven foreign ROOT requests must not permanently
+// starve a matured wait. Duplicate identity in another batch remains unknown.
+for(const duplicate of [false,true]) {
+ const f=foreignFixture();f.storage.meta.sequence=300;f.input.meta=structuredClone(f.storage.meta);
+ for(let i=0;i<130;i++)f.storage.put({schema:1,sequence:150+i,kind:'request.started',tabId:8,requestId:'proven-root-'+i,eventAt:100000+i,sourceUrl:rootUrl,observedTabUrl:rootUrl,wireSourceUrl:wireRoute,wireUserId:wireUser,wireSourceProof:'captured-conversation-id'});
+ if(duplicate)f.storage.put({schema:1,sequence:295,kind:'request.started',tabId:9,requestId:'proven-root-0',eventAt:100000,sourceUrl:foreign,observedTabUrl:foreign});
+ const result=await reader.foreignSuffixEvents(f.input);assert.equal(result.requestSequences.length,duplicate?130:131);
+ assert.equal(result.requestSequences.includes(150),!duplicate,'cross-batch duplicate cannot acquire a foreign proof');
+ assert.equal(f.storage.writes,0);
+}

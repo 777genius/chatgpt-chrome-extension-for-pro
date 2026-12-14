@@ -16,8 +16,13 @@ const unknownJournalFailureContext=()=>({schema:1,tabId:null,kind:'unknown',rout
 function journalFailureContext(event,tab,options) {
   const tabId=tab?.id??event?.tabId,kind=event?.kind,routes=[];
   let unknown=!Number.isSafeInteger(tabId)||tabId<0||typeof kind!=='string'||!kind||kind.length>128;
-  const values=[event?.sourceUrl??event?.url??tab?.url,tab?.url];
+  const request=typeof kind==='string'&&kind.startsWith('request.');
+  const values=[event?.sourceUrl??event?.url??tab?.url];
+  if(!request||tab?.url!==undefined)values.push(tab?.url);
   for(const value of [event?.url,event?.targetUrl,options?.goalCAS?.url])if(value!==undefined)values.push(value);
+  const wire=requestWireSource(event);
+  if(wire)values.push(wire);
+  else if(event?.wireSourceUrl!==undefined||event?.wireUserId!==undefined||event?.wireSourceProof!==undefined)unknown=true;
   for(const value of values) {
     const canonical=retryDraftUrl(value);
     if(!canonical||canonical!==value)unknown=true;
@@ -1240,7 +1245,8 @@ function appendJournal(event, tab = {}, options = {}) {
     const provisional=goalCAS?{schema:1,url:goalCAS.url,tabId,sequence,kind:event.kind,expected:goalCAS.expected,next:goalCAS.next}:null;
     writeStage='commit-event';
     failureContextReliable=(entry.operationId||undefined)===failureContext.operationId&&entry.goalId===failureContext.goalId&&
-      [entry.sourceUrl,entry.observedTabUrl,...(entry.targetUrl?[entry.targetUrl]:[])].every(value=>failureContext.routes.includes(value));
+      [entry.sourceUrl,...(entry.observedTabUrl||!entry.kind.startsWith('request.')?[entry.observedTabUrl]:[]),
+        ...(entry.targetUrl?[entry.targetUrl]:[]),...(requestWireSource(entry)?[requestWireSource(entry)]:[])].every(value=>failureContext.routes.includes(value));
     await chrome.storage.local.set({ [`${JOURNAL_PREFIX}${String(sequence).padStart(12, '0')}`]: entry,
       [JOURNAL_META]: updatedMeta,...(goalCASKey?{[goalCASKey]:goalCAS.next,[GOAL_CAS_RECEIPT]:provisional}:{}),
       ...(retryCAS?{[RETRY_CAS_RECEIPT]:{schema:1,...retryCAS}}:{}),...handoffChanges });
