@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const SCRIPT_VERSION = '1.8.212';
+  const SCRIPT_VERSION = '1.8.213';
   if (globalThis.__chatgptNotifierVersion === SCRIPT_VERSION && globalThis.__chatgptNotifierAlive?.()) return;
   document.dispatchEvent(new document.defaultView.Event('chatgpt-notifier-retire-invalidated'));
   globalThis.__chatgptNotifierDispose?.();
@@ -2472,6 +2472,9 @@
       errorScanTimer=null;
       retryStateReady(true);
       checkErrors();
+      // Rename readiness can arrive after completion without focus or a DOM
+      // change. Reuse the existing browser tick and the worker's retry budget.
+      void renameHandoff();
       return;
     }
     if(message?.type==='CHATGPT_HANDOFF_NAVIGATION_READY'){

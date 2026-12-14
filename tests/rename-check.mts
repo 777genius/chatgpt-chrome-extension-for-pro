@@ -8,7 +8,7 @@ type Completion = { tabId: number; url: string; requestId: string; statusCode: n
 type ProbeOptions = { action: string; url: string; operationId: string; title: string; previousTitle?: string };
 type Result = {ok: boolean; reason?: string; clicked?: boolean; ready?: boolean; waiting?:boolean;retryable?:boolean; streaming?:boolean; title?: string; conversationId?: string};
 type Stored = {id: string; stage: string; sourceUrl: string; targetUrl: string; sentAt: number; naming: unknown; titleStatus?: string; titleReason?: string; previousTitle?: string; titleSaveStartedAt?: number; titlePreviousTargetUrl?: string; titleTargetAlias?: string; titleRetryable?:boolean;titleRetryAfter?:number;titlePrepareAttempts?:number;titlePreparationVersion?:number;titlePreparationTitle?:string;titleRefusalRetries?:number};
-type Mode = 'late-ack' | 'success' | 'no-ack' | 'failed-ack' | 'wrong-request' | 'wrong-path' | 'split-utf8' | 'wrong-cache' | 'missing-cache' | 'error-cache' | 'unsaved' | 'navigate' | 'deadline' | 'optimistic' | 'temporary-to-server' | 'wrong-alias' | 'query-normalization' | 'plural' | 'plural-post' | 'plural-wrong-id' | 'plural-wrong-title' | 'plural-failed-ack' | 'plural-get' | 'plural-wrong-tab' | 'native' | 'native-wrong-id' | 'native-wrong-title' | 'native-patch' | 'native-failed-ack' | 'native-wrong-tab' | 'streaming' | 'late-menu' | 'no-header' | 'sidebar-no-header' | 'sidebar-hidden-no-header' | 'sidebar-outside-header' | 'sidebar-menu' | 'sidebar-hidden' | 'sidebar-wrong-chat' | 'sidebar-hidden-delayed-cancel' | 'sidebar-modal' | 'sidebar-native-title' | 'sidebar-stale-visible' | 'sidebar-stale-title' | 'sidebar-stale-no-ack' | 'sidebar-stale-failed-ack';
+type Mode = 'late-ack' | 'success' | 'no-ack' | 'failed-ack' | 'wrong-request' | 'wrong-path' | 'split-utf8' | 'wrong-cache' | 'missing-cache' | 'error-cache' | 'unsaved' | 'navigate' | 'deadline' | 'optimistic' | 'temporary-to-server' | 'wrong-alias' | 'query-normalization' | 'plural' | 'plural-post' | 'plural-wrong-id' | 'plural-wrong-title' | 'plural-failed-ack' | 'plural-get' | 'plural-wrong-tab' | 'native' | 'native-wrong-id' | 'native-wrong-title' | 'native-patch' | 'native-failed-ack' | 'native-wrong-tab' | 'streaming' | 'late-menu' | 'no-header' | 'sidebar-no-header' | 'sidebar-hidden-no-header' | 'sidebar-outside-header' | 'sidebar-menu' | 'sidebar-svg' | 'sidebar-inline' | 'sidebar-inline-blur' | 'sidebar-inline-no-ack' | 'sidebar-inline-owner-edit' | 'sidebar-hidden' | 'sidebar-wrong-chat' | 'sidebar-hidden-delayed-cancel' | 'sidebar-modal' | 'sidebar-native-title' | 'sidebar-stale-visible' | 'sidebar-stale-title' | 'sidebar-stale-no-ack' | 'sidebar-stale-failed-ack';
 const sourceUrl = 'https://chatgpt.com/c/source';
 const targetUrl = 'https://chatgpt.com/c/target';
 const temporaryUrl='https://chatgpt.com/c/local-chatgpt%3Alocal-target-id';
@@ -55,8 +55,34 @@ function harness(mode: Mode = 'success') {
       const mask=icon.getAttribute('style')!.match(/mask-image:\s*(.*?);\s*mask-position/s)?.[1]||'';
       Object.defineProperty(icon,'style',{value:{maskImage:mask},configurable:true});
     }
+    if(withRename&&(mode==='sidebar-svg'||mode.startsWith('sidebar-inline')))menu.querySelector('[role="menuitem"]')!.innerHTML='<svg><use href="/assets/icons.svg#codex-icon-pencil-light-16" /></svg>Rename';
     menu.querySelector('[role="menuitem"]')!.addEventListener('click',()=>{
       selected++;
+      if(mode.startsWith('sidebar-inline')) {
+        const row=trigger.closest('[data-sidebar-cycle-item]')!,link=row.querySelector('a')!,input=document.createElement('input');
+        input.setAttribute('data-inline-rename-input','true');input.value=link.textContent!;
+        (input as any).__reactProps$test={value:input.value};
+        input.addEventListener('input',()=>{
+          assert.equal((storage['handoff:7'] as Stored).titleStatus,'saving','blur-capable input requires intent before edit');
+          assert.ok((storage['handoff:7'] as Stored).titleSaveStartedAt);
+          (input as any).__reactProps$test={value:input.value};
+          if(mode==='sidebar-inline-blur')input.dispatchEvent(new window.Event('blur'));
+        });
+        const commitInline=()=>{
+          saved++;document.title=input.value;link.textContent=input.value;input.replaceWith(link);
+          if(mode==='sidebar-inline-no-ack')return;
+          const request:Request={tabId:7,method:'POST',url:'https://chatgpt.com/backend-api/conversation/id/target/rename',requestId:'inline-title',requestBody:{raw:[{bytes:new TextEncoder().encode(JSON.stringify({title:input.value})).buffer as ArrayBuffer}]}};
+          before.forEach(fn=>fn(request));complete.forEach(fn=>fn({tabId:7,url:request.url,requestId:request.requestId,statusCode:200}));
+        };
+        input.addEventListener('blur',commitInline);
+        input.addEventListener('keydown',event=>{
+          if((event as KeyboardEvent).key==='Escape'){input.replaceWith(link);return;}
+          if((event as KeyboardEvent).key==='Enter')commitInline();
+        });
+        link.replaceWith(input);menu.remove();
+        if(mode==='sidebar-inline-owner-edit'){input.value='Owner edited title';(input as any).__reactProps$test={value:input.value};}
+        return;
+      }
       const dialog=document.createElement('section');dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');dialog.innerHTML=dialogEvidence.html;document.body.append(dialog);
       // Native modal temporarily makes the header inert; the stored operation
       // must still permit fill/save without reauthorizing through that header.
@@ -90,6 +116,7 @@ function harness(mode: Mode = 'success') {
   if(mode==='no-header'||mode==='sidebar-no-header'||mode==='sidebar-hidden-no-header'||mode==='sidebar-outside-header')actions.remove();
   if(mode.startsWith('sidebar-')) {
     const row=document.createElement('div');row.setAttribute('data-sidebar-cycle-item','');
+    row.setAttribute('data-sidebar-archive-chatgpt-id','target');row.setAttribute('aria-current','page');
     row.innerHTML=`<a aria-current="page" href="${mode==='sidebar-wrong-chat'?'https://chatgpt.com/c/other':targetUrl}">Native saved chat</a><button id="saved-chat-menu" aria-haspopup="menu"><svg><use href="#ellipsis-horizontal" /></svg></button>`;
     const link=row.querySelector('a')!,trigger=row.querySelector('button')!;
     link.textContent=mode==='sidebar-native-title'||mode.startsWith('sidebar-stale')?'Server stored title':document.title;
@@ -158,6 +185,50 @@ function harness(mode: Mode = 'success') {
   assert.equal(result.ok,true);assert.equal(h.record.titleStatus,'confirmed');
   assert.equal(h.saved,1,'exact sidebar menu renames even when the header has no ellipsis');
   assert.equal(h.sent,0,'rename never submits the message composer');
+}
+{
+  const h=harness('sidebar-svg');
+  const share=h.document.querySelector('header button[aria-label="Поделиться"]')||
+    Array.from(h.document.querySelectorAll('header button')).find(n=>n.textContent?.includes('Поделиться'))!;
+  share.setAttribute('aria-disabled','true');
+  const result=await h.rename();
+  assert.equal(result.ok,true,result.reason||'disabled Share does not disable native sidebar Rename');
+  assert.equal(h.record.titleStatus,'confirmed');
+  assert.equal(h.document.title,expectedTitle);
+  assert.equal(h.saved,1);assert.equal(h.sent,0);
+}
+for(const mode of ['sidebar-inline','sidebar-inline-blur'] as const) {
+  const h=harness(mode);
+  const result=await h.rename();assert.equal(result.ok,true,result.reason||'inline rename');assert.equal(h.record.titleStatus,'confirmed');
+  assert.equal(h.document.title,expectedTitle);assert.equal(h.saved,1);assert.equal(h.sent,0);
+  await h.rename();assert.equal(h.saved,1,'confirmed inline Enter is never repeated');
+}
+{
+  const h=harness('sidebar-svg');
+  const share=Array.from(h.document.querySelectorAll('header button')).find(n=>n.textContent?.includes('Поделиться'))!;
+  const props=(share as any).__reactFiber$test.memoizedProps;props.isStreaming=true;
+  share.setAttribute('aria-disabled','true');
+  await h.rename();assert.equal(h.opened,0,'sidebar fallback never opens during native streaming');
+  assert.equal(h.saved,0);assert.equal(h.record.titlePrepareAttempts,0);
+}
+{
+  const h=harness('sidebar-inline-no-ack');
+  assert.equal((await h.rename()).ok,false);assert.equal(h.saved,1);
+  await h.rename();assert.equal(h.saved,1,'unknown inline save is never repeated');
+}
+{
+  const h=harness('sidebar-inline-owner-edit');
+  assert.equal((await h.rename()).ok,false);assert.equal(h.saved,0);
+  assert.equal(h.record.titleSaveStartedAt,undefined,'owner edit is refused before save intent');
+  assert.equal(h.document.querySelector('input[data-inline-rename-input]')?.getAttribute('value'),'Owner edited title');
+}
+{
+  const h=harness(),options={url:targetUrl,operationId:'handoff',title:expectedTitle,previousTitle:evidence.title};
+  for(const action of ['open','select'])assert.equal(h.probe({...options,action}).ok,true);
+  h.document.querySelector('[role="dialog"]')!.remove();
+  const result=h.probe({...options,action:'fill'});
+  assert.equal(result.ok,false);assert.equal(result.reason,'rename-form-not-ready');
+  assert.equal(h.saved,0,'a remounted/missing native input is a no-save wait, not a TypeError');
 }
 {
   const h=harness('sidebar-hidden-no-header');const result=await h.rename();

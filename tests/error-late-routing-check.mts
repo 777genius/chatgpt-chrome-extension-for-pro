@@ -20,7 +20,7 @@ async function fixture() {
  const ctx=createContext({document,URL,Date:class extends Date{static now(){return now;}},Number,Map,Set,
   location:{href:url,pathname:path},ChatGPTHandoffTitle:{chatUrl:(s:string)=>s},
   __chatgptNotifierAttemptId:'100000',__chatgptNotifierRequestId:'failed-request',__chatgptNotifierRequestStartedAt:100000,
-  retryStateReady:()=>true,runtimeAvailable:()=>true,stopContext:()=>{},replacingDraft:false,pendingDrafts:new Map(),
+  retryStateReady:()=>true,runtimeAvailable:()=>true,stopContext:()=>{},renameHandoff:async()=>{},replacingDraft:false,pendingDrafts:new Map(),
   errorScanTimer:null,currentErrors:()=>banner?[alert]:[],errorTextForAlert:()=>alert.textContent!.replace(button.textContent,'').trim(),
   latestPromptSnapshot:()=>({promptKey:prompt}),recoveryFirstSeen:new Map(),visibleErrors:new Set(),
   retryState:()=>state,watchToken:0,answerWaitSlot:{cancel(){}},RECOVERY_GRACE_MS:3000,RETRY_WINDOW_MS:120000,

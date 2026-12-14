@@ -164,7 +164,7 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
       if (ChatGPTHandoffTitle.chatUrl(tab.url)!==url) throw new Error('Открыт другой чат; переименование отменено');
       const result=await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:controlChatTitle,
         args:[{action,url,operationId:id,title:pending.title,expiresAt:deadline,
-          expectedNativeTitle:record.titleExpectedNativeBaseline,...extra}]});
+          expectedNativeTitle:record.titleExpectedNativeBaseline,saveIntent:record.titleStatus==='saving',...extra}]});
       return result[0]?.result||{ok:false,reason:'Страница не ответила'};
     }
     try {
@@ -222,6 +222,13 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
         let result;
         do {if(Date.now()>=deadline)throw notReady('Истекло время подготовки переименования');result=await probe(action,{previousTitle});if(!result.ok&&result.retryable)await wait(250);} while(!result.ok&&result.retryable&&Date.now()<deadline);
         if(!result.ok)throw result.retryable?notReady(result.reason):new Error(result.reason);
+        if(result.saveIntentRequired) {
+          if(goalOperationId)deadline=Date.now()+60000;
+          await update('saving',{previousTitle,titleSaveStartedAt:Date.now()});
+          pendingTitles.set(tabId,pending);
+          result=await probe(action,{previousTitle});
+          if(!result.ok)throw new Error(result.reason||'Подготовка названия не подтверждена');
+        }
         await wait(250);
       }
       // Durable intent before one click. A lost reply never causes a second save.
@@ -229,11 +236,16 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
       // Menu and form preparation share the short Goal delivery deadline.
       // Once prepared, a native save and its ACK retain their full window.
       if(goalOperationId)deadline=Date.now()+60000;
-      await update('saving',{previousTitle,titleSaveStartedAt:Date.now()});
+      if(record.titleStatus!=='saving')await update('saving',{previousTitle,titleSaveStartedAt:Date.now()});
       pendingTitles.set(tabId,pending);
       let saved;
-      do {if(Date.now()>=deadline)throw new Error('Истекло время переименования');saved=await probe('save',{previousTitle});if(!saved.ok&&saved.retryable)await wait(250);} while(!saved.ok&&saved.retryable&&Date.now()<deadline);
-      if(!saved.ok||!saved.clicked)throw new Error(saved.reason||'Сохранение названия не подтверждено');
+      do {
+        if(Date.now()>=deadline)throw new Error('Истекло время переименования');
+        if(pending.ack){saved={ok:true};break;}
+        saved=await probe('save',{previousTitle});
+        if(!saved.ok&&saved.retryable&&!pending.ack)await wait(250);
+      } while(!saved.ok&&saved.retryable&&!pending.ack&&Date.now()<deadline);
+      if((!saved.ok||!saved.clicked)&&!pending.ack)throw new Error(saved.reason||'Сохранение названия не подтверждено');
       while(Date.now()<deadline) {
         if(pending.failure)throw new Error(pending.failure);
         let state=await probe('inspect');
