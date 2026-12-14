@@ -45,7 +45,7 @@ function controlChatTitle(options) {
         return {ok:true};
       }
       const inline=inlineInput(state);
-      if(inline&&!state.saved&&!state.inlineBlurred&&options.saveObserved!==true&&
+      if(inline&&(!state.inlineEditor||state.inlineEditor===inline)&&!state.form&&!state.saved&&!state.inlineBlurred&&options.saveObserved!==true&&
           [state.title,state.previousFormTitle].includes(inline.value)) {
         inline.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',bubbles:true,cancelable:true}));
         // Closing the sidebar while this input is mounted can trigger onBlur
@@ -218,6 +218,10 @@ function controlChatTitle(options) {
     return options.saveIntent===true?{ok:true,awaitingAck:true}:{ok:false,reason:'title-save-intent-missing'};
   }
   const inline=inlineInput(state);
+  // The first fill identifies a blur-capable editor before the worker awaits
+  // durable intent. Its disappearance cannot authorize a different form.
+  if(state.inlineEditor&&state.inlineEditor!==inline||inline&&state.form)
+    return {ok:false,reason:'title-form-changed'};
   if(inline) {
     if(document.title!==state.previousTitle||state.input&&state.input!==inline)return {ok:false,reason:'title-form-changed'};
     const key=Object.keys(inline).find(key=>key.startsWith('__reactProps$'));
@@ -226,8 +230,9 @@ function controlChatTitle(options) {
       if(inline.value!==state.previousFormTitle)return {ok:false,reason:'title-edited-by-user'};
       // Inline Rename commits on blur as well as Enter. The worker must save
       // its durable intent and start ACK observation before changing the value.
-      if(options.saveIntent!==true)return {ok:true,saveIntentRequired:true};
+      state.inlineEditor=inline;
       state.input=inline;
+      if(options.saveIntent!==true)return {ok:true,saveIntentRequired:true};
       // Native inline Rename can submit on blur before a network event or ACK
       // reaches the worker. Never dispatch Enter after observing that blur.
       inline.addEventListener('blur',()=>{state.inlineBlurred=true;},{once:true,capture:true});

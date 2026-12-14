@@ -286,7 +286,13 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
           deadline=Date.now()+60000;
           await update('saving',{previousTitle,titleSaveStartedAt:Date.now(),titleInlineSaveIntent:true});
           pendingTitles.set(tabId,pending);
-          result=await probe(action,{previousTitle});
+          // Only explicit pre-mutation refusals may retry on this same bound
+          // inline editor. A missing reply or changed editor is not a refusal.
+          do {
+            if(Date.now()>=deadline)throw new Error('Истекло время переименования');
+            result=await probe(action,{previousTitle});
+            if(!result.ok&&result.retryable&&result.reason==='title-model-not-ready'&&pending.requestId===null)await wait(250);
+          } while(!result.ok&&result.retryable&&result.reason==='title-model-not-ready'&&pending.requestId===null&&Date.now()<deadline);
           if(!result.ok)throw new Error(result.reason||'Подготовка названия не подтверждена');
         }
         await wait(250);

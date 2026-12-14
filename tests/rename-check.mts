@@ -793,3 +793,34 @@ for(const change of ['missing-baseline','owner-title'] as const){
  await h.rename();assert.equal(h.opened,0,change);assert.equal(h.saved,0,change);
  assert.equal(h.record.titleStatus,'failed','legacy refusal cannot acquire a new owner-title baseline');
 }
+
+
+// The durable inline intent is an async boundary: neither a replacement
+// inline editor nor a same-title dialog for another chat belongs to it.
+for(const replacement of ['dialog','inline']) {
+ const h=harness('sidebar-inline');
+ let foreign:HTMLInputElement|null=null,edits=0,submits=0;
+ h.onJournal(event=>{
+  if(event.kind!=='handoff.title_saving'||foreign)return;
+  const old=h.document.querySelector('input[data-inline-rename-input]')! as HTMLInputElement;
+  assert.ok(old);const value=old.value;
+  if(replacement==='dialog') {
+   old.remove();const dialog=h.document.createElement('section');
+   dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');dialog.innerHTML=dialogEvidence.html;
+   h.document.body.append(dialog);foreign=dialog.querySelector('input')!;
+   dialog.querySelector('button[type="submit"]')!.addEventListener('click',()=>submits++);
+  } else {
+   foreign=old.cloneNode(true) as HTMLInputElement;old.replaceWith(foreign);
+   foreign.addEventListener('keydown',()=>submits++);
+  }
+  foreign.value=value;(foreign as any).__reactProps$foreign={value};
+  foreign.addEventListener('input',()=>edits++);
+ });
+ const result=await h.rename();
+ assert.equal(result.ok,false,replacement+' cannot inherit the bound inline editor');
+ assert.equal(result.reason,'title-form-changed');
+ assert.equal(edits,0);assert.equal(submits,0);assert.equal(h.saved,0);
+ assert.ok(foreign);assert.equal((foreign as HTMLInputElement).value,evidence.title);
+ assert.equal(h.record.titleStatus,'failed');
+ await h.rename();assert.equal(h.saved,0,'uncertain inline intent remains fenced');
+}
