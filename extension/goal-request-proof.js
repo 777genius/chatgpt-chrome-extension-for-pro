@@ -30,7 +30,7 @@ globalThis.ChatGPTGoalRequestProof=(()=>{
   function userFrom(body) {
     if(body?.action!=='next'||!Array.isArray(body.messages))return null;
     const users=body.messages.filter(m=>m?.author?.role==='user');
-    return users.length===1&&/^[a-z0-9-]{16,64}$/i.test(users[0].id||'')?users[0]:null;
+    return users.length===1&&typeof users[0].id==='string'&&/^[a-z0-9-]{16,64}$/i.test(users[0].id)?users[0]:null;
   }
   function read(details,maxText,rejectFiles=false) {
     try {

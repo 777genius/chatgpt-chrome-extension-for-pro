@@ -39,8 +39,14 @@ function controlChatTitle(options) {
   if (options.action==='cancel') {
     const state=globalThis.__chatgptNotifierTitleOperation;
     if(state?.id===options.operationId) {
+      if(chatUrl(location.href)!==state.url) {
+        // A retained sidebar can still contain the old editor after navigation.
+        delete globalThis.__chatgptNotifierTitleOperation;
+        return {ok:true};
+      }
       const inline=inlineInput(state);
-      if(inline&&!state.saved&&[state.title,state.previousFormTitle].includes(inline.value)) {
+      if(inline&&!state.saved&&!state.inlineBlurred&&options.saveObserved!==true&&
+          [state.title,state.previousFormTitle].includes(inline.value)) {
         inline.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',bubbles:true,cancelable:true}));
         // Closing the sidebar while this input is mounted can trigger onBlur
         // and save it. Wait for native Escape cleanup instead.
@@ -154,7 +160,7 @@ function controlChatTitle(options) {
   }
   if (!state || state.id!==options.operationId || state.url!==options.url || state.title!==options.title || Date.now()-state.createdAt>60000) return {ok:false,reason:'title-operation-changed'};
   if(options.action==='sync-title') {
-    if(state.saved!==true||options.serverConfirmed!==true||savedChatLink(state.url)?.textContent!==state.title)
+    if(state.saved!==true&&state.inlineBlurred!==true||options.serverConfirmed!==true||savedChatLink(state.url)?.textContent!==state.title)
       return {ok:false,reason:'native-title-not-confirmed'};
     if(document.title!==state.previousTitle&&document.title!==state.title)return {ok:false,reason:'title-edited-by-user'};
     document.title=state.title;
@@ -208,6 +214,9 @@ function controlChatTitle(options) {
     return {ok:true};
   }
   if (!state.selected) return {ok:false,reason:'rename-not-selected'};
+  if(options.action==='save'&&state.inlineBlurred===true) {
+    return options.saveIntent===true?{ok:true,awaitingAck:true}:{ok:false,reason:'title-save-intent-missing'};
+  }
   const inline=inlineInput(state);
   if(inline) {
     if(document.title!==state.previousTitle||state.input&&state.input!==inline)return {ok:false,reason:'title-form-changed'};
@@ -219,6 +228,9 @@ function controlChatTitle(options) {
       // its durable intent and start ACK observation before changing the value.
       if(options.saveIntent!==true)return {ok:true,saveIntentRequired:true};
       state.input=inline;
+      // Native inline Rename can submit on blur before a network event or ACK
+      // reaches the worker. Never dispatch Enter after observing that blur.
+      inline.addEventListener('blur',()=>{state.inlineBlurred=true;},{once:true,capture:true});
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(inline,state.title);
       inline.dispatchEvent(new Event('input',{bubbles:true}));
       return {ok:true};

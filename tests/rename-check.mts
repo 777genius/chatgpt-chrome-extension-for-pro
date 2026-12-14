@@ -8,7 +8,7 @@ type Completion = { tabId: number; url: string; requestId: string; statusCode: n
 type ProbeOptions = { action: string; url: string; operationId: string; title: string; previousTitle?: string };
 type Result = {ok: boolean; reason?: string; clicked?: boolean; ready?: boolean; waiting?:boolean;retryable?:boolean; streaming?:boolean; title?: string; conversationId?: string};
 type Stored = {id: string; stage: string; sourceUrl: string; targetUrl: string; sentAt: number; naming: unknown; titleStatus?: string; titleReason?: string; previousTitle?: string; titleSaveStartedAt?: number; titlePreviousTargetUrl?: string; titleTargetAlias?: string; titleRetryable?:boolean;titleRetryAfter?:number;titlePrepareAttempts?:number;titlePreparationVersion?:number;titlePreparationTitle?:string;titleRefusalRetries?:number};
-type Mode = 'late-ack' | 'success' | 'no-ack' | 'failed-ack' | 'wrong-request' | 'wrong-path' | 'split-utf8' | 'wrong-cache' | 'missing-cache' | 'error-cache' | 'unsaved' | 'navigate' | 'deadline' | 'optimistic' | 'temporary-to-server' | 'wrong-alias' | 'query-normalization' | 'plural' | 'plural-post' | 'plural-wrong-id' | 'plural-wrong-title' | 'plural-failed-ack' | 'plural-get' | 'plural-wrong-tab' | 'native' | 'native-wrong-id' | 'native-wrong-title' | 'native-patch' | 'native-failed-ack' | 'native-wrong-tab' | 'streaming' | 'late-menu' | 'no-header' | 'sidebar-no-header' | 'sidebar-hidden-no-header' | 'sidebar-outside-header' | 'sidebar-menu' | 'sidebar-svg' | 'sidebar-inline' | 'sidebar-inline-blur' | 'sidebar-inline-no-ack' | 'sidebar-inline-owner-edit' | 'sidebar-hidden' | 'sidebar-wrong-chat' | 'sidebar-hidden-delayed-cancel' | 'sidebar-modal' | 'sidebar-native-title' | 'sidebar-stale-visible' | 'sidebar-stale-title' | 'sidebar-stale-no-ack' | 'sidebar-stale-failed-ack';
+type Mode = 'late-ack' | 'success' | 'no-ack' | 'failed-ack' | 'wrong-request' | 'wrong-path' | 'split-utf8' | 'wrong-cache' | 'missing-cache' | 'error-cache' | 'unsaved' | 'navigate' | 'deadline' | 'optimistic' | 'temporary-to-server' | 'wrong-alias' | 'query-normalization' | 'plural' | 'plural-post' | 'plural-wrong-id' | 'plural-wrong-title' | 'plural-failed-ack' | 'plural-get' | 'plural-wrong-tab' | 'native' | 'native-wrong-id' | 'native-wrong-title' | 'native-patch' | 'native-failed-ack' | 'native-wrong-tab' | 'streaming' | 'late-menu' | 'no-header' | 'sidebar-no-header' | 'sidebar-hidden-no-header' | 'sidebar-outside-header' | 'sidebar-menu' | 'sidebar-svg' | 'sidebar-inline' | 'sidebar-inline-blur' | 'sidebar-inline-blur-delayed' | 'sidebar-inline-blur-late-request' | 'sidebar-inline-no-ack' | 'sidebar-inline-owner-edit' | 'sidebar-hidden' | 'sidebar-wrong-chat' | 'sidebar-hidden-delayed-cancel' | 'sidebar-modal' | 'sidebar-native-title' | 'sidebar-stale-visible' | 'sidebar-stale-title' | 'sidebar-stale-no-ack' | 'sidebar-stale-failed-ack';
 const sourceUrl = 'https://chatgpt.com/c/source';
 const targetUrl = 'https://chatgpt.com/c/target';
 const temporaryUrl='https://chatgpt.com/c/local-chatgpt%3Alocal-target-id';
@@ -66,13 +66,26 @@ function harness(mode: Mode = 'success') {
           assert.equal((storage['handoff:7'] as Stored).titleStatus,'saving','blur-capable input requires intent before edit');
           assert.ok((storage['handoff:7'] as Stored).titleSaveStartedAt);
           (input as any).__reactProps$test={value:input.value};
-          if(mode==='sidebar-inline-blur')input.dispatchEvent(new window.Event('blur'));
+          if(mode.startsWith('sidebar-inline-blur'))input.dispatchEvent(new window.Event('blur'));
         });
         const commitInline=()=>{
-          saved++;document.title=input.value;link.textContent=input.value;input.replaceWith(link);
-          if(mode==='sidebar-inline-no-ack')return;
+          saved++;clickAt=time;
           const request:Request={tabId:7,method:'POST',url:'https://chatgpt.com/backend-api/conversation/id/target/rename',requestId:'inline-title',requestBody:{raw:[{bytes:new TextEncoder().encode(JSON.stringify({title:input.value})).buffer as ArrayBuffer}]}};
-          before.forEach(fn=>fn(request));complete.forEach(fn=>fn({tabId:7,url:request.url,requestId:request.requestId,statusCode:200}));
+          const observe=()=>before.forEach(fn=>fn(request));
+          const acknowledge=()=>complete.forEach(fn=>fn({tabId:7,url:request.url,requestId:request.requestId,statusCode:200}));
+          if(mode==='sidebar-inline-blur-delayed'||mode==='sidebar-inline-blur-late-request') {
+            // Retain the editor and old browser title until the delayed native
+            // result. A second Enter here would execute commitInline again.
+            if(mode==='sidebar-inline-blur-delayed')observe();
+            delayedCompletion=()=>{
+              if(mode==='sidebar-inline-blur-late-request')observe();
+              link.textContent=input.value;input.replaceWith(link);acknowledge();
+            };
+            return;
+          }
+          document.title=input.value;link.textContent=input.value;input.replaceWith(link);
+          if(mode==='sidebar-inline-no-ack')return;
+          observe();acknowledge();
         };
         input.addEventListener('blur',commitInline);
         input.addEventListener('keydown',event=>{
@@ -197,11 +210,23 @@ function harness(mode: Mode = 'success') {
   assert.equal(h.document.title,expectedTitle);
   assert.equal(h.saved,1);assert.equal(h.sent,0);
 }
-for(const mode of ['sidebar-inline','sidebar-inline-blur'] as const) {
+for(const mode of ['sidebar-inline','sidebar-inline-blur','sidebar-inline-blur-delayed','sidebar-inline-blur-late-request'] as const) {
   const h=harness(mode);
   const result=await h.rename();assert.equal(result.ok,true,result.reason||'inline rename');assert.equal(h.record.titleStatus,'confirmed');
   assert.equal(h.document.title,expectedTitle);assert.equal(h.saved,1);assert.equal(h.sent,0);
+  assert.equal(h.events.filter(event=>event.kind==='handoff.title_request').length,1,'blur and Enter never create two matching requests');
   await h.rename();assert.equal(h.saved,1,'confirmed inline Enter is never repeated');
+}
+{
+  const h=harness('sidebar-inline'),options={url:targetUrl,operationId:'handoff',title:expectedTitle,previousTitle:evidence.title};
+  assert.equal(h.probe({...options,action:'open'}).ok,true);
+  for(let i=0;i<4&&!h.document.querySelector('input[data-inline-rename-input]');i++)h.probe({...options,action:'select'});
+  const input=h.document.querySelector('input[data-inline-rename-input]')!;
+  assert.ok(input);
+  h.location.href='https://chatgpt.com/c/another-chat';
+  h.probe({...options,action:'cancel'});
+  assert.equal(input.isConnected,true,'old inline editor cannot be cancelled from a different live route');
+  assert.equal(h.saved,0);
 }
 {
   const h=harness('sidebar-svg');

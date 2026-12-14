@@ -20,6 +20,11 @@ chrome.webRequest.onBeforeRequest.addListener(details=>{
     for(const item of raw) {if(item.bytes){bytes.set(new Uint8Array(item.bytes),offset);offset+=item.bytes.byteLength;}}
     const body=JSON.parse(new TextDecoder().decode(bytes));
     if (body.title!==pending.title) return;
+    if(pending.requestId!==null) {
+      if(pending.requestId!==details.requestId)pending.failure='Multiple matching native rename requests';
+      return;
+    }
+    pending.requestId=details.requestId;
     titleRequests.set(details.requestId,pending);
     journalInBackground({kind:'handoff.title_request',operationId:pending.id,targetUrl:pending.url,title:pending.title,requestId:details.requestId},{id:details.tabId});
   } catch {}
@@ -29,7 +34,7 @@ chrome.webRequest.onCompleted.addListener(details=>{
   titleRequests.delete(details.requestId);
   if (!pending) return;
   pending.ack=details.statusCode>=200&&details.statusCode<300;
-  pending.failure=pending.ack?'':`HTTP ${details.statusCode}`;
+  if(!pending.failure&&!pending.ack)pending.failure=`HTTP ${details.statusCode}`;
   journalInBackground({kind:'handoff.title_response',operationId:pending.id,targetUrl:pending.url,statusCode:details.statusCode,requestId:details.requestId},{id:details.tabId});
 },TITLE_REQUEST_FILTER);
 chrome.webRequest.onErrorOccurred.addListener(details=>{
@@ -146,7 +151,7 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
     }
     if ((!url&&!targetAlias) || url===ChatGPTHandoffTitle.chatUrl(record.sourceUrl)) return {ok:false,reason:'Не сохранён адрес нового чата'};
     if(targetAlias&&!noSaveIntent)return {ok:false,reason:'Предыдущая попытка переименования не подтверждена; повторная запись отключена'};
-    const pending={id,url,title:record.naming.title,ack:false,failure:''};
+    const pending={id,url,title:record.naming.title,requestId:null,ack:false,failure:''};
     let deadline=0;
     const previousAttempts=record.titlePrepareAttempts||0;
     const notReady=reason=>Object.assign(new Error(reason),{titleRetryable:true});
@@ -241,11 +246,13 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
       let saved;
       do {
         if(Date.now()>=deadline)throw new Error('Истекло время переименования');
-        if(pending.ack){saved={ok:true};break;}
+        if(pending.failure)throw new Error(pending.failure);
+        if(pending.requestId!==null){saved={ok:true,awaitingAck:true};break;}
         saved=await probe('save',{previousTitle});
-        if(!saved.ok&&saved.retryable&&!pending.ack)await wait(250);
-      } while(!saved.ok&&saved.retryable&&!pending.ack&&Date.now()<deadline);
-      if((!saved.ok||!saved.clicked)&&!pending.ack)throw new Error(saved.reason||'Сохранение названия не подтверждено');
+        if(!saved.ok&&saved.retryable&&pending.requestId===null)await wait(250);
+      } while(!saved.ok&&saved.retryable&&pending.requestId===null&&Date.now()<deadline);
+      if((!saved.ok||!saved.clicked&&!saved.awaitingAck)&&pending.requestId===null)
+        throw new Error(saved.reason||'Сохранение названия не подтверждено');
       while(Date.now()<deadline) {
         if(pending.failure)throw new Error(pending.failure);
         let state=await probe('inspect');
@@ -280,7 +287,7 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
       try {
         for(let cleanup=0;cleanup<8;cleanup++) {
           const result=await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:controlChatTitle,
-            args:[{action:'cancel',operationId:id,finalCleanup:cleanup===7}]});
+            args:[{action:'cancel',operationId:id,saveObserved:pending.requestId!==null,finalCleanup:cleanup===7}]});
           if(!result[0]?.result?.pending)break;
           await wait(250);
         }
