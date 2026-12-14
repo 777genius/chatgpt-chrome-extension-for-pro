@@ -20,7 +20,7 @@ async function fixture(initial:'remount'|'reword'|'exhaust'|'Stop'|'probe-unavai
  const location={href:url,pathname:new URL(url).pathname},editor=document.querySelector('textarea')!;
  editor.value=draft;
  let alert=document.querySelector('aside')!,time=100000,sequence=0,waits=0,ready=false,navigations=0,submitted=0;
- let inspectionAction='new-chat',verified=true,lostBegin=false,inspections=0,afterInspect:(()=>void)|null=null,afterReasoning:(()=>void)|null=null;
+ let inspectionAction='new-chat',verified=true,lostBegin=false,inspections=0,missingClock=false,identityProof=false,afterInspect:(()=>void)|null=null,afterReasoning:(()=>void)|null=null;
  const state:Value={failures:[1,2],remainingRetries:1,lastAttempt:'same-request',terminalHandled:false,blocked:false};
  const timers=new Map<number,()=>void>(),messages:Value[]=[],records:Value[]=[],audits:Value[]=[],warnings:string[]=[];
  const context=createContext({URL,Number,Date:class extends Date{static now(){return time;}},Object,Array,Map,Set,
@@ -58,7 +58,8 @@ async function fixture(initial:'remount'|'reword'|'exhaust'|'Stop'|'probe-unavai
     if(++inspections===2&&initial==='probe-unavailable')return {ok:false,action:'unknown'};
     if(message.expectedRequestId){assert.equal(message.expectedRequestId,'failed-request');assert.equal(message.expectedStartedAt,100000);}
     const result={ok:true,action:inspectionAction,incomplete:!ready,messages:ready?[{role:'user',text:'Synthetic objective'},{role:'assistant',text:'Synthetic answer'}]:[],
-     deliveryUserSentAtMs:100000,deliveryRequestVerified:verified};
+     deliveryUserSentAtMs:missingClock?null:100000,deliveryRequestVerified:verified,
+     ...(identityProof?{deliveryRequestProof:'request-user-id'}:{})};
     afterInspect?.();return result;
    }
    if(message.type==='CHATGPT_HANDOFF_BEGIN'){
@@ -76,7 +77,8 @@ async function fixture(initial:'remount'|'reword'|'exhaust'|'Stop'|'probe-unavai
  const fire=async()=>{assert.equal(timers.size,1);const[id,callback]=[...timers][0];timers.delete(id);time+=30000;callback();await nextTurn();await nextTurn();};
  return {context,state,editor,records,messages,audits,warnings,timers,remount,fire,document,
   route:()=>context.routeError({fingerprint:'error|'+prompt+'|Discussion length limit',response:'Discussion length limit'},prompt,alert),
-  ready:()=>{ready=true;},action:(value:string)=>{inspectionAction=value;},verified:(value:boolean)=>{verified=value;},lostBegin:()=>{lostBegin=true;},
+  ready:()=>{ready=true;},action:(value:string)=>{inspectionAction=value;},verified:(value:boolean)=>{verified=value;},
+  missingClock:(proven:boolean)=>{missingClock=true;identityProof=proven;},lostBegin:()=>{lostBegin=true;},
   inspectRace:(hook:()=>void)=>{afterInspect=hook;},reasoningRace:(hook:()=>void)=>{afterReasoning=hook;},counts:()=>({navigations,submitted}),scan:async()=>{context.checkErrors();await nextTurn();await nextTurn();}};
 }
 for(const when of ['remount','reword','exhaust','probe-unavailable'] as const) {
@@ -193,3 +195,12 @@ for(const change of ['Stop','Pause','Goal-replaced','Goal-created','request','to
  assert.equal(f.counts().navigations,0);assert.equal(f.timers.size,0);assert.equal(f.editor.value,draft);
 }
 console.log('History preclaim: initial/later native banner remounts recover once; exact request/Stop/token/URL/draft/mode/budget and unknown-BEGIN fences remain intact.');
+
+{
+ const f=await fixture();f.missingClock(false);await f.route();f.ready();await f.fire();
+ assert.equal(f.records.length,0,'a missing clock without a request-to-row witness cannot create a handoff');
+ assert.equal(f.timers.size,1);
+ f.missingClock(true);await f.fire();
+ assert.equal(f.records.length,1,'exact captured-user proof recovers late terminal history without inventing a clock');
+ assert.equal(f.counts().navigations,1);assert.equal(f.editor.value,draft);
+}

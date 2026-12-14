@@ -104,7 +104,6 @@ console.log('Late native errors: real MAIN probe + scanner + router + periodic t
  let durationReads=0,draftRestores=0,cancels=0;
  f.ctx.consumeDuration=()=>{durationReads++;return 5;};
  f.ctx.restoreDraft=async()=>{draftRestores++;};
- f.ctx.pendingDrafts.set(path,'owner draft');
  f.ctx.answerWaitSlot={cancel(){cancels++;}};
  for(let i=0;i<4;i++){f.tick();await f.flush();}
  assert.equal(f.notices.length,1,'one visible error notice while retry state is unknown');
@@ -151,4 +150,15 @@ console.log('Late native errors: real MAIN probe + scanner + router + periodic t
  f.advance();f.tick();await f.flush();f.tick();await f.flush();
  assert.equal(reads,2);assert.equal(f.notices.length,1,'repeated failed reads cannot repeat the same notice');
  assert.equal(f.delegated.length,0);
+}
+
+{
+ const f=await fixture();f.reveal();
+ let restored=0;f.ctx.pendingDrafts.set(path,'owner draft');
+ f.ctx.restoreDraft=async()=>{restored++;f.ctx.pendingDrafts.delete(path);};
+ f.ctx.retryStateReady=()=>false;
+ f.tick();await f.flush();
+ assert.equal(restored,1,'returning to a pending draft invokes its guarded restoration even before retry state is ready');
+ assert.equal(f.ctx.pendingDrafts.size,0);
+ assert.equal(f.delegated.length,0);assert.equal(f.handoffs.length,0);assert.equal(f.notices.length,0);
 }

@@ -4858,13 +4858,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const [checked]=await chrome.scripting.executeScript({target:{tabId:sender.tab.id},world:'MAIN',
           func:inspectCompletedTurn,args:[bindingUrl,true]});
         const native=checked?.result;
+        const timed=Number.isFinite(native?.userSentAtMs)&&Math.abs(native.userSentAtMs-receipt.startedAt)<=10000;
+        // A deferred terminal handoff may have an exact captured user and
+        // mounted server message but no native clock. Use the independent
+        // error-row witness too; never borrow a timestamp or accept an alias
+        // without the matching captured destination.
+        const boundUser=message.captureHistory===true&&result?.action==='new-chat'&&
+          native?.userSentAtMs===null&&native.lastUserSentAtMs===null&&native.nativeUserRequestIdentity===true&&
+          result.deliveryUserSentAtMs===null&&result.recoveryBinding?.kind==='user'&&
+          ChatGPTHandoffTitle.chatUrl(result.recoveryBinding.url)===bindingUrl&&
+          typeof result.recoveryBinding.entryId==='string'&&result.recoveryBinding.entryId&&
+          result.recoveryBinding.userId===receipt.submittedUserId&&
+          (native.nativeConversationId===new URL(bindingUrl).pathname.split('/').at(-1)||
+            ChatGPTHandoffTitle.chatUrl(receipt.url)===bindingUrl&&/^local-chatgpt:[a-z0-9-]+$/.test(native.nativeConversationId||''));
         if(!native?.ok||native.url!==bindingUrl||native.isLatest!==true||native.isReadOnly!==false||
             native.hasError!==true||native.generating!==false||native.userId!==receipt.submittedUserId||
-            !Number.isFinite(native.userSentAtMs)||Math.abs(native.userSentAtMs-receipt.startedAt)>10000||
-            result?.deliveryUserSentAtMs!==native.userSentAtMs||!['retry','new-chat'].includes(result?.action)||
+            !timed&&!boundUser||result?.deliveryUserSentAtMs!==native.userSentAtMs||!['retry','new-chat'].includes(result?.action)||
             JSON.stringify(await latestRequestReceipt(sender.tab.id))!==receiptSignature||
             ChatGPTHandoffTitle.chatUrl((await chrome.tabs.get(sender.tab.id)).url)!==bindingUrl)return {ok:false,action:'unknown'};
-        result={...result,deliveryRequestVerified:true};
+        result={...result,deliveryRequestVerified:true,...(boundUser?{deliveryRequestProof:'request-user-id'}:{})};
       }
       const {historyCandidates,...visibleResult}=result||{};
       const boundedFallback=message.captureHistory&&result?.historyDiagnostics?.captureTooLarge===true&&Array.isArray(historyCandidates);

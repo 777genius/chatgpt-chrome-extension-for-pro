@@ -1729,7 +1729,8 @@
         let goalId=pendingGoal?cause.goalId:null,deadlineAt=pendingGoal?cause.goalDeadlineAt:Infinity;
         deferred.goalId=goalId;deferred.deadlineAt=deadlineAt;
         const nativeMatches=next=>!requestBound||next.deliveryRequestVerified===true&&
-          Number.isFinite(next.deliveryUserSentAtMs)&&Math.abs(next.deliveryUserSentAtMs-failedStartedAt)<=10000;
+          (Number.isFinite(next.deliveryUserSentAtMs)&&Math.abs(next.deliveryUserSentAtMs-failedStartedAt)<=10000||
+           next.deliveryUserSentAtMs===null&&next.deliveryRequestProof==='request-user-id');
         const schedule=()=>{
           if(!sameFailedRequest()||Date.now()>=deadlineAt){cancel();return;}
           const delay=pendingGoal&&Date.now()-beganAt<120000?5000:30000;
@@ -1870,12 +1871,14 @@
   function checkErrors() {
     errorScanTimer = null;
     if (!runtimeAvailable()) { stopContext(); return; }
+    // Restoring a pending draft has its own editor/claim guards. It must
+    // precede retry readiness because that gate is busy while a draft exists.
+    if (!replacingDraft && pendingDrafts.has(location.pathname)) {
+      void restoreDraft().catch(()=>{});
+    }
     let readUnavailable=false;
     const retryReady=retryStateReady(false,()=>{readUnavailable=true;});
     if(!retryReady&&!readUnavailable)return;
-    if (retryReady && !replacingDraft && pendingDrafts.has(location.pathname)) {
-      void restoreDraft().catch(()=>{});
-    }
     const next = new Set();
     const errors = currentErrors();
     for (const node of recoveryFirstSeen.keys()) if (!errors.includes(node)) recoveryFirstSeen.delete(node);
