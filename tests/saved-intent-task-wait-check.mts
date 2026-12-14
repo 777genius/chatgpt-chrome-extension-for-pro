@@ -8,19 +8,35 @@ const url='https://chatgpt.com/c/12345678-1234-1234-1234-123456789abc',root='htt
 const uid='synthetic-saved-user-001',promptKey=new URL(url).pathname+'|'+uid,baselineKey=new URL(url).pathname+'|older-user';
 const goalKey='chatgpt-goal:'+url,cpKey='chatgpt-completion-checkpoint:7';
 const tick=()=>new Promise<void>(resolve=>setImmediate(resolve));
-async function fixture(missingClock=false) {
+async function fixture(missingClock=false,offscreen=false) {
  const data:V={},sent:V[]=[],writes:V[]=[],receipts=new Map<number,V>();let clock=1000000,serial=0;
- let requestListener!:(details:V)=>void,messageListener!:(message:V,sender:V,reply:(value:V)=>void)=>unknown;
+ let requestListener!:(details:V)=>void,messageListener!:(message:V,sender:V,reply:(value:V)=>void)=>unknown,unmounted=false,strictChange:V={},nativeProbes=0,hook:((n:number)=>void)|null=null,writeHook:((value:V)=>void)|null=null;
  const native:V={ok:true,url,isLatest:true,isReadOnly:false,firstTurn:false,generating:false,hasError:false,
   turnStatus:'complete',assistantCompleted:true,assistantPhase:'final_answer',assistantKey:'synthetic-answer',
   userId:uid,userText:'Synthetic saved-chat objective',promptKey,userSentAtMs:clock,lastUserSentAtMs:clock,
   nativeUserRequestIdentity:true,nativeConversationId:new URL(url).pathname.split('/').at(-1),goalResponse:'Useful progress. TASK_WAIT 2',goalRawExact:false};
  if(missingClock){native.userSentAtMs=null;native.lastUserSentAtMs=null;}
  const storage={get:async(keys:string|string[])=>structuredClone(Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(k=>[k,data[k]]))),
-  set:async(values:V)=>{writes.push(structuredClone(values));Object.assign(data,structuredClone(values));}};
+  set:async(values:V)=>{writes.push(structuredClone(values));Object.assign(data,structuredClone(values));writeHook?.(values);}};
  const chrome={storage:{local:storage},runtime:{getManifest:()=>({version:'synthetic'}),onMessage:{addListener:(fn:typeof messageListener)=>{messageListener=fn;}}},
   tabs:{get:async(id:number)=>({id,url}),query:async()=>[{id:7,url,status:'complete'}],sendMessage:async(_id:number,message:V)=>{sent.push(message);return {ok:true};}},
-  scripting:{executeScript:async()=>[{result:structuredClone(native)}]},webRequest:{onBeforeRequest:{addListener:(fn:typeof requestListener)=>{requestListener=fn;}}},
+  scripting:{executeScript:async(input:V)=>{
+   if(input.func===context.inspectNativeTaskWait) {
+    nativeProbes++;hook?.(nativeProbes);
+    const expected=input.args[1];
+    if(expected.userId!==native.userId||!expected.userTexts.includes(native.userText))return [{result:{ok:false}}];
+    if(/^local-chatgpt:/.test(native.nativeConversationId)&&(!expected.sourceProof||expected.sourceProof.url!==url||expected.sourceProof.userId!==native.userId))return [{result:{ok:false}}];
+    if(expected.conversationAlias&&expected.conversationAlias!==native.nativeConversationId)return [{result:{ok:false}}];
+    if(expected.mode==='user-identity')return [{result:{ok:true,nativeRequestIdentityOnly:true,url,nativeConversationId:native.nativeConversationId,
+     userId:native.userId,userText:native.userText,userSentAtMs:native.userSentAtMs,lastUserSentAtMs:native.lastUserSentAtMs,promptKey:native.promptKey,
+     isLatest:true,isReadOnly:false,nativeUserRequestIdentity:true,...strictChange}}];
+    if(native.generating||native.hasError)return [{result:{ok:false}}];
+    return [{result:{ok:true,taskWaitNativeOnly:true,url,nativeConversationId:native.nativeConversationId,userId:native.userId,userText:native.userText,
+     userSentAtMs:native.userSentAtMs,lastUserSentAtMs:native.lastUserSentAtMs,promptKey:native.promptKey,
+     assistantKey:native.assistantKey,assistantId:'synthetic-final-id',minutes:2,taskWaitResponse:native.goalResponse,...strictChange}}];
+   }
+   return [{result:unmounted?{ok:false,reason:'native-turn-missing'}:structuredClone(native)}];
+  }},webRequest:{onBeforeRequest:{addListener:(fn:typeof requestListener)=>{requestListener=fn;}}},
   alarms:{create:async()=>{},clear:async()=>true}};
  const context=createContext({URL,console,chrome,TextEncoder,TextDecoder,Uint8Array,setTimeout,clearTimeout,
   Date:class extends Date{static now(){return clock;}},crypto:{subtle:webcrypto.subtle,randomUUID:()=>`saved-intent-${++serial}`},
@@ -28,7 +44,8 @@ async function fixture(missingClock=false) {
   manualRequestReceiptsByTab:receipts,rememberRequestReceipt:async()=>{},latestRequestReceipt:async()=>receipts.get(7)||null,
   readChatStatus:async()=>({revision:1,status:{kind:'loading',eventAt:1000000}}),markChatLoading:async()=>({}),broadcastChatStatus:async()=>{},
   bindRequestOperationReceipt:async(tabId:number,requestId:string,startedAt:number,operationId:string)=>{const receipt=receipts.get(tabId);if(receipt?.requestId===requestId&&receipt.startedAt===startedAt)receipt.operationId=operationId;},handoffKey:(id:number)=>'chatgpt-handoff:'+id,
-  signalConversationRequestEvent:async()=>{},stageObservedGoalFollowup:async()=>{},inspectCompletedTurn:()=>{},
+  signalConversationRequestEvent:async()=>{},stageObservedGoalFollowup:async()=>{},inspectCompletedTurn:()=>{},inspectNativeTaskWait:()=>{},
+  reconcileGoalMarker:async()=>null,bindNativeManualSupplement:async()=>({ok:true,pending:false}),reconcileGoalPromptBinding:async()=>({ok:false}),
   ensureGoalCoordinatorRecovery:async()=>{},ensureJournalStartupRecovery:async()=>{},goalRecoveryProof:()=>()=>true,
   reconcileDetachedReply:async()=>({changed:false}),reconcileFailedCompletionLoading:async()=>({changed:false})});
  for(const name of ['handoff-title','goal-policy','goal-store','goal-request-proof','completion-checkpoint','goal-recovery-journal','journal-store'])
@@ -39,6 +56,7 @@ async function fixture(missingClock=false) {
  runInContext(worker.slice(worker.indexOf('const goalRequestObservations=new Map();'),worker.indexOf('// Submitted-body evidence survives')),context);
  runInContext(worker.slice(worker.indexOf('async function verifySteeringGoalRequest('),worker.indexOf('// An initial native conversation')),context);
  runInContext(worker.slice(worker.indexOf('async function bindCompletionNativeIdentity('),worker.indexOf('// Legacy checkpoints')),context);
+ runInContext(worker.slice(worker.indexOf('async function nativeTaskWaitSendAck('),worker.indexOf('const goalRequestObservations=new Map();')),context);
  runInContext(worker.slice(worker.indexOf('chrome.webRequest.onBeforeRequest.addListener'),worker.indexOf('chrome.webRequest.onCompleted.addListener')),context);
  runInContext(worker.slice(worker.indexOf('chrome.runtime.onMessage.addListener'),worker.indexOf('chrome.tabs.onRemoved.addListener')),context);
  const call=(code:string,values:V={})=>{Object.assign(context,values);return runInContext(code,context);};
@@ -64,10 +82,14 @@ async function fixture(missingClock=false) {
  const sourceWrites=writes.filter(batch=>Object.values(batch).some(v=>v?.kind==='request.source_bound'));
  assert.equal(sourceWrites.length,missingClock?0:1);
  if(!missingClock)assert.ok(sourceWrites[0][cpKey],'source event and checkpoint commit in the same writer batch');
+ if(offscreen)Object.assign(native,{generating:true,turnStatus:'in_progress',assistantCompleted:false});
  assert.equal((await call('bindNativeComposerGoal(7,url,armId)',{url,armId:arm.id})).ok,true);
  await tick();
+ if(offscreen)unmounted=true;
  const complete=()=>call('goalController.completion(input)',{input:{url,tabId:7,promptKey,userId:uid,completionKey:promptKey+'|synthetic-answer',response:native.goalResponse,nativeVerified:true,rawExact:false}});
  return {data,sent,call,complete,message,clock:(value:number)=>clock=value,native:(value:V)=>Object.assign(native,value),loseReceipt:()=>receipts.clear(),
+  strict:(value:V)=>Object.assign(strictChange,value),onStrict:(value:(n:number)=>void)=>hook=value,
+  onWrite:(value:(values:V)=>void)=>writeHook=value,
   submit:(body:V,requestId:string)=>requestListener({tabId:7,requestId,timeStamp:clock,documentUrl:url,requestBody:{raw:[{bytes:new TextEncoder().encode(JSON.stringify(body)).buffer}]}})};
 }
 {
@@ -118,6 +140,112 @@ console.log('Saved intent → actual request/checkpoint/native source writer →
  assert.equal(f.sent.length,0);await complete();assert.deepEqual(f.data[goalKey].taskWait,wait);
 }
 console.log('Actual automatic wire/request/send/ACK/complete checkpoint → lost cache + native local alias → fresh TASK_WAIT 10, without replay or backdating passed.');
+
+for(const mode of ['server','alias','captured-null-clock']) {
+ const f=await fixture(mode==='captured-null-clock',true),cp=structuredClone(f.data[cpKey]);
+ const pending=await f.message({type:'CHATGPT_GOAL_RECOVER',url});
+ assert.equal(pending.pending,true);assert.equal(pending.canRetry,true,'waiting without a mounted final answer retains the existing hidden recovery loop');
+ assert.equal(Boolean(f.data[goalKey].taskWait),false);assert.deepEqual(f.data[cpKey],cp);
+ f.native({generating:false,turnStatus:'complete',assistantCompleted:true,...(mode==='alias'?{nativeConversationId:'local-chatgpt:unmounted-saved'}:{})});
+ const before=new Set(Object.values(f.data).filter(v=>v?.kind).map(v=>v.sequence));
+ assert.equal((await f.message({type:'CHATGPT_GOAL_RECOVER',url})).ok,true);
+ const wait=structuredClone(f.data[goalKey].taskWait);assert.equal(wait.minutes,2);assert.equal(wait.nativeOnly,true);assert.equal(wait.nativeAssistantId,'synthetic-final-id');
+ assert.equal(wait.startedAt,1000000);assert.equal(wait.dueAt,1120000);assert.deepEqual(f.data[cpKey],cp,'WAIT-only observation never completes or promotes the checkpoint');
+ assert.equal(f.sent.length,0);
+ const added=Object.values(f.data).filter(v=>v?.kind&&!before.has(v.sequence));
+ assert.equal(added.some(v=>['completion.confirmed','response.complete','notification.result','goal.answer_complete'].includes(v.kind)),false,'no ordinary completion or notification claim');
+ await f.message({type:'CHATGPT_GOAL_RECOVER',url});assert.deepEqual(f.data[goalKey].taskWait,wait,'observation does not restart or backdate the wait');
+ await f.call('pumpTaskWaits()');
+ f.clock(wait.dueAt);await f.call('pumpTaskWaits()');assert.equal(f.sent.length,1,'the same strict proof matures while the latest native row is still absent');
+ const op=f.data[goalKey].operation,input={url,tabId:7,id:f.data[goalKey].id,operationId:op.id,text:op.text,baselineKey};
+ assert.equal((await f.call('goalController.intent(input)',{input})).ok,true);
+ assert.equal((await f.call('goalController.authorize(input)',{input})).ok,true);
+ assert.equal((await f.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId,text:input.text},{id:7,url})",{url,input})).ok,true);
+ await assert.rejects(f.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId,text:input.text},{id:7,url})",{url,input}));
+}
+for(const mismatch of ['cp','receipt','assistant','body','terminal','pause','stop','manual-pending','grant']) {
+ const f=await fixture(false,true);f.native({generating:false,turnStatus:'complete',assistantCompleted:true});
+ if(mismatch==='cp')f.data[cpKey].submittedUserId='different-captured-user-001';
+ if(mismatch==='receipt')f.call("manualRequestReceiptsByTab.set(7,{requestId:'different',startedAt:1000000})");
+ if(mismatch==='assistant')f.onStrict(n=>{if(n===2)f.strict({assistantId:'changed-final-id'});});
+ if(mismatch==='body')f.onStrict(n=>{if(n===2)f.strict({taskWaitResponse:'Changed content TASK_WAIT 2'});});
+ if(mismatch==='terminal')f.strict({taskWaitResponse:'GOAL_COMPLETE',minutes:2});
+ if(mismatch==='pause'||mismatch==='stop')await f.call('goalController.control(input)',{input:{action:mismatch,url,tabId:7,id:f.data[goalKey].id}});
+ if(mismatch==='manual-pending')f.onStrict(n=>{if(n===2)f.data[goalKey].manualPending={tabId:7,requestId:'new-manual'};});
+ if(mismatch==='grant')await f.call("appendJournal({kind:'goal.send_intent',sourceUrl:url,operationId:'competing'},{id:99,url})",{url});
+ await f.call('reconcileWaitingGoalAnswer(7,url)',{url});assert.equal(Boolean(f.data[goalKey].taskWait),false,mismatch);assert.equal(f.sent.length,0,mismatch);
+}
+{
+ const f=await fixture(false,true);f.native({generating:false,turnStatus:'complete',assistantCompleted:true});
+ await f.call('reconcileWaitingGoalAnswer(7,url)',{url});const wait=f.data[goalKey].taskWait;
+ f.strict({assistantId:'replaced-assistant'});f.clock(wait.dueAt);await f.call('pumpTaskWaits()');assert.equal(f.sent.length,0,'same index/body with a different raw assistant identity cannot mature the wait');
+}
+console.log('Unmounted WAIT-only worker integration: active CP stays active, existing hidden recovery discovery, server/independent alias proof, exact final identity/body, protected due-time sender and race/Stop/unknown fences passed.');
+
+async function offscreenConsumedSend(longPayload=false) {
+ const f=await fixture(false,true);f.native({generating:false,turnStatus:'complete',assistantCompleted:true});
+ if(longPayload)f.data[goalKey].sourceContexts=[{url:'https://chatgpt.com/c/foreign-history',text:'Verified saved context '.repeat(1000)}];
+ await f.call('reconcileWaitingGoalAnswer(7,url)',{url});await f.call('pumpTaskWaits()');
+ const wait=f.data[goalKey].taskWait;f.clock(wait.dueAt);await f.call('pumpTaskWaits()');
+ const op=f.data[goalKey].operation,input={url,tabId:7,id:f.data[goalKey].id,operationId:op.id,text:op.text,baselineKey};
+ if(longPayload)assert.ok(op.text.length>10000,'accumulated Goal context can exceed a manual prompt limit');
+ await f.call('goalController.intent(input)',{input});await f.call('goalController.authorize(input)',{input});
+ await f.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId,text:input.text},{id:7,url})",{input,url});
+ const autoUser='synthetic-offscreen-auto-001',autoPrompt=new URL(url).pathname+'|'+autoUser+':0:user';
+ f.native({userId:autoUser,promptKey:autoPrompt,userText:op.text,userSentAtMs:wait.dueAt,lastUserSentAtMs:wait.dueAt,
+  nativeConversationId:'local-chatgpt:offscreen-next',generating:true,turnStatus:'in_progress',assistantCompleted:false});
+ f.submit({action:'next',conversation_id:new URL(url).pathname.split('/').at(-1),messages:[{id:autoUser,author:{role:'user'},content:{content_type:'text',parts:[op.text]}}]},'offscreen-next-request');
+ await tick();await f.call('journalQueue');await tick();
+ await f.call("appendJournal({kind:'send.dispatched',sourceUrl:url,operationId:input.operationId,text:input.text,requestedText:input.text},{id:7,url})",{input,url});
+ await f.call('goalController.report(input)',{input:{...input,status:'clicked'}});
+ return {...f,input,autoPrompt,wait};
+}
+for(const mode of ['ordinary','long','root-observed']) {
+ const f=await offscreenConsumedSend(mode==='long'),before=structuredClone(f.data[cpKey]),count=f.data[goalKey].continuations;
+ if(mode==='root-observed')Object.values(f.data).find(v=>v?.kind==='request.started'&&v.requestId==='offscreen-next-request')!.sourceUrl=root;
+ const result=await f.message({type:'CHATGPT_GOAL_STATUS',url,goalId:f.input.id,operationId:f.input.operationId,
+  status:'confirmed',requestId:'offscreen-next-request',startedAt:f.wait.dueAt});
+ assert.equal(result.ok,true,'the unmounted new user acknowledges only the already consumed wait operation: '+JSON.stringify(result));
+ assert.equal(f.data[goalKey].continuations,count+1);assert.equal(f.data[goalKey].phase,'waiting');assert.equal(f.data[goalKey].expectedPromptKey,f.autoPrompt);
+ assert.equal(f.data[goalKey].taskWait,null);assert.deepEqual(f.data[cpKey],before,'user-only ACK does not complete or bind the response checkpoint');
+ f.native({generating:false,turnStatus:'complete',assistantCompleted:true,goalResponse:'Next completed native reply TASK_WAIT 15'});f.strict({minutes:15});
+ await f.call('reconcileWaitingGoalAnswer(7,url)',{url});const next=f.data[goalKey].taskWait;
+ assert.equal(next.minutes,15,'the next confirmed automatic active-CP/local-alias reply starts its own wait offscreen');
+ assert.equal(next.startedAt,f.wait.dueAt);assert.equal(next.dueAt,f.wait.dueAt+15*60000);assert.equal(f.sent.length,1,'observing either answer/ACK does not resend');
+}
+for(const mismatch of ['uid','clock','payload','cp','later-request','not-wait','both-root','wire-conflict']) {
+ const f=await offscreenConsumedSend();
+ if(mismatch==='uid')f.strict({userId:'different-captured-user-001'});
+ if(mismatch==='clock')f.strict({userSentAtMs:null,lastUserSentAtMs:null});
+ if(mismatch==='payload')f.strict({userText:'Other payload'});
+ if(mismatch==='cp')f.data[cpKey].submittedUserId='different-captured-user-001';
+ if(mismatch==='later-request')await f.call("appendJournal({kind:'request.started',sourceUrl:url,requestId:'later',eventAt:1200000},{id:8,url})",{url});
+ if(mismatch==='not-wait')delete f.data[goalKey].taskWait.nativeOnly;
+ if(mismatch==='both-root')Object.assign(Object.values(f.data).find(v=>v?.kind==='request.started'&&v.requestId==='offscreen-next-request')!,{sourceUrl:root,observedTabUrl:root});
+ if(mismatch==='wire-conflict')Object.values(f.data).find(v=>v?.kind==='request.started'&&v.requestId==='offscreen-next-request')!.wireSourceUrl='https://chatgpt.com/c/abcdef01-2345-6789-abcd-ef0123456789';
+ const old=structuredClone(f.data[goalKey]);
+ const result=await f.message({type:'CHATGPT_GOAL_STATUS',url,goalId:f.input.id,operationId:f.input.operationId,status:'confirmed',requestId:'offscreen-next-request',startedAt:f.wait.dueAt});
+ assert.equal(result.ok,false,mismatch);assert.deepEqual(f.data[goalKey],old,mismatch+' cannot acknowledge an unrelated or unknown send');
+}
+console.log('Unmounted wait → consumed protected send → finite user-only ACK → next active-CP alias wait: long payloads, exact identity/suffix, no general checkpoint/completion claims passed.');
+{
+ const f=await offscreenConsumedSend(),count=f.data[goalKey].continuations;
+ f.onWrite(values=>{if(Object.values(values).some(v=>v?.kind==='goal.confirmed'))f.clock(f.wait.dueAt+5000);});
+ assert.equal((await f.message({type:'CHATGPT_GOAL_STATUS',url,goalId:f.input.id,operationId:f.input.operationId,status:'confirmed',requestId:'offscreen-next-request',startedAt:f.wait.dueAt})).ok,true);
+ assert.equal(f.data[goalKey].continuations,count+1,'IO after the positive ACK linearization cannot turn it into an unknown send');
+ assert.equal(f.data[goalKey].operation,null);assert.equal(f.sent.length,1);
+}
+{
+ const f=await fixture(false,true);f.native({generating:false,turnStatus:'complete',assistantCompleted:true});
+ const prepared=await f.call('prepareTaskWait(goalController,url,7,null,null,promptKey)',{url,promptKey});
+ const evidence=prepared.evidence;
+ f.data[goalKey].manualPending={tabId:7,requestId:'new-intent'};
+ const result=await f.call('goalController.acceptNativeTaskWait(input)',{input:{url,tabId:7,completionKey:evidence.completionKey,promptKey:evidence.promptKey,
+  userId:evidence.userId,response:'TASK_WAIT '+evidence.minutes,rawExact:false,nativeMarkerPending:false,taskWaitEvidence:evidence,
+  nativeTaskWaitRecord:prepared.goal,proofStillCurrent:prepared.proof}});
+ assert.equal(result.ok,false,'serialized wait-only entry refuses a newer manual intent before generic staging');
+ assert.equal(Boolean(f.data[goalKey].taskWait),false);assert.equal(Boolean(f.data[goalKey].manualEarlyCompletions?.length),false);
+}
 
 
 // Actual captured saved-chat steering (null native clock) -> durable wait ->

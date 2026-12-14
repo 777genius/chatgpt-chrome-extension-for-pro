@@ -32,7 +32,7 @@ async function fixture(followups=0,quick=false,rootReceiptUrl:string|null='') {
   goalRequestObservations:new Map(),handoffKey:()=> 'chatgpt-handoff:7',
   latestRequestReceipt:async()=>structuredClone(latest),readRequestReceipt:async(_tab:number,selection:Value)=>structuredClone(receipts.get(selection.requestId)||null),
   chrome:{runtime:{getManifest:()=>({version:'fixture'})},storage:{local:storage},tabs:{get:async()=>({id:7,url:live}),sendMessage:async(_tab:number,message:Value)=>{if(message.type==='CHATGPT_GOAL_DISPATCH')sent.push(message);return {ok:true};}}}});
- for(const name of ['goal-policy','goal-lineage','goal-store','completion-probe','journal-store','handoff-title'])runInContext(readFileSync('extension/'+name+'.js','utf8'),context);
+ for(const name of ['goal-policy','goal-lineage','goal-store','goal-recovery-journal','completion-probe','journal-store','handoff-title'])runInContext(readFileSync('extension/'+name+'.js','utf8'),context);
  runInContext(worker.slice(worker.indexOf('function goalRecoveryProof('),worker.indexOf('async function reconcileStoppedGoalPreparation(')),context);
  context.chrome.scripting={executeScript:async({func,args}:Value)=>{assert.equal(func,context.inspectCompletedTurn);const result=context.inspectCompletedTurn(...args);await onProbe?.(++probes);return [{result}];}};
  await runInContext("initializeJournal('fixture')",context);

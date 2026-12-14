@@ -965,13 +965,16 @@
       const same=Boolean(current&&spent&&['requestId','startedAt','requestSequence','userId'].every(key=>current[key]===spent[key]));
       return {taskWait:null,taskWaitResumeAt:null,...(same?{queuedResumeFence:null}:{})};
     }
-    async function report({url,tabId,id,operationId,status,reason='',newPromptKey='',nativeConfirmed=false}) {
+    async function report({url,tabId,id,operationId,status,reason='',newPromptKey='',nativeConfirmed=false,nativeWaitAckRecord=null,nativeWaitAckCheckpoint=null,proofStillCurrent=null}) {
       const result=await serialize(async()=>{
         const record=await read(url);
         if(['clicked','confirmed'].includes(status)&&operationId&&record?.id===id&&record.lastConfirmedOperation?.id===operationId&&
             record.lastConfirmedOperation.tabId===tabId)return {ok:true,alreadyConfirmed:true};
         if(!record||record.id!==id||record.operation?.id!==operationId||
             record.operation.tabId!==tabId)return {ok:false,reason:'Операция Goal изменена'};
+        if(nativeWaitAckRecord!==null&&(JSON.stringify(record)!==JSON.stringify(nativeWaitAckRecord)||
+            typeof proofStillCurrent!=='function'||!proofCurrent(proofStillCurrent)))return {ok:false};
+        if(nativeWaitAckRecord!==null&&JSON.stringify((await storage.get('chatgpt-completion-checkpoint:'+tabId))['chatgpt-completion-checkpoint:'+tabId])!==JSON.stringify(nativeWaitAckCheckpoint))return {ok:false};
         if(status==='clicked') {
           if(!['sending','clicked'].includes(record.phase))return {ok:false};
           const next={...record,phase:'clicked',operation:{...record.operation,status:'clicked'}};
@@ -998,6 +1001,7 @@
             lastConfirmedOperation:{id:operationId,tabId},...confirmedWaitFields(record,record.operation),
             earlyCompletion:stop?null:early,earlyCompletions:[],
             continuations:record.continuations+(record.operation.kind==='continuation'?1:0)};
+          if(nativeWaitAckRecord!==null&&!proofCurrent(proofStillCurrent))return {ok:false};
           await event('confirmed',next,tabId,{operationId,promptKey:newPromptKey});
           await save(next);
           return {ok:true,record:view(next),replay:early&&!stop?early:null};
@@ -1092,7 +1096,7 @@
         return {ok:proofCurrent(proofStillCurrent),record:view(next)};
       });
     }
-    async function completion({url,tabId,completionKey,promptKey,response,nativeVerified,rawExact,userId,nativeMarkerPending=false,verifiedQueuedResumeFence=null,handoffBinding=null,proofStillCurrent=null,taskWaitEvidence=null}) {
+    async function completion({url,tabId,completionKey,promptKey,response,nativeVerified,rawExact,userId,nativeMarkerPending=false,verifiedQueuedResumeFence=null,handoffBinding=null,proofStillCurrent=null,taskWaitEvidence=null,nativeTaskWaitRecord=null}) {
       const target=canonical(url);
       if(nativeVerified!==true||!target||typeof completionKey!=='string'||!completionKey||typeof promptKey!=='string'||
           !completionKey.startsWith(promptKey+'|')||typeof response!=='string')return {ok:false};
@@ -1100,6 +1104,9 @@
         if(proofStillCurrent!==null&&!proofCurrent(proofStillCurrent))return {ok:false};
         const record=await read(target);
         if(!record||record.lastCompletionKey===completionKey)return {ok:false};
+        if(nativeTaskWaitRecord!==null&&(JSON.stringify(view(record))!==JSON.stringify(nativeTaskWaitRecord)||
+            !['waiting','paused'].includes(record.phase)||record.operation||record.manualPending||record.handoffPending||
+            record.manualOverride||record.stopRequested||record.expectedPromptKey!==promptKey))return {ok:false};
         const deferred=record.handoffPending&&record.handoffEarlyCompletionDeferred;
         if(deferred&&(nativeVerified!==true||record.handoffTabId!==tabId||userId!==record.handoffAcceptedUserId||
             typeof handoffBinding?.id!=='string'||!handoffBinding.id||handoffBinding.id!==record.handoffId||
@@ -1165,7 +1172,8 @@
           handoffPending:false,handoffEarlyCompletionDeferred:false,earlyCompletion:null,earlyCompletions:[]};
         if(outcome==='wait')next={...next,phase:record.phase==='paused'?'paused':'waiting',operation:null,pendingCompletion:null,
           queuedResumeFence:evidence.fence,taskWait:{id:completionKey,completionKey,promptKey,userId,assistantKey:evidence.assistantKey,
-            replyDigest:evidence.replyDigest,minutes:evidence.minutes,startedAt:completedAt,dueAt:completedAt+evidence.minutes*60000,tabId},
+            replyDigest:evidence.replyDigest,minutes:evidence.minutes,startedAt:completedAt,dueAt:completedAt+evidence.minutes*60000,tabId,
+            ...(evidence.nativeOnly===true?{nativeOnly:true,nativeAssistantId:evidence.assistantId}:{})},
           reason:record.phase==='paused'?record.reason:'Waiting · '+evidence.minutes+' min'};
         else if(outcome==='blocked')next={...next,phase:'blocked',reason:'Модель ответила точным маркером GOAL_BLOCKED',pendingCompletion:null};
         else if(outcome==='complete')next={...next,phase:'completed',reason:'Модель ответила точным маркером GOAL_COMPLETE'};
@@ -1688,7 +1696,18 @@
       if(early&&deferEarlyCompletion!==true)await completion(early);
     }
 
-    return Object.freeze({diagnostics:()=>({pending:pendingTasks,stage:queueStage}),get,recordJournalRecoveryFailure,start,composerGet,composerObserve,composerObserveBlockedRequest,composerArm,composerDisarm,composerIntent,composerRequest,composerObserveOrigin,composerFollowup,composerBind,composerRestore,restoreBoundHandoff,recoverTab,control,resumeObserved,resumeWithSupplements,expireQueuedResume,rebindPrompt,retryPreparation,matureTaskWait,reproveTaskWait,check,intent,authorize,report,recoverAcknowledgement,clearStoppedPreparation,adoptObservedManuals,completion,manual,manualBind,retry,handoffBegin,contextSnapshot,handoffAfterUnsent,handoffFailed,handoffPreparationReady,handoffSourceCompleted,handoffConfirm,handoffRetryBind,stageHandoffCompletion,
+    async function acceptNativeTaskWait(input) {
+      const minutes=input?.taskWaitEvidence?.minutes;
+      if(input?.taskWaitEvidence?.nativeOnly!==true||input.response!=='TASK_WAIT '+minutes||
+          !Number.isInteger(minutes)||minutes<1||minutes>1440||input.rawExact!==false||
+          input.nativeMarkerPending!==false||typeof input.proofStillCurrent!=='function'||
+          typeof input.taskWaitEvidence.assistantId!=='string'||!input.taskWaitEvidence.assistantId)return {ok:false};
+      // This entry can record only a wait (or the existing exhausted budget),
+      // never a terminal marker or ordinary completed-answer continuation.
+      if(!input.nativeTaskWaitRecord)return {ok:false};
+      return completion({...input,nativeVerified:true});
+    }
+    return Object.freeze({diagnostics:()=>({pending:pendingTasks,stage:queueStage}),get,recordJournalRecoveryFailure,start,composerGet,composerObserve,composerObserveBlockedRequest,composerArm,composerDisarm,composerIntent,composerRequest,composerObserveOrigin,composerFollowup,composerBind,composerRestore,restoreBoundHandoff,recoverTab,control,resumeObserved,resumeWithSupplements,expireQueuedResume,rebindPrompt,retryPreparation,matureTaskWait,reproveTaskWait,check,intent,authorize,report,recoverAcknowledgement,clearStoppedPreparation,adoptObservedManuals,completion,acceptNativeTaskWait,manual,manualBind,retry,handoffBegin,contextSnapshot,handoffAfterUnsent,handoffFailed,handoffPreparationReady,handoffSourceCompleted,handoffConfirm,handoffRetryBind,stageHandoffCompletion,
       context:async url=>{const record=await getRaw(url);return record&&(!['moved','completed','stopped','blocked'].includes(record.phase)||retryBlockedForHandoff(record))?policy.handoffText(record):'';}});
   }
   const api=Object.freeze({create});

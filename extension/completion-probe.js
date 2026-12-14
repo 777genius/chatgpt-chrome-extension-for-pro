@@ -438,3 +438,133 @@ function inspectCompletedTurn(expectedUrl, includeGoalText = false, failedPrompt
     generating,hasError,...(failedPromptKey?{composerIdle,absentPromptKey}:{}),...(requestIdentity!==null?{identityTimeline}:{}),...goalText};
 }
 if(typeof module!=='undefined')module.exports={inspectCompletedTurn};
+
+// Private Goal WAIT/user-ACK observation. The latest native turn may be
+// virtualized; this never supplies ordinary completion or notification proof.
+function inspectNativeTaskWait(expectedUrl,expectedIdentity) {
+  const refuse=reason=>({ok:false,reason});
+  const expected=expectedIdentity,identityOnly=expected?.mode==='user-identity';
+  if(!expected||!['undefined','string'].includes(typeof expected.mode)||expected.mode!==undefined&&!identityOnly||
+      typeof expected.userId!=='string'||!/^[a-z0-9-]{16,64}$/i.test(expected.userId))return refuse('wait-request-invalid');
+  const texts=expected.userTexts===undefined?[expected.userText]:expected.userTexts;
+  if(!Array.isArray(texts)||!texts.length||texts.length>2||texts.some(text=>typeof text!=='string'||!text||text.length>2000000))return refuse('wait-payload-invalid');
+  const url=location.origin+location.pathname.replace(/\/$/,'');
+  if(url!==expectedUrl||!/^https:\/\/chatgpt\.com\/c\/[a-z0-9-]+$/.test(url))return refuse('wait-route-changed');
+  const pageId=location.pathname.replace(/\/$/,'').split('/').at(-1);
+  const roots=Array.from(document.querySelectorAll('[data-app-shell-active-page="true"]'));
+  if(roots.length>1)return refuse('wait-page-ambiguous');
+  const root=roots[0]||document;
+  const visible=node=>{
+    if(!node?.isConnected||!node.getClientRects?.().length||node.closest('[hidden],[inert],[aria-hidden="true"],[data-app-shell-active-page="false"]'))return false;
+    for(let ancestor=node;ancestor;ancestor=ancestor.parentElement) {
+      const style=document.defaultView?.getComputedStyle?.(ancestor);
+      if(style?.display==='none'||['hidden','collapse'].includes(style?.visibility))return false;
+    }
+    return true;
+  };
+  const key=node=>node?.getAttribute('data-content-search-turn-key')||node?.getAttribute('data-testid');
+  const rows=Array.from(root.querySelectorAll('[data-content-search-turn-key],[data-testid^="conversation-turn-"]'));
+  if(rows.length>200)return refuse('wait-rows-overflow');
+  const anchors=rows.filter(visible),controllers=[];
+  for(const row of anchors) {
+    const fiberKey=Object.keys(row).find(name=>name.startsWith('__reactFiber$'));
+    let fiber=fiberKey&&row[fiberKey];const linkedEntries=new Set();
+    for(let depth=0;fiber&&depth<64;depth++,fiber=fiber.return) {
+      const props=fiber.memoizedProps;
+      if(Array.isArray(props?.entries)&&props.isChatConversation!==true)linkedEntries.add(props.entries);
+      if(props?.isChatConversation!==true||!Array.isArray(props.entries))continue;
+      const entries=props.entries;
+      if(!entries.length||entries.length>5000)return refuse('wait-entries-invalid');
+      if(!linkedEntries.has(entries))continue;
+      const matches=entries.filter(candidate=>candidate?.id===key(row)||candidate?.turn?.items?.[0]?.type==='user-message'&&candidate.turn.items[0].messageId===key(row));
+      if(matches.length!==1)continue;
+      const anchor=matches[0],first=anchor.turn?.items?.find(item=>item.type==='user-message');
+      const unit=row.querySelector('[data-chatgpt-search-unit-key$=":user"]');
+      const ids=new Set((unit?.getAttribute('data-chatgpt-search-message-ids')||'').split(/\s+/).filter(Boolean));
+      if(anchor.conversationId!==props.conversationId||anchor.isReadOnly!==false||!first?.messageId||!visible(unit)||ids.size!==1||!ids.has(first.messageId)||
+          ![anchor.id,first.messageId].some(owner=>unit.getAttribute('data-chatgpt-search-unit-key')===owner+':'+anchor.turn.items.indexOf(first)+':user')||
+          rows.filter(other=>visible(other)&&(key(other)===anchor.id||key(other)===first.messageId)).length!==1)continue;
+      if(!controllers.includes(props))controllers.push(props);
+    }
+  }
+  if(!controllers.length)return refuse('wait-controller-missing');
+  const controller=controllers[0],entries=controller.entries,conversation=controller.conversationId;
+  if(controllers.some(p=>p.entries!==entries||p.conversationId!==conversation||p.composerConversationId!==controller.composerConversationId||
+      p.scrollStateConversationId!==controller.scrollStateConversationId||['isConversationFetching','isConversationLoading','loadError','hasLoadError',
+      'isWorkConversation','isSharedConversation',...(!identityOnly?['isTurnActive','awaitingGptContinuation','showPendingLoadingMessage','isComposerDisabled','isSubmitDisabled']:[])].some(field=>p[field]!==controller[field])))return refuse('wait-controller-ambiguous');
+  const modern=Object.hasOwn(controller,'loadError'),legacy=Object.hasOwn(controller,'hasLoadError');
+  if(controller.isConversationFetching!==false||controller.isConversationLoading!==false||
+      !(modern&&controller.loadError===null||legacy&&controller.hasLoadError===false)||
+      modern&&controller.loadError!==null||legacy&&controller.hasLoadError!==false||
+      controller.isWorkConversation!==false||controller.isSharedConversation!==false)return refuse('wait-controller-unready');
+  const alias=/^local-chatgpt:[a-z0-9-]+$/.test(conversation||''),proof=expected.sourceProof;
+  const sourceMatches=Boolean(proof&&['wire','typed'].includes(proof.kind)&&proof.url===url&&proof.userId===expected.userId&&
+    typeof expected.requestId==='string'&&expected.requestId&&Number.isSafeInteger(expected.requestSequence)&&expected.requestSequence>0&&
+    Number.isFinite(expected.startedAt)&&expected.startedAt>0&&proof.requestId===expected.requestId&&
+    proof.requestSequence===expected.requestSequence&&proof.startedAt===expected.startedAt);
+  if(controller.composerConversationId!==conversation||controller.scrollStateConversationId!==pageId)return refuse('wait-conversation-mismatch');
+  if(conversation!==pageId) {
+    if(!alias||expected.conversationAlias!==undefined&&expected.conversationAlias!==conversation||!sourceMatches)return refuse('wait-alias-unproven');
+  } else if(expected.conversationAlias!==undefined&&expected.conversationAlias!==conversation)return refuse('wait-conversation-mismatch');
+  const latest=entries.at(-1);
+  if(typeof latest?.id!=='string'||!latest.id||latest.isMostRecentTurn!==true||latest.isReadOnly!==false||latest.conversationId!==conversation||
+      entries.filter(e=>e?.isMostRecentTurn===true).length!==1||entries.filter(e=>e?.id===latest.id).length!==1||
+      latest.errorMessage!=null&&latest.errorMessage!==''||latest.turn?.automation)return refuse('wait-latest-invalid');
+  const items=latest.turn?.items;
+  if(!Array.isArray(items)||!items.length||items.some(item=>item?.steeringStatus==='pending'||item?.type==='chatgpt-automation'))return refuse('wait-latest-invalid');
+  const users=items.filter(item=>item?.type==='user-message'),user=users.at(-1),userIndex=items.indexOf(user);
+  const times=(latest.timestampTurns||[]).filter(item=>item.role==='user');
+  const at=Number.isFinite(user?.sentAtMs)?user.sentAtMs:times.length===users.length&&Number.isFinite(times.at(-1)?.sentAtMs)?times.at(-1).sentAtMs:null;
+  // A previously captured steering request may have no per-user clock. Its
+  // explicit WAIT-only proof keeps null; identity ACK never takes this lane.
+  const capturedNoClock=!identityOnly&&at===null&&expected.userSentAtMs===null&&sourceMatches;
+  if(user?.messageId!==expected.userId||user.serverMessageId!==expected.userId||!texts.includes(user.message)||!Number.isFinite(at)&&!capturedNoClock||
+      expected.userSentAtMs!==undefined&&expected.userSentAtMs!==at||
+      !capturedNoClock&&expected.startedAt!==undefined&&(!Number.isFinite(expected.startedAt)||Math.abs(at-expected.startedAt)>10000))return refuse('wait-user-mismatch');
+  let itemCount=0,userCount=0;
+  for(const entry of entries) {
+    if(entry?.conversationId!==conversation||!Array.isArray(entry?.turn?.items))return refuse('wait-entries-invalid');
+    itemCount+=entry.turn.items.length;if(itemCount>20000)return refuse('wait-items-overflow');
+    userCount+=entry.turn.items.filter(item=>item?.type==='user-message'&&item.messageId===expected.userId).length;
+  }
+  if(userCount!==1)return refuse('wait-user-ambiguous');
+  const first=items.find(item=>item?.type==='user-message'),path=location.pathname.replace(/\/$/,'');
+  let owner=first?.messageId;
+  if(expected.promptKey!==undefined) {
+    const match=typeof expected.promptKey==='string'&&expected.promptKey.startsWith(path+'|')&&/^(.*):(\d+):user$/.exec(expected.promptKey.slice(path.length+1));
+    if(!match||![latest.id,first?.messageId].includes(match[1])||Number(match[2])!==userIndex)return refuse('wait-prompt-mismatch');
+    owner=match[1];
+  }
+  const promptKey=path+'|'+owner+':'+userIndex+':user';
+  const identity={url,nativeConversationId:conversation,userId:user.messageId,userText:user.message,userSentAtMs:at,lastUserSentAtMs:at,
+    promptKey,isLatest:true,isReadOnly:false,nativeUserRequestIdentity:true};
+  if(identityOnly)return {ok:true,nativeRequestIdentityOnly:true,...identity};
+  if(latest.turn.status!=='complete'||controller.isTurnActive!==false||controller.awaitingGptContinuation!==false||
+      controller.showPendingLoadingMessage!==false||controller.isComposerDisabled!==false||controller.isSubmitDisabled!==false)return refuse('wait-answer-active');
+  const assistant=items.filter((item,index)=>index>userIndex&&item?.type==='assistant-message'&&item.phase==='final_answer').at(-1);
+  if(typeof assistant?.messageId!=='string'||!assistant.messageId||items.at(-1)!==assistant||assistant.completed!==true||entries.flatMap(e=>e.turn.items).filter(item=>item?.type==='assistant-message'&&item.messageId===assistant.messageId).length!==1)
+    return refuse('wait-assistant-invalid');
+  let response=typeof assistant.content==='string'?assistant.content:'';
+  if(/^::chatgpt-content-reference\{[^{}]+\}$/.test(response)) {
+    const refs=assistant.contentReferences;
+    if(!Array.isArray(refs)||!refs.length||refs.length>64)return refuse('wait-dil-unproven');
+    let length=(refs.length-1)*2;
+    for(const ref of refs) {
+      if(ref?.source_message_id!==assistant.messageId||ref.source_message_status!=='finished_successfully'||ref.source_streaming_animation_mode!=='idle'||
+          typeof ref?.model_dil_v2?.fallbackMarkdown!=='string'||Object.hasOwn(ref.model_dil_v2,'status')&&ref.model_dil_v2.status!=='finished_successfully')return refuse('wait-dil-unproven');
+      length+=ref.model_dil_v2.fallbackMarkdown.length;if(length>2000000)return refuse('wait-body-invalid');
+    }
+    response=refs.map(ref=>ref.model_dil_v2.fallbackMarkdown).join('\n\n').replace(/TASK\\_WAIT/g,'TASK_WAIT');
+  }
+  if(!response||response.length>2000000)return refuse('wait-body-invalid');
+  // The legacy terminal envelope is left for the ordinary rendered proof.
+  if(/^GOAL_COMPLETE\r?\n\r?\nИтог:\r?\n(?:\r?\n)?- \S/.test(response.replace(/\\([_:\-])/g,'$1')))return refuse('wait-terminal-candidate');
+  let minutes=null;
+  for(const match of response.matchAll(/(?<![\p{L}\p{N}_])TASK_WAIT[\t ]+([1-9][0-9]{0,3})(?![\p{L}\p{N}_]|[.,/][0-9])/gu)) {
+    const value=Number(match[1]);if(value<=1440)minutes=Math.max(minutes||0,value);
+  }
+  if(minutes===null)return refuse('wait-marker-missing');
+  const {isLatest,isReadOnly,nativeUserRequestIdentity,...waitIdentity}=identity;
+  return {ok:true,taskWaitNativeOnly:true,...waitIdentity,assistantId:assistant.messageId,assistantKey:owner+':'+items.indexOf(assistant)+':assistant',minutes,taskWaitResponse:response};
+}
+if(typeof module!=='undefined')module.exports.inspectNativeTaskWait=inspectNativeTaskWait;
