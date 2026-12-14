@@ -249,3 +249,20 @@ for(const query of ['?chat='+id+'&download=1&state=1&proof=1&proof=1','?chat='+i
  const refreshed=await proof.export();assert.equal(refreshed.goalState.proofMetadata.tabs[0].waitSuffix.firstWriteError.previousWriteErrorCategory,'IO');
  assert.equal(refreshed.goalState.proofMetadata.tabs[0].waitSuffix.firstWriteError.journalStage,undefined);
 }
+
+// A foreign observed tab cannot hide an exact current-chat wire route. Unknown
+// session receipts expose no request, user, operation or timestamp identifiers.
+{
+ const c=createContext({URL,URLSearchParams,Date,setTimeout,clearTimeout});runInContext(readFileSync('extension/journal-reader.js','utf8'),c);
+ const reader=runInContext('ChatGPTJournalReader',c),url='https://chatgpt.com/c/'+id,foreign='https://chatgpt.com/c/'+other,now=1800000000000;
+ const meta={sequence:2,tabs:{7:{url}}},row={sequence:2,kind:'request.started',tabId:8,sourceUrl:foreign,observedTabUrl:foreign,wireSourceProof:'captured-conversation-id',wireSourceUrl:url,wireUserId:'synthetic-foreign-user'};
+ const data:any={'chatgpt-journal:meta':meta,'chatgpt-completion-checkpoint:7':{url,requestSequence:1,requestId:'own',startedAt:10},'chatgpt-journal:event:000000000001':{sequence:1,kind:'request.started',tabId:7,sourceUrl:url,requestId:'own',eventAt:10},'chatgpt-journal:event:000000000002':row,'chatgpt-request-receipts':[{tabId:7,url:'',cachedAt:now,requestId:'private-unknown-request',submittedUserId:'private-unknown-user',operationId:'private-unknown-operation',startedAt:123}]};
+ const storage={get:async(keys:string|string[])=>Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(k=>[k,data[k]]))};
+ for(const route of [url,foreign]) {
+  row.wireSourceUrl=route;const result=await reader.chatState(storage,{meta},id,{now:()=>now,waitSuffix:true});
+  const tab=result.proofMetadata.tabs[0];assert.equal(tab.waitSuffix.counts.sameChatRequests,route===url?1:0);assert.equal(tab.waitSuffix.code,route===url?'WAIT_SUFFIX_CONFLICT':'WAIT_SUFFIX_CLEAR');
+  if(route===url)assert.equal(tab.waitSuffix.firstConflict.wireCategory,'same');
+  assert.deepEqual(JSON.parse(JSON.stringify(tab.sessionReceipt)),{status:'unknown-source',storageArea:'local-fallback',ttlMs:86400000});
+  for(const secret of ['synthetic-foreign-user','private-unknown-request','private-unknown-user','private-unknown-operation'])assert.ok(!JSON.stringify(result).includes(secret));
+ }
+}

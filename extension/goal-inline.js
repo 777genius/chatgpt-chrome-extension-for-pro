@@ -12,7 +12,7 @@
     const ownerAttribute='data-chatgpt-goal-inline-owner';
     let ownsDOM=false;
     let disposed=false,route=null,epoch=0,sequence=0,record=null,composer=null,loaded=false,loading=false,readFailed=false,ownTabId=null;
-    let busy=false,journalBusy=false,arming=null,pendingRefresh=false,error='',armFailure='',open=false,anchor=null,editor=null,layoutItem=null,hydrated=null;
+    let busy=false,journalBusy=false,arming=null,pendingRefresh=0,error='',armFailure='',open=false,anchor=null,editor=null,layoutItem=null,hydrated=null;
     const cleanups=[];
     let observer=null,binding=null,bindTimer=null,bindGeneration=0,failedBinding=null,readObservation=null;
     const ROOT_URL='https://chatgpt.com/';
@@ -347,11 +347,11 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
         binding.allocated=next;
         // The obsolete root read can no longer clear its own loading flag.
         // Keep a captured Arm/intent action's separate busy ownership intact.
-        loading=false;pendingRefresh=false;
+        loading=false;pendingRefresh=0;
         if(record&&policy.canonical(record.url)!==next)record=null;
         return true;
       }
-      stopBinding();arming=null;record=null;composer=null;loaded=false;loading=false;readFailed=false;busy=false;pendingRefresh=false;error='';armFailure='';failedBinding=null;
+      stopBinding();arming=null;record=null;composer=null;loaded=false;loading=false;readFailed=false;busy=false;pendingRefresh=0;error='';armFailure='';failedBinding=null;
       open=false;panel.hidden=true;resetFields();render();
       return true;
     }
@@ -559,14 +559,14 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
         if(readObservation===observation)readObservation=null;
       }
     }
-    async function refresh() {
+    async function refresh(exact=false) {
       if(!valid()||!mount())return;
       syncRoute();attach();
       if(temporaryAllocation()){render();return;}
       if(!route){loaded=true;render();return;}
       // A slow read must be allowed to hydrate the UI. Storage notices from
       // other tabs otherwise keep invalidating it and leave Loading Goal forever.
-      if(busy||loading){pendingRefresh=true;return;}
+      if(busy||loading){pendingRefresh=Math.max(pendingRefresh,exact===true?2:1);return;}
       const url=route,revision=epoch,serial=++sequence;
       loading=true;readFailed=false;render();
       try {
@@ -586,11 +586,11 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
         resumeBinding();render();
       } catch(cause) {
         if(!accepts(url,revision,serial))return;
-        loaded=false;readFailed=true;pendingRefresh=false;error='Goal: '+String(cause?.message||cause);
+        loaded=false;readFailed=true;if(pendingRefresh!==2)pendingRefresh=0;error='Goal: '+String(cause?.message||cause);
       } finally {
         if(accepts(url,revision,serial)) {
           loading=false;render();
-          if(pendingRefresh){pendingRefresh=false;void refresh();}
+          if(pendingRefresh){pendingRefresh=0;void refresh();}
         }
       }
     }
@@ -656,7 +656,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
           // saved. An intervening GET must not overwrite the exact Arm ACK.
           if(!(acknowledgedId&&arm?.token!=null)) {
             busy=false;render();
-            if(pendingRefresh){pendingRefresh=false;void refresh();}
+            if(pendingRefresh){pendingRefresh=0;void refresh();}
           }
         }
         if(arm){if(arming===arm)arming=null;settleArm(acknowledgedId);}
@@ -702,7 +702,7 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
       } finally {
         if(contextMatches(token)) {
           busy=false;render();
-          if(pendingRefresh){pendingRefresh=false;void refresh();}
+          if(pendingRefresh){pendingRefresh=0;void refresh();}
         }
       }
     }
@@ -737,14 +737,14 @@ html.dark .cggi-panel,[data-theme=dark] .cggi-panel{background:#242424;color:#ec
     const unsubscribe=subscribe(keys=>{
       // Only an exact state change may recover a failed observation. Foreign
       // or unknown storage traffic must not restart its timeout indefinitely.
-      if(readFailed&&(!Array.isArray(keys)||!keys.some(key=>
-          key==='chatgpt-goal:'+policy.canonical(current())||
-          ownTabId!==null&&key==='chatgpt-goal-composer:'+ownTabId)))return;
+      const exact=Array.isArray(keys)&&keys.some(key=>
+        key==='chatgpt-goal:'+policy.canonical(current())||
+        ownTabId!==null&&key==='chatgpt-goal-composer:'+ownTabId);
+      if(readFailed&&!exact)return;
       // Tab-local composer updates must not make every open chat read Goal.
       // Before tab identity is hydrated, retain conservative reconciliation.
-      if(Array.isArray(keys)&&ownTabId!==null&&!keys.some(key=>key==='chatgpt-goal-composer:'+ownTabId||
-          key==='chatgpt-goal:'+policy.canonical(current())))return;
-      void refresh();
+      if(Array.isArray(keys)&&ownTabId!==null&&!exact)return;
+      void refresh(exact);
     });
     void refresh();
     function dispose() {

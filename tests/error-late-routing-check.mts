@@ -139,13 +139,13 @@ console.log('Late native errors: real MAIN probe + scanner + router + periodic t
  Object.assign(f.ctx,{retryStates:new Map(),retryRestoredPath:'',retryRestoreTask:null,retryRestoreGeneration:0,
   retryRestoreStartedAt:0,retryRestoreUrl:'',retryRestoreNextAt:0,stoppingRecovery:false,draftRestoreBusy:false,
   handoffBusy:false,handoffReconcileBusy:false,handoffRecord:null});
- let reads=0;const waits:number[]=[],previous=f.ctx.runtimeMessage;
+ let reads=0,wake:(value:V)=>void=()=>{};const waits:number[]=[],previous=f.ctx.runtimeMessage;
  f.ctx.runtimeMessage=async(m:V)=>{if(m.type==='CHATGPT_RETRY_STATE'){reads++;return {ok:false};}
-  if(m.type==='CHATGPT_WAIT')waits.push(m.delayMs);return previous(m);};
+  if(m.type==='CHATGPT_WAIT'){waits.push(m.delayMs);if(m.delayMs===0)return new Promise<V>(resolve=>{wake=resolve;});}return previous(m);};
  runInContext(section('  function retryState() {','  function notifyError('),f.ctx);
  f.tick();await f.flush();assert.equal(f.notices.length,0,'pending initial read stays quiet');
  assert.equal(waits.at(-1),0);
- f.tick();await f.flush();assert.equal(f.notices.length,1,'the failed read is reported during its backoff');
+ wake({ok:true});await f.flush();assert.equal(f.notices.length,1,'the scheduled wake reports failed read during its backoff');
  assert.equal(reads,1,'notification observation cannot bypass storage backoff');
  f.advance();f.tick();await f.flush();f.tick();await f.flush();
  assert.equal(reads,2);assert.equal(f.notices.length,1,'repeated failed reads cannot repeat the same notice');

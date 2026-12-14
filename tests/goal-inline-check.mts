@@ -1187,3 +1187,14 @@ for(const action of ['copy','journal']){
  held.resolve({ok:true,url:chat,record:saved,composer:null});await tick();assert.equal(f.toggle().getAttribute('aria-checked'),'false');
  assert.equal(f.state.nativeSends,0);f.instance.dispose();
 }
+
+// An authoritative Stop arriving during a failing GET is not lost when that
+// GET times out. Foreign startup notices still cannot create a retry storm.
+{
+ const f=fixture();await tick();const saved=goal();f.setRecord(saved);await f.instance.refresh();
+ const held=deferred<Result>();f.respond(()=>held.promise);const reading=f.instance.refresh();await tick();
+ f.notify(['chatgpt-goal:'+chat]);f.setRecord({...saved,phase:'stopped'});f.respond(null);const before=f.calls.length;
+ await f.advance(10000);await reading;await tick();assert.equal(f.calls.length,before+1,'one queued authoritative refresh survives timeout');
+ assert.equal(f.toggle().getAttribute('aria-checked'),'false');held.resolve({ok:true,url:chat,record:saved,composer:null});await tick();
+ assert.equal(f.toggle().getAttribute('aria-checked'),'false');assert.equal(f.state.nativeSends,0);f.instance.dispose();
+}

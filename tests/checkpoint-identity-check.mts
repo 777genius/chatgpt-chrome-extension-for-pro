@@ -196,7 +196,7 @@ for(const mismatch of ['uid','raw-identity','conversation','alias','clock','late
  if(mismatch==='route')f.route('https://chatgpt.com/c/foreign');
  if(mismatch==='expiry') {f.run('globalThis.sourceClock=0;globalThis.Date=class extends Date {static now(){return sourceClock;}}');f.beforeNative(async()=>{f.run('sourceClock=3001');});}
  if(mismatch==='changed-native')f.beforeNative(async()=>{f.beforeNative(async()=>{f.native({promptKey:'/c/12345678-1234-1234-1234-123456789abc|different'});});});
- const before=structuredClone(f.data);await assert.rejects(async()=>{if(await f.bind()===false)throw Error('refused');},mismatch);
+ const before=structuredClone(f.data);assert.equal(await f.bind(),false,mismatch);
  assert.equal(f.data[f.key].sourceBindingSequence,undefined,mismatch);assert.equal(f.sets.length,0,mismatch);
  if(mismatch!=='cp-request')assert.deepEqual(f.data,before,mismatch);
 }
@@ -208,3 +208,10 @@ for(const mismatch of ['uid','raw-identity','conversation','alias','clock','late
  assert.deepEqual(after,before,'actual read hook retains the completed ROOT checkpoint and missing baseline/prompt');
 }
 console.log('Source-only ROOT observation: double native server/raw identity, exact CP/receipt/journal CAS, immutable foreign-suffix classification and no reply/Goal promotion; aliases, expiry, conflicting sources/UIDs and races refused.');
+
+// Missing journal anchor is a policy refusal, not a failed completion checkpoint.
+for(const make of [async()=>{const f=sourceFixture(true);await f.setup();return f;},sourceOnlyFixture]) {
+ const f=await make();delete f.data[f.key].requestSequence;
+ const before=structuredClone(f.data);assert.equal(await f.bind(),false);
+ assert.deepEqual(f.data,before);assert.equal(f.sets.length,0);
+}

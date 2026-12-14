@@ -157,11 +157,11 @@ const actualStartup=content.slice(0,startupEnd)+
  content.slice(content.indexOf('  function composerActivity()'),content.indexOf('  function isGenerating()'))+
  content.slice(content.indexOf('  function sendButton()'),content.indexOf('  async function sleepUntilNextCheck()'))+
  '\n globalThis.startupIndicator=statusIndicator;})();';
-for(const scenario of ['empty','current','older','markdown','foreign','class-reveal']) {
+for(const scenario of ['empty','current','older','markdown','foreign','class-reveal','hidden-recovery']) {
  const alert='<aside role="alert" class="text-danger">Synthetic native error</aside>';
  const user='<section data-testid="conversation-turn-2" data-turn="user">Latest synthetic user</section>';
  const body=scenario==='current'?user+alert:scenario==='older'?alert+user:scenario==='markdown'?user+'<div class="markdown">'+alert+'</div>':
-  scenario==='foreign'?user+'<div data-app-shell-active-page="false">'+alert+'</div>':scenario==='class-reveal'?user+'<aside role="alert">Delayed native error</aside>':'';
+  scenario==='foreign'?user+'<div data-app-shell-active-page="false">'+alert+'</div>':scenario==='class-reveal'?user+'<aside role="alert">Delayed native error</aside>':scenario==='hidden-recovery'?user+'<div role="status">Ordinary status<span hidden class="text-chatgpt-recovery">Hidden recovery</span></div>':'';
  const surface=parseHTML('<html><head><link rel="icon" href="startup-native.ico"></head><body>'+body+'</body></html>');
  for(const element of surface.document.querySelectorAll('*'))(element as any).getClientRects=()=>[{width:100,height:20}];
  let loads=0,turnScans=0;

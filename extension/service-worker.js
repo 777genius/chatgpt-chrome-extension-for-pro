@@ -2216,7 +2216,7 @@ async function bindCompletionNativeIdentity(tabId,url,record) {
     const result=await recordCanonicalRequestSource({tabId,url,expectedCheckpoint:current,nextCheckpoint:next,
       submittedUserId:current.submittedUserId,proofStillCurrent});
     return {value:result?.ok===true};
-  });
+  }).catch(error=>{if(error?.code==='REQUEST_SOURCE_UNPROVEN')return false;throw error;});
   // Wake only after the CP queue has released; the coalesced pump rechecks all
   // existing wait/native/journal guards and grants no authority on this hint.
   if(bound&&rootSource)void pumpTaskWaits().catch(console.error);
@@ -2251,7 +2251,7 @@ async function bindCompletionRequestSource(tabId,url,record) {
       submittedUserId:record.submittedUserId,proofStillCurrent:live,sourceObservation:{promptKey:native.promptKey,userId:native.userId,
         nativeUserSentAtMs:native.userSentAtMs,nativeUserRequestIdentity:true,nativeConversationId:native.nativeConversationId}});
     return {value:result?.ok===true};
-  });
+  }).catch(error=>{if(error?.code==='REQUEST_SOURCE_UNPROVEN')return false;throw error;});
   if(bound)void pumpTaskWaits().catch(console.error);
   return bound;
 }

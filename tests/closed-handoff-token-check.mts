@@ -339,8 +339,8 @@ for(const variant of ['matching','missing-wire','wire-url','wire-user','source-c
  if(variant==='matching') {
   assert.equal((await f.stamp()).ok,true);
   assert.equal(f.data[f.key].requestSourceUrl,'https://chatgpt.com/');
-  assert.deepEqual(request,before[prefix+String(f.input.expectedCheckpoint.requestSequence).padStart(12,'0')],'source observation never rewrites the original request row');
+  assert.deepEqual(f.data[prefix+String(f.input.expectedCheckpoint.requestSequence).padStart(12,'0')],before[prefix+String(f.input.expectedCheckpoint.requestSequence).padStart(12,'0')],'source observation never rewrites the original request row');
   assert.equal(f.rows().filter(row=>row.kind==='request.source_bound').length,1);
- } else {await assert.rejects(()=>f.stamp());assert.deepEqual(f.data,before,variant);}
+ } else {await assert.rejects(()=>f.stamp(),{code:'REQUEST_SOURCE_UNPROVEN'});assert.deepEqual(f.data,before,variant);}
 }
 console.log('Canonical journal source adoption requires exact immutable captured wire URL/user; document/checkpoint source and conflicts stay unchanged.');
