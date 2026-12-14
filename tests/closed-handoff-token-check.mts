@@ -318,3 +318,29 @@ for(const [documentUrl,wire,affectsA,affectsB] of [['https://chatgpt.com/',{url:
  await f.context().journalRequest('request.started',{tabId:32,requestId:'wire-ingress',timeStamp:90000,documentUrl},wire);
  assert.equal(f.context().journalIngressChanged(a,31,wireA),affectsA);assert.equal(f.context().journalIngressChanged(b,31,wireB),affectsB);
 }
+
+// An original ROOT checkpoint can have a canonical immutable journal row:
+// missing documentUrl falls back to the writer's previously observed tab.
+for(const variant of ['matching','missing-wire','wire-url','wire-user','source-conflict','observed-conflict']) {
+ const f=await sourceFixture(),request=f.data[prefix+String(f.input.expectedCheckpoint.requestSequence).padStart(12,'0')];
+ request.sourceUrl=f.input.url;request.observedTabUrl=f.input.url;
+ Object.assign(request,{wireSourceProof:'captured-conversation-id',wireSourceUrl:f.input.url,wireUserId:f.input.submittedUserId});
+ // The wire contract requires a captured UUID; use a synthetic canonical UUID.
+ const canonical='https://chatgpt.com/c/12345678-1234-1234-1234-123456789abc';
+ for(const cp of [f.data[f.key],f.input.expectedCheckpoint,f.input.nextCheckpoint]) {cp.url=canonical;cp.promptKey='/c/12345678-1234-1234-1234-123456789abc|'+f.input.submittedUserId;}
+ f.input.url=canonical;request.sourceUrl=canonical;request.observedTabUrl=canonical;request.wireSourceUrl=canonical;
+ f.context().chrome.tabs.get=async()=>({id:32,url:canonical});
+ if(variant==='missing-wire')delete request.wireSourceProof;
+ if(variant==='wire-url')request.wireSourceUrl='https://chatgpt.com/c/abcdef01-2345-6789-abcd-ef0123456789';
+ if(variant==='wire-user')request.wireUserId='other-captured-user-001';
+ if(variant==='source-conflict')request.sourceUrl=other;
+ if(variant==='observed-conflict')request.observedTabUrl=other;
+ const before=structuredClone(f.data);
+ if(variant==='matching') {
+  assert.equal((await f.stamp()).ok,true);
+  assert.equal(f.data[f.key].requestSourceUrl,'https://chatgpt.com/');
+  assert.deepEqual(request,before[prefix+String(f.input.expectedCheckpoint.requestSequence).padStart(12,'0')],'source observation never rewrites the original request row');
+  assert.equal(f.rows().filter(row=>row.kind==='request.source_bound').length,1);
+ } else {await assert.rejects(()=>f.stamp());assert.deepEqual(f.data,before,variant);}
+}
+console.log('Canonical journal source adoption requires exact immutable captured wire URL/user; document/checkpoint source and conflicts stay unchanged.');

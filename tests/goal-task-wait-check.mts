@@ -7,12 +7,12 @@ const source=readFileSync('extension/service-worker.js','utf8');
 const helpers=source.slice(source.indexOf('// A wait carries'),source.indexOf('const ERROR_RECHECK_ALARM='));
 type V=Record<string,any>;
 function fixture() {
- const data:V={},sent:V[]=[],alarms:V[]=[];let clock=1000000,seq=0,native:V,checkpoint:V,receipt:V,ingress=true,unavailable=false,hung=false,delayedIntent=0,probeCount=0,appendOnProbe=0,grantOnProbe=false;
+ const data:V={},sent:V[]=[],alarms:V[]=[],routes=new Map<number,string>();let clock=1000000,seq=0,native:V,checkpoint:V,receipt:V,ingress=true,unavailable=false,hung=false,delayedIntent=0,probeCount=0,appendOnProbe=0,grantOnProbe=false;
  let probeHook:((count:number)=>void)|null=null;
  const storage={get:async(keys:string|string[])=>structuredClone(Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(k=>[k,data[k]]))),set:async(values:V)=>Object.assign(data,structuredClone(values))};
  let onClear:(()=>Promise<void>)|null=null;
  const chrome={storage:{local:storage},runtime:{getManifest:()=>({version:'fixture'})},
- tabs:{get:async(id:number)=>({id,url}),query:async()=>[{id:8,url,status:'complete'},{id:7,url,status:'complete'}],sendMessage:async(_id:number,m:V)=>{if(unavailable)throw Error('renderer unavailable');if(hung)return new Promise(()=>{});if(delayedIntent){await new Promise(resolve=>setTimeout(resolve,delayedIntent));await call('goalController.intent(input)',{input:{url,tabId:7,id:m.goalId,operationId:m.operationId,text:m.text,baselineKey:native.promptKey}});}sent.push(m);return {ok:true};}},
+ tabs:{get:async(id:number)=>({id,url:routes.get(id)||url}),query:async()=>[{id:8,url,status:'complete'},{id:7,url,status:'complete'}],sendMessage:async(_id:number,m:V)=>{if(unavailable)throw Error('renderer unavailable');if(hung)return new Promise(()=>{});if(delayedIntent){await new Promise(resolve=>setTimeout(resolve,delayedIntent));await call('goalController.intent(input)',{input:{url,tabId:7,id:m.goalId,operationId:m.operationId,text:m.text,baselineKey:native.promptKey}});}sent.push(m);return {ok:true};}},
  scripting:{executeScript:async()=>{probeCount++;probeHook?.(probeCount);if(probeCount===appendOnProbe)await call(grantOnProbe?"appendJournal({kind:'goal.send_intent',operationId:'unknown-grant',sourceUrl:'https://chatgpt.com/'},{id:99,url:'https://chatgpt.com/'})":"appendJournal({kind:'watcher.started',sourceUrl:'https://chatgpt.com/c/unrelated'},{id:99,url:'https://chatgpt.com/c/unrelated'})");return [{result:structuredClone(native)}];}},alarms:{create:async(name:string,options:V)=>alarms.push({name,...options}),clear:async()=>{const hook=onClear;onClear=null;if(hook)await hook();return true;}}};
  const context=createContext({chrome,URL,console,TextEncoder,Uint8Array,setTimeout,clearTimeout,crypto:{subtle:webcrypto.subtle,randomUUID:()=>`wait-${++seq}`},Date:class extends Date{static now(){return clock;}},
  ensureGoalCoordinatorRecovery:async()=>{},ensureJournalStartupRecovery:async()=>{},goalRecoveryProof:()=>()=>ingress,journalIngressSnapshot:()=>({}),goalRequestObservations:new Map(),
@@ -32,7 +32,7 @@ function fixture() {
   checkpoint={requestId:'r',startedAt:clock,requestSequence:row.sequence,promptKey:native.promptKey,nativeUserId:'u'};receipt={requestId:'r',startedAt:clock,url,submittedUserId:'u'};sent.length=0;
  };
  const complete=()=>call('goalController.completion(input)',{input:{url,tabId:7,completionKey:native.promptKey+'|a',promptKey:native.promptKey,response:native.goalResponse,nativeVerified:true,userId:native.userId,rawExact:false}});
- return {data,sent,alarms,call,setup,complete,onProbe:(hook:(count:number)=>void)=>{probeHook=hook;},onAlarmClear:(hook:()=>Promise<void>)=>{onClear=hook;},restart:()=>call('goalController=withTaskWaitCompletion(ChatGPTGoalStore.create({storage:chrome.storage.local,tabs:chrome.tabs,appendJournal}));'),clock:(v:number)=>clock=v,native:(v:V)=>Object.assign(native,v),checkpoint:()=>checkpoint,ingress:(v:boolean)=>ingress=v,grantBetweenProbes:()=>{grantOnProbe=true;appendOnProbe=probeCount+2;},unrelatedBetweenProbes:()=>appendOnProbe=probeCount+2,delayedIntent:(v:number)=>delayedIntent=v,receipt:(v:V|null)=>receipt=v as V,hung:(v:boolean)=>hung=v,unavailable:(v:boolean)=>unavailable=v};
+ return {data,sent,alarms,call,setup,complete,route:(id:number,value:string)=>routes.set(id,value),onProbe:(hook:(count:number)=>void)=>{probeHook=hook;},onAlarmClear:(hook:()=>Promise<void>)=>{onClear=hook;},restart:()=>call('goalController=withTaskWaitCompletion(ChatGPTGoalStore.create({storage:chrome.storage.local,tabs:chrome.tabs,appendJournal}));'),clock:(v:number)=>clock=v,native:(v:V)=>Object.assign(native,v),checkpoint:()=>checkpoint,ingress:(v:boolean)=>ingress=v,grantBetweenProbes:()=>{grantOnProbe=true;appendOnProbe=probeCount+2;},unrelatedBetweenProbes:()=>appendOnProbe=probeCount+2,delayedIntent:(v:number)=>delayedIntent=v,receipt:(v:V|null)=>receipt=v as V,hung:(v:boolean)=>hung=v,unavailable:(v:boolean)=>unavailable=v};
 }
 const f=fixture();await f.setup();
 for(const text of ['TASK_WAIT 5.5','TASK_WAIT 5,5','TASK_WAIT 5/2','TASK_WAIT 01','TASK_WAIT -1','XTASK_WAIT 2','TASK_WAIT 2e3','TASK_WAIT 1441'])assert.equal(f.call('ChatGPTGoalPolicy.taskWaitMinutes(text)',{text}),null,text);
@@ -48,8 +48,8 @@ await f.call('pumpTaskWaits()');assert.equal(f.data[key].operation.id,reserved.i
 const input={url,tabId:7,id:f.data[key].id,operationId:reserved.id,text:reserved.text};
 assert.equal((await f.call('goalController.intent(input)',{input})).ok,true);
 assert.equal((await f.call('goalController.authorize(input)',{input})).ok,true);
-assert.equal((await f.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId},{id:7,url})",{input,url})).ok,true);
-await assert.rejects(f.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId},{id:7,url})",{input,url}));
+assert.equal((await f.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId,text:input.text},{id:7,url})",{input,url})).ok,true);
+await assert.rejects(f.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId,text:input.text},{id:7,url})",{input,url}));
 assert.equal(f.data[key].continuations,0);
 assert.equal((await f.call('goalController.report(input)',{input:{...input,status:'confirmed',newPromptKey:'/c/task-wait|u2'}})).ok,true);
 assert.equal(f.data[key].taskWait,null);assert.equal(f.data[key].taskWaitResumeAt,null);
@@ -175,8 +175,8 @@ const grant=fixture();await grant.setup();grant.data['chatgpt-journal:meta'].act
  const reserved=closed.data[key].operation,input={url,tabId:7,id:original.id,operationId:reserved.id,text:reserved.text};
  assert.equal((await closed.call('goalController.intent(input)',{input})).ok,true);
  assert.equal((await closed.call('goalController.authorize(input)',{input})).ok,true);
- await closed.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId},{id:7,url})",{input,url});
- await assert.rejects(closed.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId},{id:7,url})",{input,url}));
+ await closed.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId,text:input.text},{id:7,url})",{input,url});
+ await assert.rejects(closed.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId,text:input.text},{id:7,url})",{input,url}));
  assert.equal((await closed.call('goalController.report(input)',{input:{...input,status:'confirmed',newPromptKey:'/c/task-wait|next'}})).ok,true);
  assert.equal(closed.data[key].continuations,1);assert.equal(closed.data[key].taskWait,null);
  const delivered=closed.sent.length;await closed.call('pumpTaskWaits()');assert.equal(closed.sent.length,delivered);
@@ -231,3 +231,96 @@ const observed=fixture();await observed.setup();await observed.complete();observ
 // A concurrent wake now intentionally waits for all coalesced scan passes.
 const slow=fixture();await slow.setup();await slow.complete();await slow.call('pumpTaskWaits()');slow.clock(slow.data[key].taskWait.dueAt);slow.delayedIntent(3150);await slow.call('pumpTaskWaits()');assert.equal(slow.sent.length,0);await new Promise(resolve=>setTimeout(resolve,250));assert.equal(slow.sent.length,1);assert.equal(slow.data[key].operation.status,'intent');await slow.call('pumpTaskWaits()');assert.equal(slow.sent.length,1);
 console.log('TASK_WAIT actual writer/controller/owner-alarm checks passed');
+
+// A later unclassified ROOT request starves an already-mature wait until
+// the internal source-only writer proves its foreign destination. This
+// observation never adopts that ROOT checkpoint's answer or a send outcome.
+for(const control of ['', 'pause','stop']) {
+ const observed=fixture();await observed.setup();await observed.complete();
+ const wait=structuredClone(observed.data[key].taskWait),foreign='https://chatgpt.com/c/12345678-1234-1234-1234-123456789abc',uid='foreign-captured-user-001';
+ observed.clock(wait.dueAt);
+ const row=await observed.call("appendJournal({kind:'request.started',sourceUrl:'https://chatgpt.com/',requestId:'foreign-source-only',eventAt:1000000},{id:99,url:'https://chatgpt.com/'})");
+ await observed.call('pumpTaskWaits()');assert.equal(observed.sent.length,0,'unclassified ROOT ingress keeps the mature wait fenced');
+ const cpKey='chatgpt-completion-checkpoint:99',cp={schema:1,state:'active',url:'https://chatgpt.com/',requestSourceUrl:'https://chatgpt.com/',
+  requestId:'foreign-source-only',startedAt:1000000,requestSequence:row.sequence,submittedUserId:uid,baselineKey:null,promptKey:'',httpCompleted:true};
+ observed.data[cpKey]=structuredClone(cp);observed.route(99,foreign);
+ if(control)await observed.call('goalController.control(input)',{input:{action:control,url,tabId:7,id:observed.data[key].id}});
+ const result=await observed.call('recordCanonicalRequestSource(input)',{input:{tabId:99,url:foreign,expectedCheckpoint:cp,nextCheckpoint:cp,
+  submittedUserId:uid,proofStillCurrent:()=>true,sourceObservation:{userId:uid,promptKey:'/c/12345678-1234-1234-1234-123456789abc|'+uid,
+    nativeUserSentAtMs:1000000,nativeUserRequestIdentity:true,nativeConversationId:'12345678-1234-1234-1234-123456789abc'}}});
+ assert.equal(result.ok,true);assert.deepEqual(observed.data[cpKey],{...cp,sourceBindingSequence:result.sequence});
+ await observed.call('pumpTaskWaits()');assert.equal(observed.sent.length,control?0:1,control||'typed immutable source clears only the foreign request fence');
+ if(!control)assert.deepEqual(observed.data[key].taskWait,wait,'classification preserves the mature wait and original due time');
+}
+console.log('Actual source-only writer → foreign-suffix classifier → mature TASK_WAIT coordinator/writer: ROOT checkpoint untouched, timer retained and Pause/Stop still win.');
+
+async function confirmedAutomaticFixture() {
+ const f=fixture();await f.setup();
+ await f.call('goalController.completion(input)',{input:{url,tabId:7,promptKey:'/c/task-wait|u',completionKey:'/c/task-wait|u|ordinary',response:'Synthetic progress',nativeVerified:true,userId:'u'}});
+ const goal=f.data[key],op=goal.operation,input={url,tabId:7,id:goal.id,operationId:op.id,text:op.text,baselineKey:'/c/task-wait|u'};
+ await f.call('goalController.intent(input)',{input});assert.equal((await f.call('goalController.authorize(input)',{input})).ok,true);
+ await f.call("appendJournal({kind:'send.authorized',sourceUrl:url,operationId:input.operationId,text:input.text},{id:7,url})",{input,url});
+ await f.call("appendJournal({kind:'send.dispatched',sourceUrl:url,operationId:input.operationId,text:input.text},{id:7,url})",{input,url});
+ const row=await f.call("appendJournal({kind:'request.started',sourceUrl:url,requestId:'automatic-lost-cache',eventAt:1000000,operationId:input.operationId},{id:7,url})",{input,url});
+ const uid='automatic-captured-user-001',promptKey='/c/task-wait|'+uid;
+ await f.call('goalController.report(input)',{input:{...input,status:'confirmed',newPromptKey:promptKey}});
+ Object.assign(f.checkpoint(),{schema:1,state:'complete',url,requestSourceUrl:url,requestId:'automatic-lost-cache',startedAt:1000000,
+  requestSequence:row.sequence,promptKey,nativeUserId:uid,nativeUserSentAtMs:1000000,submittedUserId:uid});
+ f.native({userId:uid,promptKey,userText:op.text,userSentAtMs:1000000,lastUserSentAtMs:1000000,nativeUserRequestIdentity:true,nativeConversationId:'task-wait'});
+ f.receipt(null);f.sent.length=0;
+ return {...f,opId:op.id,promptKey,uid};
+}
+for(const mismatch of ['', 'alias', 'request','checkpoint-state','checkpoint-user','native-raw','native-clock','payload','operation','owner','expected','unconfirmed','missing-send','missing-grant','grant-payload','order','source','source-foreign','alias-unproven','alias-route-missing','alias-typed-user','alias-typed-time','alias-typed-request','receipt-conflict','gap','later-request','changed-native','changed-cp']) {
+ const f=await confirmedAutomaticFixture(),rows=Object.values(f.data).filter(v=>v?.operationId===f.opId),cp=f.checkpoint();
+ if(mismatch.startsWith('alias'))f.native({nativeConversationId:'local-chatgpt:synthetic-auto'});
+ if(mismatch==='alias'||mismatch.startsWith('alias-typed-')) {
+  const request=rows.find(v=>v.kind==='request.started')!;request.sourceUrl='https://chatgpt.com/';request.observedTabUrl=url;cp.requestSourceUrl='https://chatgpt.com/';
+  f.data['chatgpt-completion-checkpoint:7']=structuredClone(cp);
+  const proof=await f.call('recordCanonicalRequestSource(input)',{input:{tabId:7,url,expectedCheckpoint:cp,nextCheckpoint:cp,
+   submittedUserId:f.uid,proofStillCurrent:()=>true}});
+  cp.sourceBindingSequence=proof.sequence;
+  const typed=f.data['chatgpt-journal:event:'+String(proof.sequence).padStart(12,'0')];
+  if(mismatch==='alias-typed-user')typed.userId='different';
+  if(mismatch==='alias-typed-time')typed.nativeUserSentAtMs++;
+  if(mismatch==='alias-typed-request')typed.requestSequence--;
+ }
+ if(mismatch==='alias-unproven')delete cp.submittedUserId;
+ if(mismatch==='request')cp.requestId='different';
+ if(mismatch==='checkpoint-state')cp.state='active';
+ if(mismatch==='checkpoint-user')cp.nativeUserId='different';
+ if(mismatch==='native-raw')f.native({nativeUserRequestIdentity:false});
+ if(mismatch==='native-clock')f.native({userSentAtMs:1001000});
+ if(mismatch==='payload')f.native({userText:'different accepted send'});
+ if(mismatch==='operation')f.data[key].lastConfirmedOperation.id='different';
+ if(mismatch==='owner')f.data[key].lastConfirmedOperation.tabId=8;
+ if(mismatch==='expected')f.data[key].expectedPromptKey='/c/task-wait|later-manual';
+ if(mismatch==='unconfirmed')rows.find(v=>v.kind==='goal.confirmed')!.kind='goal.clicked';
+ if(mismatch==='missing-send')rows.find(v=>v.kind==='send.dispatched')!.kind='watcher.started';
+ if(mismatch==='missing-grant')rows.find(v=>v.kind==='send.authorized')!.kind='watcher.started';
+ if(mismatch==='grant-payload')rows.find(v=>v.kind==='send.authorized')!.text='different authorized payload';
+ if(mismatch==='order')rows.find(v=>v.kind==='send.dispatched')!.sequence=rows.find(v=>v.kind==='send.authorized')!.sequence;
+ if(mismatch==='source')Object.assign(rows.find(v=>v.kind==='request.started')!,{sourceUrl:'https://chatgpt.com/',observedTabUrl:'https://chatgpt.com/'});
+ if(mismatch==='source-foreign')rows.find(v=>v.kind==='request.started')!.sourceUrl='https://chatgpt.com/c/foreign';
+ if(mismatch==='receipt-conflict')f.receipt({requestId:'conflict',startedAt:1000000});
+ if(mismatch==='gap')delete f.data['chatgpt-journal:event:'+String(rows.find(v=>v.kind==='send.dispatched')!.sequence).padStart(12,'0')];
+ if(mismatch==='later-request')await f.call("appendJournal({kind:'request.started',sourceUrl:url,requestId:'later-manual',eventAt:1000001},{id:7,url})",{url});
+ if(mismatch==='changed-native')f.onProbe(count=>{if(count===2)f.native({userText:'changed'});});
+ if(mismatch==='changed-cp')f.onProbe(count=>{if(count===2)cp.requestId='changed';});
+ if(!mismatch)f.clock(1050000);
+ const before=structuredClone(f.data[key]),result=await f.complete(),accepted=['','alias'].includes(mismatch);
+ assert.equal(result.ok,accepted,mismatch||'completed confirmed automatic send survives a lost session receipt');
+ assert.equal(f.sent.length,0,'recovering automatic observation never resends');
+ for(const name of ['goal','deadlineAt','maxMinutes','maxContinuations','continuations'])assert.deepEqual(f.data[key][name],before[name]);
+ if(accepted) {
+  const wait=structuredClone(f.data[key].taskWait);assert.equal(wait.startedAt,mismatch?1000000:1050000,'a recovered wait starts at fresh observation, never the old request time');assert.equal(wait.dueAt,wait.startedAt+120000);
+  await f.complete();assert.deepEqual(f.data[key].taskWait,wait);
+ } else assert.equal(Boolean(f.data[key].taskWait),false,mismatch);
+}
+console.log('Lost-cache automatic TASK_WAIT: confirmed exact operation/payload/CP/native identity recovery, alias with independent raw proof, and conflicting/unknown/newer/racing evidence refusals passed.');
+
+for(const action of ['pause','stop']) {
+ const f=await confirmedAutomaticFixture();await f.call('goalController.control(input)',{input:{action,url,tabId:7,id:f.data[key].id}});
+ await f.complete();assert.equal(f.sent.length,0);assert.equal(f.data[key].phase,action==='pause'?'paused':'stopped');
+ if(action==='pause'){assert.ok(f.data[key].taskWait);f.clock(f.data[key].taskWait.dueAt);await f.call('pumpTaskWaits()');assert.equal(f.sent.length,0);}
+ else assert.equal(Boolean(f.data[key].taskWait),false);
+}

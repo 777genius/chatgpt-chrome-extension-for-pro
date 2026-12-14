@@ -458,19 +458,29 @@ function revokeClosedUnspentHandoff(owner,operationId,expectedToken) {
 }
 // Called while the checkpoint's per-tab queue is held. Read its key directly;
 // completionCheckpointRead would recursively acquire that queue and deadlock.
-function recordCanonicalRequestSource({tabId,url,expectedCheckpoint,nextCheckpoint,submittedUserId,proofStillCurrent}) {
+function recordCanonicalRequestSource({tabId,url,expectedCheckpoint,nextCheckpoint,submittedUserId,proofStillCurrent,sourceObservation=null}) {
   const refuse=()=>Object.assign(Error('Canonical request source is not proven'),{journalPolicy:true,code:'REQUEST_SOURCE_UNPROVEN'});
   const expected=JSON.parse(JSON.stringify(expectedCheckpoint||null)),next=JSON.parse(JSON.stringify(nextCheckpoint||null));
   const currentProof=()=>{try{return journalFailure===''&&typeof proofStillCurrent==='function'&&proofStillCurrent()===true;}catch{return false;}};
+  // Source-only observation classifies a captured ROOT request for other
+  // chats. It cannot promote this checkpoint's reply/Goal binding metadata.
+  const sourceOnly=sourceObservation!==null,nativeAt=sourceOnly?sourceObservation?.nativeUserSentAtMs:next?.nativeUserSentAtMs,
+    promptKey=sourceOnly?sourceObservation?.promptKey:expected?.promptKey;
   if(!Number.isSafeInteger(tabId)||tabId<0||retryDraftUrl(url)!==url||!expected||!next||expected.schema!==1||!['active','complete'].includes(expected.state)||
-      expected.url!==url||expected.requestSourceUrl!=='https://chatgpt.com/'||typeof expected.requestId!=='string'||!expected.requestId||
+      expected.requestSourceUrl!=='https://chatgpt.com/'||typeof expected.requestId!=='string'||!expected.requestId||
       !Number.isSafeInteger(expected.requestSequence)||expected.requestSequence<1||!Number.isFinite(expected.startedAt)||expected.startedAt<=0||
-      typeof submittedUserId!=='string'||!/^[a-z0-9-]{16,64}$/i.test(submittedUserId)||expected.submittedUserId!==submittedUserId||next.nativeUserId!==submittedUserId||
+      typeof submittedUserId!=='string'||!/^[a-z0-9-]{16,64}$/i.test(submittedUserId)||expected.submittedUserId!==submittedUserId||
       expected.nativeUserId!==undefined&&expected.nativeUserId!==submittedUserId||
-      expected.nativeUserSentAtMs!==undefined&&expected.nativeUserSentAtMs!==next.nativeUserSentAtMs||
-      !Number.isFinite(next.nativeUserSentAtMs)||Math.abs(next.nativeUserSentAtMs-expected.startedAt)>10000||
-      typeof expected.promptKey!=='string'||!expected.promptKey.startsWith(new URL(url).pathname+'|')||expected.promptKey===expected.baselineKey||
-      JSON.stringify(next)!==JSON.stringify({...expected,nativeUserId:submittedUserId,nativeUserSentAtMs:next.nativeUserSentAtMs})||!currentProof())
+      expected.nativeUserSentAtMs!==undefined&&expected.nativeUserSentAtMs!==nativeAt||
+      !Number.isFinite(nativeAt)||Math.abs(nativeAt-expected.startedAt)>10000||
+      typeof promptKey!=='string'||!promptKey.startsWith(new URL(url).pathname+'|')||promptKey===expected.baselineKey||
+      (sourceOnly?
+        expected.url!=='https://chatgpt.com/'||expected.promptKey&&expected.promptKey!==promptKey||
+        sourceObservation.userId!==submittedUserId||sourceObservation.nativeUserRequestIdentity!==true||
+        !/^https:\/\/chatgpt\.com\/c\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(url)||
+        sourceObservation.nativeConversationId!==new URL(url).pathname.split('/').at(-1)||JSON.stringify(next)!==JSON.stringify(expected):
+        expected.url!==url||next.nativeUserId!==submittedUserId||
+        JSON.stringify(next)!==JSON.stringify({...expected,nativeUserId:submittedUserId,nativeUserSentAtMs:nativeAt}))||!currentProof())
     return Promise.reject(refuse());
   const ingress=journalIngressSnapshot(tabId,url),live=()=>currentProof()&&!journalIngressChanged(ingress,tabId,url);
   const work=journalQueue.catch(()=>{}).then(async()=>{
@@ -481,12 +491,13 @@ function recordCanonicalRequestSource({tabId,url,expectedCheckpoint,nextCheckpoi
     if(!live()||!Number.isSafeInteger(meta?.sequence)||meta.sequence<expected.requestSequence||meta.sequence>=Number.MAX_SAFE_INTEGER||
         saved[GOAL_CAS_RECEIPT]!=null||saved[RETRY_CAS_RECEIPT]!=null||request?.schema!==1||request.sequence!==expected.requestSequence||
         request.kind!=='request.started'||request.tabId!==tabId||request.requestId!==expected.requestId||request.eventAt!==expected.startedAt||
-        request.sourceUrl!=='https://chatgpt.com/'||requestWireSource(request)&&(requestWireSource(request)!==url||request.wireUserId!==submittedUserId)||
+        !(request.sourceUrl==='https://chatgpt.com/'||request.sourceUrl===url&&requestWireSource(request)===url&&request.wireUserId===submittedUserId)||
+        requestWireSource(request)&&(requestWireSource(request)!==url||request.wireUserId!==submittedUserId)||
         retryDraftUrl(request.observedTabUrl)&&retryDraftUrl(request.observedTabUrl)!==url)
       throw refuse();
     const event={kind:'request.source_bound',tabId,operationId:request.operationId||null,requestSequence:expected.requestSequence,
-      requestId:expected.requestId,startedAt:expected.startedAt,userId:submittedUserId,promptKey:expected.promptKey,sourceUrl:url,
-      nativeUserSentAtMs:next.nativeUserSentAtMs,proof:'captured-native-user'};
+      requestId:expected.requestId,startedAt:expected.startedAt,userId:submittedUserId,promptKey,sourceUrl:url,
+      nativeUserSentAtMs:nativeAt,proof:'captured-native-user'};
     if(prior!=null) {
       if(!Number.isSafeInteger(prior)||prior<=expected.requestSequence||prior>meta.sequence||
           JSON.stringify(cp)!==JSON.stringify({...next,sourceBindingSequence:prior}))throw refuse();

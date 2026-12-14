@@ -77,8 +77,15 @@ function completionCheckpointStart(tabId,request){
   return completionCheckpointChange(tabId,current=>{
     if(current?.startedAt>request.startedAt||current?.startedAt===request.startedAt&&current.requestId===request.requestId)return {value:current};
     const intent=current?.pendingIntent;
-    const matches=intent&&intent.url===request.url&&request.startedAt>=intent.at&&request.startedAt-intent.at<=10000;
-    const record={schema:1,state:'active',url:request.url,startedAt:request.startedAt,attemptId:String(request.startedAt),requestId:request.requestId||null,
+    const freshIntent=intent&&request.startedAt>=intent.at&&request.startedAt-intent.at<=10000;
+    // A missing document URL may report ROOT for a saved-chat send. Recover
+    // observation routing only from its exact trusted intent + captured wire
+    // identity; the original document source and send receipt stay unchanged.
+    const savedIntent=freshIntent&&request.url==='https://chatgpt.com/'&&request.requestSourceUrl==='https://chatgpt.com/'&&
+      /^https:\/\/chatgpt\.com\/c\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(request.wireSourceUrl||'')&&
+      typeof request.submittedUserId==='string'&&/^[a-z0-9-]{16,64}$/i.test(request.submittedUserId)&&intent.url===request.wireSourceUrl;
+    const url=savedIntent?intent.url:request.url,matches=freshIntent&&intent.url===url;
+    const record={schema:1,state:'active',url,startedAt:request.startedAt,attemptId:String(request.startedAt),requestId:request.requestId||null,
       baselineKey:matches?intent.baselineKey:null,promptKey:'',httpCompleted:false,
       ...(completionCheckpointUrl(request.requestSourceUrl)?{requestSourceUrl:completionCheckpointUrl(request.requestSourceUrl)}:{}),
       ...(typeof request.submittedUserId==='string'&&/^[a-z0-9-]{16,64}$/i.test(request.submittedUserId)?{submittedUserId:request.submittedUserId}:{})};

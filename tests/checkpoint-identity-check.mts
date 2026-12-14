@@ -146,3 +146,65 @@ for(const lane of ['update','restore']) {
  assert.ok(f.data[f.key].sourceBindingSequence,'the actual URL-allocation branch binds the original ROOT source');
 }
 console.log('Canonical ROOT source late proof: repeated captured alias, completed CP/update/restore, allocation hook and newer-CP fences passed.');
+
+// Source-only observation is deliberately weaker in effect: even a completed
+// reply does not promote a ROOT checkpoint or invent its missing baseline.
+async function sourceOnlyFixture() {
+ const f=sourceFixture(true);await f.setup();
+ const url='https://chatgpt.com/c/12345678-1234-1234-1234-123456789abc',uid=f.data[f.key].submittedUserId;
+ Object.assign(f.data[f.key],{url:'https://chatgpt.com/',baselineKey:null,promptKey:''});
+ f.route(url);f.native({url,promptKey:'/c/12345678-1234-1234-1234-123456789abc|'+uid,
+  nativeConversationId:'12345678-1234-1234-1234-123456789abc',turnStatus:'complete',generating:false,
+  assistantCompleted:true,assistantPhase:'final_answer',assistantId:'a',assistantKey:'a'});
+ const bind=()=>f.run('bindCompletionRequestSource(7,canonical,record)',{canonical:url,record:structuredClone(f.data[f.key])});
+ return {...f,url,bind};
+}
+for(const state of ['active','complete']) {
+ const f=await sourceOnlyFixture();f.data[f.key].state=state;
+ const prior=structuredClone(f.data[f.key]);assert.equal(await f.bind(),true);
+ const bound=structuredClone(f.data[f.key]),sequence=bound.sourceBindingSequence;delete bound.sourceBindingSequence;
+ assert.deepEqual(bound,prior,'source observation changes only the atomic source-event flag');
+ assert.equal(f.count().probes,2);assert.equal(f.count().wakes,1);assert.equal(f.sets.length,1);
+ const event=f.data['chatgpt-journal:event:'+String(sequence).padStart(12,'0')];
+ assert.equal(event.kind,'request.source_bound');assert.equal(event.sourceUrl,f.url);assert.equal(event.userId,prior.submittedUserId);
+ assert.equal(event.requestSequence,prior.requestSequence);assert.equal(event.proof,'captured-native-user');
+ assert.equal(await f.bind(),false);assert.equal(f.count().probes,2);
+ // A different Goal's suffix can classify this request from its immutable
+ // source event without consulting mutable composer indices or changing CP.
+ f.run(readFileSync('extension/goal-recovery-journal.js','utf8'));
+ const classified=await f.run("ChatGPTGoalRecoveryJournal.foreignSuffixEvents({storage:chrome.storage.local,url:'https://chatgpt.com/c/unrelated-waiter',tabId:8,fence:{requestSequence:1,requestId:'other-request',userId:'other-user'},meta:meta})",{meta:f.data['chatgpt-journal:meta']});
+ assert.deepEqual(Array.from(classified.requestSequences),[prior.requestSequence]);
+ assert.deepEqual(f.data[f.key],{...prior,sourceBindingSequence:sequence});
+}
+for(const mismatch of ['uid','raw-identity','conversation','alias','clock','latest','readonly','receipt','receipt-source','receipt-user','cp-request','request-row','wire','ingress','route','expiry','changed-native']) {
+ const f=await sourceOnlyFixture();
+ if(mismatch==='uid')f.native({userId:'different-captured-user-001'});
+ if(mismatch==='raw-identity')f.native({nativeUserRequestIdentity:false});
+ if(mismatch==='conversation')f.native({nativeConversationId:'different-server-chat'});
+ if(mismatch==='alias')f.native({nativeConversationId:'local-chatgpt:source-alias'});
+ if(mismatch==='clock')f.native({userSentAtMs:20000,lastUserSentAtMs:20000});
+ if(mismatch==='latest')f.native({isLatest:false});
+ if(mismatch==='readonly')f.native({isReadOnly:true});
+ if(mismatch==='receipt')f.cache.set(7,{requestId:'other',startedAt:1000});
+ if(mismatch==='receipt-source')f.cache.get(7)!.url='https://chatgpt.com/c/foreign';
+ if(mismatch==='receipt-user')f.cache.get(7)!.submittedUserId='different-captured-user-001';
+ if(mismatch==='cp-request')f.beforeNative(async()=>{f.data[f.key].requestId='newer-request';});
+ if(mismatch==='request-row')f.data['chatgpt-journal:event:'+String(f.data[f.key].requestSequence).padStart(12,'0')].requestId='other';
+ if(mismatch==='wire')Object.assign(f.data['chatgpt-journal:event:'+String(f.data[f.key].requestSequence).padStart(12,'0')],{
+  wireSourceProof:'captured-conversation-id',wireSourceUrl:'https://chatgpt.com/c/abcdef01-2345-6789-abcd-ef0123456789',wireUserId:f.data[f.key].submittedUserId});
+ if(mismatch==='ingress')f.live(false);
+ if(mismatch==='route')f.route('https://chatgpt.com/c/foreign');
+ if(mismatch==='expiry') {f.run('globalThis.sourceClock=0;globalThis.Date=class extends Date {static now(){return sourceClock;}}');f.beforeNative(async()=>{f.run('sourceClock=3001');});}
+ if(mismatch==='changed-native')f.beforeNative(async()=>{f.beforeNative(async()=>{f.native({promptKey:'/c/12345678-1234-1234-1234-123456789abc|different'});});});
+ const before=structuredClone(f.data);await assert.rejects(async()=>{if(await f.bind()===false)throw Error('refused');},mismatch);
+ assert.equal(f.data[f.key].sourceBindingSequence,undefined,mismatch);assert.equal(f.sets.length,0,mismatch);
+ if(mismatch!=='cp-request')assert.deepEqual(f.data,before,mismatch);
+}
+{
+ const f=await sourceOnlyFixture();f.data[f.key].state='complete';const before=structuredClone(f.data[f.key]);
+ const result=await f.message({type:'CHATGPT_COMPLETION_CHECKPOINT',action:'restore',url:f.url});
+ assert.equal(result.ok,false,'a source-only proof does not accept this ROOT reply');
+ const after=structuredClone(f.data[f.key]);assert.ok(after.sourceBindingSequence);delete after.sourceBindingSequence;
+ assert.deepEqual(after,before,'actual read hook retains the completed ROOT checkpoint and missing baseline/prompt');
+}
+console.log('Source-only ROOT observation: double native server/raw identity, exact CP/receipt/journal CAS, immutable foreign-suffix classification and no reply/Goal promotion; aliases, expiry, conflicting sources/UIDs and races refused.');
