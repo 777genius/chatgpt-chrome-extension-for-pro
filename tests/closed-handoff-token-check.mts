@@ -351,9 +351,9 @@ for(const scenario of ['document','wire','observed-conflict','root']) {
  const f=await fixture(),foreign='https://chatgpt.com/c/abcdef01-2345-6789-abcd-ef0123456789',uid='foreign-wire-user-001';
  if(scenario==='observed-conflict')await f.append('tab.updated',{sourceUrl:other},{id:95,url:other});
  f.onWrite(values=>{if(Object.values(values).some(row=>row?.kind==='request.started'&&row.requestId==='failed-request'))throw Error('Synthetic request journal failure');});
- await assert.rejects(()=>f.context().journalRequest('request.started',{tabId:95,requestId:'failed-request',timeStamp:90000,documentUrl:scenario==='root'?'https://chatgpt.com/':foreign},scenario==='wire'?{url:other,userId:uid}:null));
+ await assert.rejects(()=>f.context().journalRequest('request.started',{tabId:95,requestId:'failed-request',timeStamp:90000,documentUrl:scenario==='root'?'https://chatgpt.com/':foreign},scenario==='wire'?{url:wireB,userId:uid}:null));
  f.onWrite(null);await f.append('watcher.carrier');const context=f.rows().find(row=>row.kind==='watcher.carrier')!.previousWriteContexts[0];
  assert.equal(context.unknown,scenario==='observed-conflict'||scenario==='root',scenario);
  if(scenario==='document')assert.deepEqual(context.routes,[foreign]);
- if(scenario==='wire')assert.deepEqual(context.routes,[foreign,other]);
+ if(scenario==='wire')assert.deepEqual(context.routes,[foreign,wireB]);
 }
