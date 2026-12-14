@@ -3,6 +3,11 @@
 const titleJobs = new Map();
 const pendingTitles = new Map();
 const titleRequests = new Map();
+// Unchanged passive observations have no durable consequence. Keep only
+// their short cooldown in worker memory; restart may observe once again,
+// but cannot reopen the durable preparation budget or authorize a save.
+const titlePassiveCooldowns = new Map();
+chrome.tabs.onRemoved?.addListener(tabId=>titlePassiveCooldowns.delete(tabId));
 const TITLE_REQUEST_FILTER = {urls:['https://chatgpt.com/backend-api/*']};
 chrome.webRequest.onBeforeRequest.addListener(details=>{
   const pending=pendingTitles.get(details.tabId);
@@ -70,7 +75,10 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
   const job=(async()=>{
     const key=handoffKey(tabId);
     let record=(await chrome.storage.local.get(key))[key];
-    if (!record || record.id!==id || record.stage!=='sent' || !record.naming || record.titleStatus==='confirmed') return {ok:true,skipped:true};
+    if (!record || record.id!==id || record.stage!=='sent' || !record.naming || record.titleStatus==='confirmed') {
+      titlePassiveCooldowns.delete(tabId);
+      return {ok:true,skipped:true};
+    }
     if (record.titleStatus==='saving') return {ok:false,reason:'Предыдущая попытка переименования не подтверждена; повторная запись отключена'};
     let url=ChatGPTHandoffTitle.chatUrl(record.targetUrl);
     // Goal continuations and native rename dialogs share the same page. The
@@ -191,6 +199,12 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
     let deadline=0;
     let previousAttempts=record.titlePrepareAttempts||0;
     const passiveReadiness=record.titleStatus==='waiting'&&previousAttempts>=3;
+    const passiveKey=JSON.stringify([record.id,record.targetUrl,record.titlePrepareAttempts,
+      record.titleRetryAfter,record.titleReadinessRecoveries,record.titleNativeReadinessUnavailable]);
+    const passiveCooldown=titlePassiveCooldowns.get(tabId);
+    if(passiveReadiness&&passiveCooldown?.key===passiveKey&&Date.now()<passiveCooldown.until)
+      return {ok:true,waiting:true,retryable:true};
+    titlePassiveCooldowns.delete(tabId);
     const notReady=reason=>Object.assign(new Error(reason),{titleRetryable:true});
     const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
     async function update(titleStatus,extra={},additionalRecords={},journal=true,seal=null) {
@@ -222,8 +236,12 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
         if(!snapshot.ok||!snapshot.ready||snapshot.streaming||snapshot.modalOpen!==false||
             !wasUnavailable||(record.titleReadinessRecoveries||0)>=1) {
           const newEvidence=record.titleRetryable!==true||unavailable&&record.titleNativeReadinessUnavailable!==true;
-          await update('waiting',{titleRetryable:true,titleRetryAfter:Date.now()+300000,
-            ...(unavailable?{titleNativeReadinessUnavailable:true}:{})},{},newEvidence);
+          if(newEvidence)await update('waiting',{titleRetryable:true,titleRetryAfter:Date.now()+300000,
+            ...(unavailable?{titleNativeReadinessUnavailable:true}:{})});
+          else {
+            // No transition, no shared writer and no durable record rewrite.
+            titlePassiveCooldowns.set(tabId,{key:passiveKey,until:Date.now()+300000});
+          }
           return {ok:true,waiting:true,retryable:true};
         }
         // A still-ready header with a missing Rename item is not a new

@@ -775,8 +775,17 @@ for(const change of ['owner-title','foreign-modal','new-handoff','route'] as con
 {
  const h=harness('late-menu');for(let i=0;i<3;i++){await h.rename();h.advance(10000);}
  const opened=h.opened;assert.equal(opened,3);
- for(let i=0;i<4;i++){h.advance(300000);const probes=h.inspections;await h.rename();assert.equal(h.inspections,probes+1);assert.equal(h.opened,opened);}
+ const unchanged=structuredClone(h.record),writes=h.storageWrites.length,journal=h.events.length;
+ for(let i=0;i<4;i++){
+  h.advance(300000);const probes=h.inspections;await h.rename();
+  assert.equal(h.inspections,probes+1);assert.equal(h.opened,opened);
+  assert.deepEqual(h.record,unchanged,'unchanged passive observation does not rewrite handoff');
+  assert.equal(h.storageWrites.length,writes);assert.equal(h.events.length,journal);assert.equal(h.handoffWrites.size,0);
+  await h.rename();assert.equal(h.inspections,probes+1,'in-memory cooldown suppresses duplicate wake');
+ }
  h.setNativeReady(false);h.advance(300000);await h.rename();assert.equal(h.opened,opened);
+ assert.equal(h.record.titleNativeReadinessUnavailable,true,'new evidence is still durable');
+ assert.equal(h.storageWrites.length,writes+1);assert.equal(h.events.length,journal+1);
  h.allowReady();h.allowMenu();h.advance(300000);await h.rename();
  assert.equal(h.saved,1,'a proven native not-ready to ready transition permits one bounded recovery window');
 }
