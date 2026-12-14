@@ -4,7 +4,7 @@ import {createContext,runInContext} from 'node:vm';
 
 const IO_ERROR='IO error: /x/040152.ldb: Unable to create writable file (ChromeMethodBFE: 9::NewWritableFile::8)';
 const load=(chrome:unknown,extra:Record<string,unknown>={})=>{
-  const context=createContext({chrome,...extra,console:{warn(){},info(){},error(){}},structuredClone,Object,Date,JSON,Promise,Symbol,Proxy,Reflect});
+  const context=createContext({chrome,...extra,console:extra.console||{warn(){},info(){},error(){}},structuredClone,Object,Date,JSON,Promise,Symbol,Proxy,Reflect});
   runInContext(readFileSync('extension/resilient-storage.js','utf8'),context);
   return context as any;
 };
@@ -39,6 +39,59 @@ function fakeOverlay() {
 }
 const sharedLock=()=>{let tail:Promise<unknown>=Promise.resolve();return (fn:()=>Promise<unknown>)=>{const run=tail.then(fn);tail=run.catch(()=>{});return run;};};
 const make=(primary:any,overlay:any,lock?:any)=>lib.create({primary,overlay,probeIntervalMs:0,...(lock?{lock}:{})});
+
+{
+ const area=fakePrimary();area.broken=true;const warnings:any[][]=[],infos:any[][]=[];
+ // Startup only reads the existing overlay cursor before the failed primary
+ // probe. Exercise the installed callback, rather than duplicating its wording.
+ const indexedDB={open(){const request:any={};queueMicrotask(()=>{request.result={transaction(){
+  const tx:any={objectStore(){return {openKeyCursor(){const cursor:any={};queueMicrotask(()=>{
+   cursor.onsuccess({target:{result:{key:'saved-goal'}}});queueMicrotask(()=>tx.oncomplete());
+  });return cursor;}};}};return tx;}};request.onsuccess();});return request;}};
+ const chrome:any={storage:{local:area}};
+ const installed=load(chrome,{indexedDB,console:{warn:(...args:any[])=>warnings.push(args),info:(...args:any[])=>infos.push(args),error(){}},
+  navigator:{locks:{request:(_name:string,fn:()=>unknown)=>fn()}}}).ChatGPTStorage;
+ await installed.recover();
+ assert.match(infos[0][0],/overlay holds pending records/);
+ assert.doesNotMatch(infos[0][0],/rejects writes|write failed/);
+ assert.ok(warnings.every(args=>!args[0].includes('holds pending records')),'pending records alone are informational');
+ assert.ok(warnings.some(args=>/recovery failed at primary-probe/.test(args[0])&&/IO error/.test(args[1])));
+}
+
+// Existing overlay records describe pending recovery, not a newly failed
+// primary write. Failed recovery retains its actual phase/error for diagnostics.
+{
+ const primary=fakePrimary(),overlay=fakeOverlay(),states:any[]=[];
+ overlay.rows.set('goal',{value:{phase:'waiting'},rev:'saved'});
+ const store=lib.create({primary,overlay,onStateChange:(state:any)=>states.push(state)});
+ assert.deepEqual(await store.get('goal'),{goal:{phase:'waiting'}});
+ assert.equal(states[0].reason,'IndexedDB overlay holds records not yet copied back');
+ assert.equal(states[0].recoveryError,'');assert.equal(states[0].recoveryStage,'');
+ assert.equal(store.status().degraded,false);assert.equal(overlay.rows.size,0);
+}
+{
+ const primary=fakePrimary(),overlay=fakeOverlay(),states:any[]=[];
+ overlay.rows.set('goal',{value:{phase:'waiting'},rev:'saved'});primary.broken=true;
+ const store=lib.create({primary,overlay,onStateChange:(state:any)=>states.push(state)});
+ assert.deepEqual(await store.get('goal'),{goal:{phase:'waiting'}});
+ assert.equal(store.status().recoveryStage,'primary-probe');assert.match(store.status().recoveryError,/IO error/);
+ assert.equal(states.at(-1).recoveryError,store.status().recoveryError,'actual recovery failure is emitted');
+ primary.broken=false;assert.equal(await store.recover(),true);
+ assert.equal(store.status().recoveryError,'');assert.equal(store.status().recoveryStage,'');
+}
+{
+ const primary=fakePrimary(),overlay=fakeOverlay();
+ for(let i=0;i<101;i++)overlay.rows.set('saved-'+i,{value:i,rev:'saved-'+i});
+ overlay.rows.set('deleted',{deleted:true,rev:'deleted'});
+ const saved=structuredClone(overlay.rows),realSet=primary.set;let writes=0;
+ primary.set=async(items:any)=>{if(++writes===3)throw new Error('IO error: copy-back '+ 'x'.repeat(1000));return realSet(items);};
+ const store=make(primary,overlay);assert.deepEqual(await store.get('saved-100'),{'saved-100':100});
+ assert.equal(store.status().degraded,true);assert.equal(store.status().recoveryStage,'copy-back');
+ assert.match(store.status().recoveryError,/IO error: copy-back/);assert.ok(store.status().recoveryError.length<=500);
+ assert.deepEqual(overlay.rows,saved,'partial copy-back retains the complete overlay including tombstones/revisions');
+ primary.set=realSet;assert.equal(await store.recover(),true);assert.equal(overlay.rows.size,0);
+ assert.equal(store.status().recoveryError,'');assert.equal(store.status().recoveryStage,'');
+}
 
 // A startup read cannot present an unknown overlay as an empty Goal store.
 // Otherwise Start can prepare a replacement before its journal write makes

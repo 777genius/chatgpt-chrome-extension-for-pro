@@ -6,7 +6,7 @@
 <img width="241" height="438" alt="image" src="https://github.com/user-attachments/assets/3c2c5c2a-9373-4ccf-973d-d5c9daa5b9b0" />
 <img width="351" height="429" alt="image" src="https://github.com/user-attachments/assets/2cbb5d54-ed51-4dbd-8a07-73521bf05262" />
 
-Version **1.8.214** · Chrome / Chromium **116+** · No build required
+Version **1.8.215** · Chrome / Chromium **116+** · No build required
 
 ## Features
 
@@ -39,6 +39,8 @@ A fully completed, verified Goal answer can include `TASK_WAIT 5` anywhere in it
 A missed tab-close event cannot leave an unused handoff token blocking unrelated Goal timers indefinitely. Startup and the existing five-minute check can revoke that exact token only after confirming its owner is closed and its saved state is unchanged and unused. Consumed or ambiguous sends remain fenced. This preserves the handoff context, Goals, clarifications and other operations; it neither retries the old transfer nor declares its historical outcome.
 
 If an extension reload clears the temporary request cache before a wait was saved, a completed checkpoint and an exact saved-chat manual Goal binding or the durably confirmed last automatic send can recover that observation. Automatic recovery checks the original authorized payload, request, confirmation and native user identity; a local conversation alias additionally requires independent captured wire or typed source evidence. The native message, request, timestamp and complete journal suffix must still agree. Conflicting cache entries, automatic request anchors and unproven initial-chat bindings remain refused; the original Goal settings and deadline are retained.
+
+If Chrome’s primary local store rejects writes, the extension keeps durable records in its IndexedDB backup and merges them into every read. Pending backup records alone are informational; diagnostics preserve the actual recovery error and whether it occurred during the primary probe or copy-back. Failed or partial recovery retains the backup, including Goals, clarifications and journal entries. Nothing is cleared merely to remove a warning.
 
 **Automatic retries and handoffs are enabled.** The extension can send continuation commands and create chats. Logs and recovery copies are stored locally and may contain messages and drafts.
 
