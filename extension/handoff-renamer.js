@@ -43,6 +43,24 @@ chrome.webRequest.onErrorOccurred.addListener(details=>{
   if (pending) pending.failure=details.error||'request-failed';
 },TITLE_REQUEST_FILTER);
 
+// Title state belongs to the same handoff record as navigation/acceptance.
+// Hold its existing per-tab writer only for a bounded storage/journal commit,
+// never while waiting for the native menu or HTTP acknowledgement.
+function commitHandoffTitle(tabId,expected,next,event,additionalRecords={},expectedRecords={}) {
+  const key=handoffKey(tabId),previous=handoffWrites.get(tabId)||Promise.resolve();
+  const conflict=()=>Object.assign(Error('Передача изменилась'),{code:'HANDOFF_TITLE_CHANGED'});
+  const work=previous.catch(()=>{}).then(async()=>{
+    const keys=[key,...Object.keys(expectedRecords)],matches=values=>JSON.stringify(values[key])===JSON.stringify(expected)&&
+      Object.keys(expectedRecords).every(name=>JSON.stringify(values[name])===JSON.stringify(expectedRecords[name]));
+    if(expected?.stage!=='sent'||next.id!==expected.id||next.stage!=='sent'||!matches(await chrome.storage.local.get(keys)))throw conflict();
+    await appendJournal(event,{id:tabId});
+    if(!matches(await chrome.storage.local.get(keys)))throw conflict();
+    await chrome.storage.local.set({...additionalRecords,[key]:next});
+    return next;
+  });
+  handoffWrites.set(tabId,work);
+  return work.finally(()=>{if(handoffWrites.get(tabId)===work)handoffWrites.delete(tabId);});
+}
 function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperationId=null,recoverNativeTitle=null}={}) {
   if (titleJobs.has(tabId)) return titleJobs.get(tabId);
   const job=(async()=>{
@@ -85,9 +103,8 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
       if(JSON.stringify(fresh)!==JSON.stringify(record))return {ok:true,waiting:true,retryable:true};
       const next={...record,titleStatus:'waiting',titleReason:'',titlePreparationVersion:1,titlePrepareAttempts:0,
         titleRetryAfter:0,titleNativeBaselineRecoveryUsed:true,titleExpectedNativeBaseline:recoverNativeTitle};
-      await appendJournal({kind:'handoff.title_native_baseline_recovered',operationId:id,sourceUrl:record.sourceUrl,
-        targetUrl:record.targetUrl,expectedNativeTitle:recoverNativeTitle},{id:tabId});
-      await chrome.storage.local.set({[key]:next});record=next;
+      record=await commitHandoffTitle(tabId,record,next,{kind:'handoff.title_native_baseline_recovered',operationId:id,sourceUrl:record.sourceUrl,
+        targetUrl:record.targetUrl,expectedNativeTitle:recoverNativeTitle});
     }
     // This native refusal happens before save.click(). Allow a bounded fresh
     // preparation after React replaced the form or the generated title changed.
@@ -109,17 +126,15 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
       preSaveRefusal=true;
     }
     if(record.titleStatus==='failed'&&(record.titleReason==='title-form-changed'||preSaveRefusal)&&
-        (record.titleRefusalRetries||0)<2) {
+        !record.titleInlineSaveIntent&&(record.titleRefusalRetries||0)<2) {
       const next={...record,titleStatus:'waiting',titlePreparationVersion:1,
         titlePrepareAttempts:0,titleRetryAfter:0,titleRefusalRetries:(record.titleRefusalRetries||0)+1};
       delete next.previousTitle;
       delete next.titleSaveStartedAt;
       // Keep the original title baseline: a later owner rename must refuse
       // preparation rather than becoming a new authorized baseline.
-      await appendJournal({kind:'handoff.title_no_click_recovered',operationId:id,sourceUrl:record.sourceUrl,
-        targetUrl:record.targetUrl}, {id:tabId});
-      await chrome.storage.local.set({[key]:next});
-      record=next;
+      record=await commitHandoffTitle(tabId,record,next,{kind:'handoff.title_no_click_recovered',operationId:id,sourceUrl:record.sourceUrl,
+        targetUrl:record.targetUrl});
     }
     const noSaveIntent=!Object.hasOwn(record,'previousTitle')&&!Object.hasOwn(record,'titleSaveStartedAt');
     const recoverFailed=record.titleStatus==='failed'&&recoverTemporaryTarget&&targetAlias&&noSaveIntent&&
@@ -140,12 +155,13 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
           (!goalOperationId||freshGoal)) {
         const next={...record,titlePrepareAttempts:0,titleRetryAfter:0,titleRetryable:true,
           ...(freshGoal?{titleRecoveryGoalOperationId:goalOperationId}:{titleRecoveryCompletionKey:completionKey})};
-        await appendJournal({kind:'handoff.title_preparation_recovered',operationId:id,
-          sourceUrl:record.sourceUrl,targetUrl:url,titleGoalOperationId:goalOperationId},{id:tabId});
-        const current=await chrome.storage.local.get([key,goalKey]);
-        if(JSON.stringify(current[key])!==JSON.stringify(record)||JSON.stringify(current[goalKey])!==JSON.stringify(goal))
-          return {ok:false,reason:'Передача или цель изменилась'};
-        await chrome.storage.local.set({[key]:next});record=next;
+        try {
+          record=await commitHandoffTitle(tabId,record,next,{kind:'handoff.title_preparation_recovered',operationId:id,
+            sourceUrl:record.sourceUrl,targetUrl:url,titleGoalOperationId:goalOperationId},{},{[goalKey]:goal});
+        } catch(error) {
+          if(error.code==='HANDOFF_TITLE_CHANGED')return {ok:false,reason:'Передача или цель изменилась'};
+          throw error;
+        }
       }
       if(record.titlePrepareAttempts>=3||Date.now()<record.titleRetryAfter)return {ok:true,waiting:true,retryable:record.titlePrepareAttempts<3};
     }
@@ -157,16 +173,15 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
     const notReady=reason=>Object.assign(new Error(reason),{titleRetryable:true});
     const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
     async function update(titleStatus,extra={},additionalRecords={}) {
-      const current=(await chrome.storage.local.get(key))[key];
-      if (current?.id!==id) throw new Error('Передача изменилась');
-      if (current.targetUrl!==record.targetUrl) throw new Error('Адрес передачи изменился');
-      record={...current,titleStatus,...extra};
-      await appendJournal({kind:`handoff.title_${titleStatus}`,operationId:id,sourceUrl:record.sourceUrl,targetUrl:url||record.targetUrl,title:pending.title,...extra},{id:tabId});
-      await chrome.storage.local.set({...additionalRecords,[key]:record});
+      const next={...record,titleStatus,...extra};
+      record=await commitHandoffTitle(tabId,record,next,{kind:`handoff.title_${titleStatus}`,operationId:id,
+        sourceUrl:record.sourceUrl,targetUrl:url||next.targetUrl,title:pending.title,...extra},additionalRecords);
     }
     async function probe(action,extra={}) {
       const tab=await chrome.tabs.get(tabId);
       if (ChatGPTHandoffTitle.chatUrl(tab.url)!==url) throw new Error('Открыт другой чат; переименование отменено');
+      if(JSON.stringify((await chrome.storage.local.get(key))[key])!==JSON.stringify(record))
+        throw Object.assign(Error('Передача изменилась'),{code:'HANDOFF_TITLE_CHANGED'});
       const result=await chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:controlChatTitle,
         args:[{action,url,operationId:id,title:pending.title,expiresAt:deadline,
           expectedNativeTitle:record.titleExpectedNativeBaseline,saveIntent:record.titleStatus==='saving',...extra}]});
@@ -229,7 +244,7 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
         if(!result.ok)throw result.retryable?notReady(result.reason):new Error(result.reason);
         if(result.saveIntentRequired) {
           if(goalOperationId)deadline=Date.now()+60000;
-          await update('saving',{previousTitle,titleSaveStartedAt:Date.now()});
+          await update('saving',{previousTitle,titleSaveStartedAt:Date.now(),titleInlineSaveIntent:true});
           pendingTitles.set(tabId,pending);
           result=await probe(action,{previousTitle});
           if(!result.ok)throw new Error(result.reason||'Подготовка названия не подтверждена');
@@ -263,14 +278,14 @@ function renameSavedHandoff(tabId,id,{recoverTemporaryTarget=false,goalOperation
         }
         if(pending.ack&&state.title===pending.title) {
           const lineage=ChatGPTHandoffTitle.confirm(record.naming,url);
-          await chrome.storage.local.set({[`chatgpt-handoff-title:${url}`]:lineage});
-          await update('confirmed');
+          await update('confirmed',{},{[`chatgpt-handoff-title:${url}`]:lineage});
           return {ok:true,title:pending.title};
         }
         await wait(1000);
       }
       throw new Error('Сервер не подтвердил новое название');
     } catch(error) {
+      if(error.code==='HANDOFF_TITLE_CHANGED')return {ok:false,reason:String(error.message||error)};
       if(error.titleRetryable&&record.titlePreparationVersion===1&&!Object.hasOwn(record,'previousTitle')&&!Object.hasOwn(record,'titleSaveStartedAt')) {
         if(goalOperationId) {
           await update('waiting',{titleReason:String(error.message||error),titleRetryable:true,
