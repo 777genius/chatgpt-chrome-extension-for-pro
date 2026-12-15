@@ -49,6 +49,8 @@ for(const payload of ['not JSON','[]','null']){const init={method:'POST',body:pa
  const xhr=new context.XMLHttpRequest();xhr.open('POST','/backend-api/f/conversation');xhr.send(JSON.stringify(body));
  assert.deepEqual(JSON.parse(xhrCalls.at(-1).body),expected);assert.equal(xhrCalls.at(-1).owner,xhr);
  xhr.open('POST','https://other.example/backend-api/f/conversation');const raw=JSON.stringify(body);xhr.send(raw);assert.equal(xhrCalls.at(-1).body,raw);
+ const mutable=new URL('https://other.example/backend-api/f/conversation');xhr.open('POST',mutable);mutable.hostname='chatgpt.com';xhr.send(raw);
+ assert.equal(xhrCalls.at(-1).body,raw,'the opened endpoint, not a later mutated URL, determines the override');
 }
 const installed=context.fetch,send=context.XMLHttpRequest.prototype.send;runInContext(source,context);
 assert.equal(context.fetch,installed);assert.equal(context.XMLHttpRequest.prototype.send,send,'reinjection is idempotent');

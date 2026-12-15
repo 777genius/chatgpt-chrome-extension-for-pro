@@ -49,11 +49,10 @@
     xhr.open=function(method,url) {
       requests.delete(this);
       const result=Reflect.apply(nativeOpen,this,arguments);
-      requests.set(this,{method,url});return result;
+      requests.set(this,target(url,method));return result;
     };
     wrappedSend=function(body) {
-      const request=requests.get(this);
-      return Reflect.apply(nativeSend,this,[request&&target(request.url,request.method)?rewrite(body):body]);
+      return Reflect.apply(nativeSend,this,[requests.get(this)?rewrite(body):body]);
     };
     xhr.send=wrappedSend;
   }
