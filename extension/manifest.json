@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ChatGPT Goals, Notifications & Retries",
-  "version": "1.8.218",
+  "version": "1.8.219",
   "description": "ChatGPT completion alerts, guarded error retries, Goal continuations, and context handoffs when a chat reaches its limit.",
   "permissions": [
     "alarms",
@@ -29,6 +29,12 @@
   },
   "minimum_chrome_version": "116",
   "content_scripts": [
+    {
+      "matches": ["https://chatgpt.com/*"],
+      "js": ["model-request-override.js"],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
     {
       "matches": [
         "https://chatgpt.com/*"

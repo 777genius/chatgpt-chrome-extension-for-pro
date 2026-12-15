@@ -11,7 +11,7 @@ const runtimeFiles=[
   'chat-title-probe.js','completion-checkpoint.js','completion-probe.js','completion-state.js',
   'content-script.js','deferred-task-status.js','goal-inline.js','goal-lineage.js','goal-request-proof.js','goal-recovery-journal.js','reply-probe.js','goal-policy.js','goal-store.js',
   'handoff-history.js','handoff-acceptance-proof.js','handoff-renamer.js','handoff-title.js','journal-reader.js','journal-store.js','journal.html','journal.js',
-  'legacy-handoff-status.js','manifest.json','memory-maintenance.js','offscreen.html','offscreen.js',
+  'legacy-handoff-status.js','manifest.json','memory-maintenance.js','model-request-override.js','offscreen.html','offscreen.js',
   'page-probe.js','popup.html','popup.js','request-receipts.js','resilient-storage.js','service-worker.js',
   'status-animation.js','status-indicator.js','status-store.js','watcher-bootstrap.js',
   'icons/icon16.png','icons/icon48.png','icons/icon128.png',

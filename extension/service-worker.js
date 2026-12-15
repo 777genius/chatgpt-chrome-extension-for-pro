@@ -523,6 +523,8 @@ async function installErrorWatchers() {
   const tabs = await chrome.tabs.query({ url: 'https://chatgpt.com/*' });
   await Promise.allSettled(tabs.map(async (tab) => {
     journalInBackground({kind:'tab.snapshot',discarded:tab.discarded,frozen:tab.frozen,status:tab.status},tab);
+    try {await chrome.scripting.executeScript({target:{tabId:tab.id},world:'MAIN',files:['model-request-override.js']});}
+    catch(error) {journalInBackground({kind:'model.override.unavailable',reason:String(error.message||error)},tab);}
     try {
       // This pass runs once per full extension load. A same-version reload
       // must replace invalidated listeners, even if its isolated global remains.

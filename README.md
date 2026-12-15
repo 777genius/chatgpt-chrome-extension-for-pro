@@ -6,7 +6,7 @@
 <img width="241" height="438" alt="image" src="https://github.com/user-attachments/assets/3c2c5c2a-9373-4ccf-973d-d5c9daa5b9b0" />
 <img width="351" height="429" alt="image" src="https://github.com/user-attachments/assets/2cbb5d54-ed51-4dbd-8a07-73521bf05262" />
 
-Version **1.8.218** · Chrome / Chromium **116+** · No build required
+Version **1.8.219** · Chrome / Chromium **116+** · No build required
 
 ## Features
 
@@ -71,6 +71,8 @@ If reading Goal takes too long, the switch stays available to check again. That 
 **Message queue / Steer is not implemented.** It remains a separate proposal in the [development brief](docs/queue-and-goal.md). See the [Goal protocol and validation gates](docs/goal-protocol.md).
 
 ## Install
+
+The owner-requested model preference rewrites JSON POSTs to `/backend-api/f/conversation` and `/backend-api/f/conversation/prepare` only when `model` is `gpt-6-2`: it sends `gpt-6-2-thinking`, sets top-level `thinking_effort` to `max`, and removes `model_selection`. Other models and request fields are retained. This changes the outgoing request, not the model picker label.
 
 1. Clone or download this repository.
 2. Open `chrome://extensions` and enable **Developer mode**.
