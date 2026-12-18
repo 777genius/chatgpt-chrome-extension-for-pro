@@ -16,7 +16,10 @@ const chrome={
   },
   tabs:{create:()=>{}}
 };
-const ctx=createContext({document,chrome,URL,Blob,setTimeout,console});
+let now=1800000000000,waitTick:(()=>void)|null=null;
+class ClockDate extends Date {static override now(){return now;}}
+const ctx=createContext({document,chrome,URL,Blob,setTimeout,console,Date:ClockDate,
+ setInterval:(callback:()=>void)=>{waitTick=callback;return 1;},clearInterval:()=>{waitTick=null;}});
 runInContext(readFileSync('extension/goal-policy.js','utf8'),ctx);
 runInContext(source,ctx);
 const objective=document.getElementById('goal-text') as HTMLTextAreaElement|null;
@@ -38,3 +41,13 @@ assert.equal(followups.textContent,'');
 runInContext('showGoal(null)',ctx);
 assert.equal(followups.hidden,true,'clear old chat view');
 console.log('Popup and inline Goal supplement rendering: immutable objective, multiline context, reset passed.');
+
+ctx.waiting={goal:'Original goal',phase:'waiting',rules:'',continuations:0,maxContinuations:10,
+ maxMinutes:1440,deadlineAt:now+86400000,taskWait:{dueAt:now+299000,minutes:5}};
+runInContext('showGoal(waiting)',ctx);
+const status=document.getElementById('goal-status')!;
+assert.match(status.textContent!,/^Waiting · 04:59 left/);
+now+=1000;(waitTick as unknown as ()=>void)();assert.match(status.textContent!,/^Waiting · 04:58 left/);
+now+=300000;(waitTick as unknown as ()=>void)();assert.match(status.textContent!,/^Ready to continue/);assert.doesNotMatch(status.textContent!,/-\d/);
+runInContext('showGoal({...waiting,pauseRequested:true})',ctx);assert.match(status.textContent!,/^Pausing/);
+runInContext('showGoal({...waiting,stopRequested:true})',ctx);assert.match(status.textContent!,/^Stopping/);

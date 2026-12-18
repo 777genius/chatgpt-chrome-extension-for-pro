@@ -28,7 +28,7 @@ const last={id:'fallback-turn-2',isMostRecentTurn:true,isReadOnly:false,errorMes
  turn:{status:'complete',items:[{type:'user-message',messageId:'user-id'},
  {type:'assistant-message',messageId:'assistant-id',phase:'final_answer',completed:true}]}};
 const node=(key:string)=>({getAttribute:(name:string)=>name==='data-chatgpt-search-unit-key'?key:null});
-const element={closest:()=>null,getAttribute:(name:string)=>name==='data-content-search-turn-key'?'fallback-turn-2':null,
+const element={isConnected:true,getClientRects:()=>[{width:10,height:10}],closest:()=>null,getAttribute:(name:string)=>name==='data-content-search-turn-key'?'fallback-turn-2':null,
  querySelectorAll:(selector:string)=>selector.startsWith('aside')||selector.includes('data-automation-card')?[]:[node(selector.includes(':user')?'fallback-turn-2:0:user':'fallback-turn-2:2:assistant')],
  __reactFiber$fixture:{memoizedProps:{entries:[{...last,id:'fallback-turn-1'},last]},return:null}};
 const root={querySelectorAll:(selector:string)=>selector.startsWith('[data-content-search-turn-key]')?[element]:[]};
@@ -72,7 +72,7 @@ console.log('stuck-loader native latest-turn binding: passed');
  const nativeAssistant={type:'assistant-message',messageId:'latest-assistant-id',phase:'final_answer',completed:true,content:'GOAL_COMPLETE',
   contentReferences:[] as {model_dil_v2?:{fallbackMarkdown?:string}}[]};
  const latest={id:'latest-turn',isMostRecentTurn:true,isReadOnly:false,errorMessage:null,
-  timestampTurns:[{role:'user',sentAtMs:100000},{role:'assistant',sentAtMs:100001},{role:'user',sentAtMs:100002}],
+  timestampTurns:[{role:'user',sentAtMs:100002},{role:'assistant',sentAtMs:100003}],
   turn:{status:'complete',items:[nativeUser,nativeAssistant]}};
  const element=document.querySelector('[data-content-search-turn-key]')!;
  (element as unknown as Record<string,unknown>).__reactFiber$fixture={memoizedProps:{entries:[{...latest,id:'older-turn'},latest]},return:null};
@@ -338,7 +338,7 @@ console.log('stuck-loader new-user attempt binding: passed');
   assert.deepEqual(r.recoveryTimeline.map((u:any)=>u.promptKey),['/c/exact|history-0:1:user','/c/exact|current:0:user']);
   assert.equal(r.promptKey,'/c/exact|current:0:user');assert.equal(r.userId,'current-user');
   current.before(historyRow);const oldUnit=historyRow.firstElementChild!;oldUnit.remove();
-  assert.equal(probe().recoveryTimeline.length,2,'historical mounted row without mounted user is virtualized metadata');
+  assert.equal(probe().recoveryTimeline,null,'a mounted historical row with a missing user cannot borrow virtualized identity');
   historyRow.append(oldUnit);oldUnit.setAttribute('data-chatgpt-search-unit-key','history-0:9:user');
   assert.equal(probe().recoveryTimeline,null,'rendered conflicting unit cannot use native fallback');
   oldUnit.setAttribute('data-chatgpt-search-unit-key','history-0:1:user');oldUnit.setAttribute('data-chatgpt-search-message-ids','wrong-user');

@@ -150,6 +150,7 @@ function probeCheck(){
  const entry={id:'fallback-delivery',isMostRecentTurn:true,isReadOnly:false,showRequestUserInputStatus:true,showPendingLoadingMessage:false,
   turn:{status:'in_progress'},errorMessage:delivery.textContent};
  delivery.__reactFiber$test={memoizedProps:{entry},return:null};const deliveryContainer=document.createElement('div');deliveryContainer.setAttribute('data-content-search-turn-key','fallback-delivery');deliveryContainer.append(delivery);document.append(deliveryContainer);
+ for(const node of [delivery,deliveryContainer as any])node.getClientRects=()=>[{width:240,height:32}];
  assert.equal(runInContext('inspectChatError(1).action',ctx),'retry','native input delivery error works without a retry button');
  entry.isMostRecentTurn=false;assert.equal(runInContext('inspectChatError(1).action',ctx),'unknown');entry.isMostRecentTurn=true;
  entry.isReadOnly=true;assert.equal(runInContext('inspectChatError(1).action',ctx),'unknown');entry.isReadOnly=false;
@@ -173,7 +174,8 @@ function probeCheck(){
 function buttonlessLengthProbeCheck() {
  const terminal='Вы достигли максимальной длины этого обсуждения, но можете продолжить обсуждение, начав новый чат.';
  const {document}=parseHTML('<main data-app-shell-active-page="true"><article data-content-search-turn-key="latest-terminal"><aside role="alert" class="text-danger"></aside></article></main>');
- const alert=document.querySelector('aside')! as any;alert.textContent=terminal;
+ Object.assign(document.querySelector('article')!,{getClientRects:()=>[{width:240,height:32}]});
+ const alert=document.querySelector('aside')! as any;alert.textContent=terminal;alert.getClientRects=()=>[{width:240,height:32}];
  const timestamp=120000;
  const entry:any={id:'latest-terminal',isMostRecentTurn:true,isReadOnly:false,showRequestUserInputStatus:true,showPendingLoadingMessage:false,
   errorMessage:terminal,timestampTurns:[{role:'user',sentAtMs:timestamp}],turn:{status:'in_progress',items:[
@@ -201,10 +203,13 @@ function buttonlessLengthProbeCheck() {
   alert.textContent=entry.errorMessage=message;assert.equal(inspect().action,'retry','other bound buttonless messages retain ordinary retry classification');
  }
  alert.textContent=entry.errorMessage=terminal;
+ // Exercise input-delivery-only proof separately from the independent
+ // visible user-bound native red surface tested above.
+ const nativeItems=entry.turn.items;entry.turn.items=[];
  for(const field of ['isMostRecentTurn','isReadOnly','showRequestUserInputStatus','showPendingLoadingMessage']) {
   const original=entry[field];entry[field]=!original;assert.equal(inspect().action,'unknown',field+' must retain exact native error-state proof');entry[field]=original;
  }
- entry.errorMessage='A different native error';assert.equal(inspect().action,'unknown','visible wording alone never authorizes transfer');entry.errorMessage=terminal;
+ entry.errorMessage='A different native error';assert.equal(inspect().action,'unknown','visible wording alone never authorizes transfer');entry.errorMessage=terminal;entry.turn.items=nativeItems;
  document.querySelector('article')!.setAttribute('data-content-search-turn-key','another-turn');
  assert.equal(inspect().action,'unknown','a stale or quoted error in another turn cannot authorize transfer');
  console.log('PASS: exact bound buttonless length limit, explicit native-action precedence, unchanged ordinary retry, and full-history request timestamp');

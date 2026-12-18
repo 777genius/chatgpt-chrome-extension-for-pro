@@ -17,7 +17,7 @@ const tab={id:7,url:tabUrl,active:false,windowId:1};
 const native=()=>({ok:true,url,firstTurn:true,firstUserSentAtMs:clock,lastUserSentAtMs:clock+nativeSentAtOffset,promptKey:'/c/reload/|conversation-turn-1',userId:'user-id',assistantKey:finished?'conversation-turn-2':'',assistantId:finished?'assistant-id':'',isLatest:true,isReadOnly:false,hasError:false,generating:!finished,turnStatus:finished?'complete':'in_progress',assistantCompleted:finished,assistantPhase:'final_answer'});
 function bootWorker(){
  const event=(name:string)=>({addListener:(fn:Function)=>{if(name==='message')messageHandler=fn;if(name==='before')beforeRequest=fn;}});
- const chrome={runtime:{id:'test',getManifest:()=>({version:'1.5.1'}),getURL:(p:string)=>'chrome-extension://test/'+p,getContexts:async()=>[{}],sendMessage:async()=>{},onMessage:event('message'),onInstalled:event('install'),onStartup:event('startup')},
+ const chrome={runtime:{id:'test',getManifest:()=>({version:'1.5.1'}),getURL:(p:string)=>'chrome-extension://test/'+p,getContexts:async()=>[{}],sendMessage:async()=>({ok:true}),onMessage:event('message'),onInstalled:event('install'),onStartup:event('startup')},
  storage:{local:{get:async(keys:string|string[]|null)=>structuredClone(Object.fromEntries((keys===null?Object.keys(storage):Array.isArray(keys)?keys:[keys]).map(k=>[k,storage[k]]))),set:async(value:Record<string,unknown>)=>Object.assign(storage,structuredClone(value))}},
  webRequest:{onBeforeRequest:event('before'),onCompleted:event('completed'),onErrorOccurred:event('failed')},
  tabs:{get:async()=>{if(restoreRace){restoreRace=false;const key='chatgpt-completion-checkpoint:7';storage[key]={...storage[key],startedAt:storage[key].startedAt+1,attemptId:String(storage[key].startedAt+1)};storage['chatgpt-status:'+url].status.eventAt=storage[key].startedAt;}return {...tab};},query:async()=>[],sendMessage:async(_id:number,message:unknown)=>{for(const fn of contentListeners)fn(message,{},()=>{});},onRemoved:event('removed')},windows:{get:async()=>({focused:false})},
@@ -69,6 +69,7 @@ try{
  storage[key]={...storage[key],state:'active'};restoreRace=true;
  assert.equal((await restore()).ok,false,'a newer request appearing during restore fences the old binding');
  storage[key]={...storage[key],url:'https://chatgpt.com/',state:'active',startedAt,attemptId:String(startedAt),baselineKey:'',promptKey:''};
+ delete storage[key].notificationDelivery; // A fresh synthetic request has no spent output attempt.
  storage['chatgpt-status:'+url].status={kind:'loading',eventAt:startedAt,receipt:{epoch:'fixture',order:2}};
  clock=startedAt;
  const allocation=await restore();
@@ -84,6 +85,7 @@ try{
  runInContext('globalThis.__chatgptNotifierDispose()',content);
  finished=false;document.body.append(stop);
  storage[key]={...storage[key],url:'https://chatgpt.com/',state:'active',baselineKey:null,promptKey:''};
+ delete storage[key].notificationDelivery;
  storage['chatgpt-status:'+url].status={kind:'loading',eventAt:startedAt,receipt:{epoch:'fixture',order:3}};
  bootWorker();
  nativeSentAtOffset=60000;

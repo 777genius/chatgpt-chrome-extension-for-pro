@@ -8,11 +8,67 @@ const GOAL_CAS_RECEIPT = 'chatgpt-goal-cas:provisional';
 const RETRY_CAS_RECEIPT = 'chatgpt-retry-cas:provisional';
 let journalQueue = Promise.resolve();
 let journalFailure = '';
+let journalFailureContexts = [];
+let journalVersion = null;
+const unknownJournalFailureContext=()=>({schema:1,tabId:null,kind:'unknown',routes:[],unknown:true});
+// Capture only routing/identity metadata before the event joins the writer.
+// The next successful event is a carrier, never the source of an older error.
+function journalFailureContext(event,tab,options) {
+  const tabId=tab?.id??event?.tabId,kind=event?.kind,routes=[];
+  let unknown=!Number.isSafeInteger(tabId)||tabId<0||typeof kind!=='string'||!kind||kind.length>128;
+  const request=typeof kind==='string'&&kind.startsWith('request.');
+  const values=[event?.sourceUrl??event?.url??tab?.url];
+  if(!request||tab?.url!==undefined)values.push(tab?.url);
+  for(const value of [event?.url,event?.targetUrl,options?.goalCAS?.url])if(value!==undefined)values.push(value);
+  const wire=requestWireSource(event);
+  if(wire)values.push(wire);
+  else if(event?.wireSourceUrl!==undefined||event?.wireUserId!==undefined||event?.wireSourceProof!==undefined)unknown=true;
+  for(const value of values) {
+    const canonical=retryDraftUrl(value);
+    if(!canonical||canonical!==value)unknown=true;
+    else if(!routes.includes(canonical))routes.push(canonical);
+  }
+  const context={schema:1,tabId:Number.isSafeInteger(tabId)&&tabId>=0?tabId:null,
+    kind:typeof kind==='string'&&kind.length<=128?kind:'unknown',routes,unknown};
+  for(const name of ['goalId','operationId']) {
+    if(event?.[name]!==undefined&&event[name]!==null) {
+      if(typeof event[name]!=='string'||!event[name]||event[name].length>256)context.unknown=true;
+      else context[name]=event[name];
+    }
+  }
+  if(typeof kind==='string'&&kind.startsWith('goal.')&&!context.goalId)context.unknown=true;
+  return context;
+}
+function rememberJournalFailure(error,context=unknownJournalFailureContext()) {
+  if(journalFailure&&!journalFailureContexts.length)journalFailureContexts=[unknownJournalFailureContext()];
+  if(context.unknown||journalFailureContexts.some(value=>value.unknown)||journalFailureContexts.length>=16)
+    journalFailureContexts=[unknownJournalFailureContext()];
+  else journalFailureContexts.push(context);
+  journalFailure=String(error?.message||error);
+}
+function journalVersionMetadata() {
+  if(!journalVersion) {
+    // Version is optional audit metadata, never a prerequisite for committing
+    // an event or compensating a provisional Goal/retry transaction.
+    try {
+      const version=globalThis.chrome?.runtime?.getManifest?.()?.version;
+      if(typeof version==='string'&&version.length>0&&version.length<=64)journalVersion=version;
+    } catch {}
+  }
+  return journalVersion?{version:journalVersion}:{version:null,versionUnavailable:true};
+}
 // Observe ingress synchronously, scoped both to the exact tab and canonical
 // conversation. An unidentifiable source may belong to any conversation.
 const journalIngressByTab = new Map(), journalIngressByChat = new Map(), journalIngressRoutes = new Map();
 const JOURNAL_INGRESS_MAX_ROUTES = 2048;
 let journalUnknownIngress = 0, journalIngressSerial = 0;
+function requestWireUrl(url,userId) {
+  return typeof url==='string'&&/^https:\/\/chatgpt\.com\/c\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(url)&&
+    typeof userId==='string'&&/^[a-z0-9-]{16,64}$/i.test(userId)?url:null;
+}
+function requestWireSource(event) {
+  return event?.kind==='request.started'&&event.wireSourceProof==='captured-conversation-id'?requestWireUrl(event.wireSourceUrl,event.wireUserId):null;
+}
 function compactJournalIngress() {
   // Old snapshots must fail closed after compaction; new snapshots start from
   // a clean bounded index and only need to observe ingress after their barrier.
@@ -23,10 +79,10 @@ function compactJournalIngress() {
 }
 function recordJournalIngress(event,tab) {
   const tabId=tab?.id??event?.tabId,source=retryDraftUrl(event?.sourceUrl||event?.url||''),
-    observed=retryDraftUrl(tab?.url||''),chat=source||observed;
+    observed=retryDraftUrl(tab?.url||''),wire=requestWireSource(event),chat=source||observed||wire;
   // A network request can name chat B while the durable tab snapshot still
   // observes chat A. Retain both identities until protected writes finish.
-  const route=JSON.stringify([Number.isInteger(tabId)?tabId:null,source,observed]);
+  const route=JSON.stringify([Number.isInteger(tabId)?tabId:null,source,observed,...(wire?[wire]:[])]);
   if(!journalIngressRoutes.has(route)&&journalIngressRoutes.size>=JOURNAL_INGRESS_MAX_ROUTES)
     compactJournalIngress();
   journalIngressRoutes.set(route,++journalIngressSerial);
@@ -45,10 +101,10 @@ function journalIngressChanged(snapshot,tabId,url,knownTabs) {
   if(!url||snapshot.serial===journalIngressSerial)return false;
   for(const [route,lastIngress] of journalIngressRoutes) {
     if(lastIngress<=snapshot.serial)continue;
-    const [owner,source,observed]=JSON.parse(route),saved=retryDraftUrl(knownTabs?.[owner]?.url||'');
+    const [owner,source,observed,wire]=JSON.parse(route),saved=retryDraftUrl(knownTabs?.[owner]?.url||'');
     // Match the persisted request rule: either route identifying this chat
     // conflicts, while an unknown route conflicts only if no route is known.
-    if(owner===tabId||source===url||observed===url||saved===url||!source&&!observed&&!saved)return true;
+    if(owner===tabId||source===url||observed===url||wire===url||saved===url||!source&&!observed&&!wire&&!saved)return true;
   }
   return false;
 }
@@ -167,6 +223,7 @@ function reduceRetrySummary(retryByChat, event) {
         state.lastAttemptId!==event.attemptId||state.lastPromptKey!==event.promptKey||
         (state.cancelledRecoveries||0)>=2)return retryByChat;
     return {...retryByChat,[chatId]:{...state,preparationRecovered:true,
+      ...(event.legacyRetryProof?.kind==='confirmed-goal'?{lastPromptKey:'',lastAttemptId:''}:{}),
       cancelledRecoveries:(state.cancelledRecoveries||0)+1}};
   }
   if(event.kind==='retry.late_recovered') {
@@ -306,7 +363,7 @@ async function recoverProvisionalGoalCASLocked() {
       JSON.stringify(fresh[GOAL_CAS_RECEIPT])!==JSON.stringify(receipt))throw failure();
   const sequence=meta.sequence+1,rollback={kind:'goal.completion_rolled_back',schema:1,sequence,
     recordedAt:Date.now(),sourceUrl:url,sourceChatId:journalChatId(url),tabId:receipt.tabId,goalId:receipt.expected.id,
-    previousSequence:receipt.sequence,version:chrome.runtime.getManifest().version};
+    previousSequence:receipt.sequence,...journalVersionMetadata()};
   await chrome.storage.local.set({[goalKey]:receipt.expected,[`${JOURNAL_PREFIX}${String(sequence).padStart(12,'0')}`]:rollback,
     [JOURNAL_META]:{...meta,sequence,lastAt:rollback.recordedAt},[GOAL_CAS_RECEIPT]:null});
   return {ok:true,recovered:true};
@@ -336,7 +393,7 @@ async function recoverProvisionalRetryCASLocked() {
   if(JSON.stringify(fresh[JOURNAL_META])!==JSON.stringify(meta)||JSON.stringify(fresh[RETRY_CAS_RECEIPT])!==JSON.stringify(receipt))throw failure();
   const sequence=meta.sequence+1,rollback={kind:'retry.preparation_rollback',schema:1,sequence,recordedAt:Date.now(),
     sourceUrl:url,sourceChatId:chatId,tabId:receipt.tabId,operationId:receipt.operationId,
-    previousSequence:receipt.sequence,restoredState:receipt.expected,version:chrome.runtime.getManifest().version};
+    previousSequence:receipt.sequence,restoredState:receipt.expected,...journalVersionMetadata()};
   await chrome.storage.local.set({[`${JOURNAL_PREFIX}${String(sequence).padStart(12,'0')}`]:rollback,
     [JOURNAL_META]:{...meta,sequence,lastAt:rollback.recordedAt,retryByChat:{...meta.retryByChat,[chatId]:receipt.expected}},
     [RETRY_CAS_RECEIPT]:null});
@@ -346,15 +403,209 @@ function recoverProvisionalGoalCAS() {
   const recovery=journalQueue.catch(()=>{}).then(async()=>{const goal=await recoverProvisionalGoalCASLocked();
     const retry=await recoverProvisionalRetryCASLocked();return {ok:true,recovered:goal.recovered||retry.recovered};});
   journalQueue=recovery;
-  return recovery.catch(error=>{if(!error.journalPolicy){journalFailure=String(error?.message||error);console.error('Goal CAS recovery failed',journalFailure);}throw error;});
+  return recovery.catch(error=>{if(!error.journalPolicy){rememberJournalFailure(error);console.error('Goal CAS recovery failed',error);}throw error;});
+}
+// Cancel only the exact currently unused capability of a positively closed
+// owner. This makes no claim about historical sends and never replays a handoff.
+function revokeClosedUnspentHandoff(owner,operationId,expectedToken) {
+  const refuse=code=>Object.assign(Error('Closed handoff token could not be safely revoked'),{journalPolicy:true,code});
+  let fingerprint;
+  try {fingerprint=JSON.stringify(expectedToken);}catch {return Promise.reject(refuse('HANDOFF_TOKEN_SCOPE'));}
+  if(!Number.isSafeInteger(owner)||owner<0||typeof operationId!=='string'||!operationId||
+      !expectedToken||Array.isArray(expectedToken)||expectedToken.kind!=='handoff.sending'||expectedToken.operationId!==operationId||
+      !Number.isFinite(expectedToken.at)||expectedToken.at<=0||expectedToken.consumed!==undefined&&expectedToken.consumed!==false)
+    return Promise.reject(refuse('HANDOFF_TOKEN_SCOPE'));
+  const token=JSON.parse(fingerprint),ingress=journalIngressSnapshot(owner,''),storage=chrome.storage.local;
+  const live=()=>journalFailure===''&&!journalIngressChanged(ingress,owner,'');
+  const work=journalQueue.catch(()=>{}).then(async()=>{
+    const reader=globalThis.ChatGPTGoalRecoveryJournal;
+    if(!live()||!reader?.observeClosedUnspentHandoff||!reader?.refreshClosedUnspentHandoff)
+      throw refuse('HANDOFF_TOKEN_UNPROVEN');
+    const closed=async()=>{
+      let tabs;
+      try {tabs=await chrome.tabs.query({});}catch {throw refuse('HANDOFF_TOKEN_TABS_UNAVAILABLE');}
+      if(!live()||!Array.isArray(tabs)||tabs.some(tab=>!Number.isSafeInteger(tab?.id)||tab.id<0)||
+          new Set(tabs.map(tab=>tab.id)).size!==tabs.length)throw refuse('HANDOFF_TOKEN_TABS_UNAVAILABLE');
+      if(tabs.some(tab=>tab.id===owner))throw refuse('HANDOFF_TOKEN_OWNER_OPEN');
+      return tabs.map(tab=>tab.id);
+    };
+    const openTabIds=await closed(),recordKey='chatgpt-handoff:'+owner;
+    const keys=[JOURNAL_META,recordKey,GOAL_CAS_RECEIPT,RETRY_CAS_RECEIPT],before=await storage.get(keys),meta=before[JOURNAL_META];
+    if(!live()||!Number.isSafeInteger(meta?.sequence)||meta.sequence<0||meta.sequence>=Number.MAX_SAFE_INTEGER||
+        !meta.active||Array.isArray(meta.active)||JSON.stringify(meta.active[owner])!==fingerprint||
+        Object.keys(meta.active).some(id=>Number(id)===owner&&id!==String(owner))||
+        before[GOAL_CAS_RECEIPT]!=null||before[RETRY_CAS_RECEIPT]!=null)
+      throw refuse('HANDOFF_TOKEN_CHANGED');
+    const plan=await reader.observeClosedUnspentHandoff({storage,owner,openTabIds,journalError:journalFailure,live});
+    const freshTabs=await closed();
+    const fresh=await reader.refreshClosedUnspentHandoff({storage,plan,openTabIds:freshTabs,journalError:journalFailure,live,
+      expectedOwner:owner,expectedOperationId:operationId,expectedToken:token});
+    const current=await storage.get(keys);
+    if(!live()||fresh.head!==meta.sequence||fresh.journalStartedAt!==meta.startedAt||
+        JSON.stringify(current[JOURNAL_META])!==JSON.stringify(meta)||JSON.stringify(current[recordKey])!==JSON.stringify(before[recordKey])||
+        current[GOAL_CAS_RECEIPT]!=null||current[RETRY_CAS_RECEIPT]!=null)
+      throw refuse('HANDOFF_TOKEN_CHANGED');
+    const sequence=meta.sequence+1,recordedAt=Date.now(),active={...meta.active};
+    delete active[owner];
+    const event={schema:1,sequence,recordedAt,kind:'handoff.unspent_token_revoked',scope:'current-unused-token',
+      operationId,tabId:owner,grantAt:token.at,...journalVersionMetadata()};
+    // No tab/route, payload, claim or Goal key is added or changed. A later
+    // authorization sees no token; an earlier authorization makes CAS refuse.
+    await storage.set({[`${JOURNAL_PREFIX}${String(sequence).padStart(12,'0')}`]:event,
+      [JOURNAL_META]:{...meta,sequence,lastAt:recordedAt,active}});
+    return {ok:true,sequence,operationId,owner};
+  });
+  journalQueue=work;
+  return work.catch(error=>{
+    if(error?.journalPolicy||String(error?.code||'').startsWith('HANDOFF_UNSPENT_'))throw error;
+    rememberJournalFailure(error);
+    throw refuse('HANDOFF_TOKEN_STORAGE');
+  });
+}
+// Called while the checkpoint's per-tab queue is held. Read its key directly;
+// completionCheckpointRead would recursively acquire that queue and deadlock.
+function recordCanonicalRequestSource({tabId,url,expectedCheckpoint,nextCheckpoint,submittedUserId,proofStillCurrent,sourceObservation=null}) {
+  const refuse=()=>Object.assign(Error('Canonical request source is not proven'),{journalPolicy:true,code:'REQUEST_SOURCE_UNPROVEN'});
+  const expected=JSON.parse(JSON.stringify(expectedCheckpoint||null)),next=JSON.parse(JSON.stringify(nextCheckpoint||null));
+  const currentProof=()=>{try{return journalFailure===''&&typeof proofStillCurrent==='function'&&proofStillCurrent()===true;}catch{return false;}};
+  // Source-only observation classifies a captured ROOT request for other
+  // chats. It cannot promote this checkpoint's reply/Goal binding metadata.
+  const sourceOnly=sourceObservation!==null,nativeAt=sourceOnly?sourceObservation?.nativeUserSentAtMs:next?.nativeUserSentAtMs,
+    promptKey=sourceOnly?sourceObservation?.promptKey:expected?.promptKey;
+  if(!Number.isSafeInteger(tabId)||tabId<0||retryDraftUrl(url)!==url||!expected||!next||expected.schema!==1||!['active','complete'].includes(expected.state)||
+      expected.requestSourceUrl!=='https://chatgpt.com/'||typeof expected.requestId!=='string'||!expected.requestId||
+      !Number.isSafeInteger(expected.requestSequence)||expected.requestSequence<1||!Number.isFinite(expected.startedAt)||expected.startedAt<=0||
+      typeof submittedUserId!=='string'||!/^[a-z0-9-]{16,64}$/i.test(submittedUserId)||expected.submittedUserId!==submittedUserId||
+      expected.nativeUserId!==undefined&&expected.nativeUserId!==submittedUserId||
+      expected.nativeUserSentAtMs!==undefined&&expected.nativeUserSentAtMs!==nativeAt||
+      !Number.isFinite(nativeAt)||Math.abs(nativeAt-expected.startedAt)>10000||
+      typeof promptKey!=='string'||!promptKey.startsWith(new URL(url).pathname+'|')||promptKey===expected.baselineKey||
+      (sourceOnly?
+        expected.url!=='https://chatgpt.com/'||expected.promptKey&&expected.promptKey!==promptKey||
+        sourceObservation.userId!==submittedUserId||sourceObservation.nativeUserRequestIdentity!==true||
+        !/^https:\/\/chatgpt\.com\/c\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(url)||
+        sourceObservation.nativeConversationId!==new URL(url).pathname.split('/').at(-1)||JSON.stringify(next)!==JSON.stringify(expected):
+        expected.url!==url||next.nativeUserId!==submittedUserId||
+        JSON.stringify(next)!==JSON.stringify({...expected,nativeUserId:submittedUserId,nativeUserSentAtMs:nativeAt}))||!currentProof())
+    return Promise.reject(refuse());
+  const ingress=journalIngressSnapshot(tabId,url),live=()=>currentProof()&&!journalIngressChanged(ingress,tabId,url);
+  const work=journalQueue.catch(()=>{}).then(async()=>{
+    if(!live())throw refuse();
+    const cpKey='chatgpt-completion-checkpoint:'+tabId,requestKey=JOURNAL_PREFIX+String(expected.requestSequence).padStart(12,'0');
+    const keys=[cpKey,JOURNAL_META,requestKey,GOAL_CAS_RECEIPT,RETRY_CAS_RECEIPT],saved=await chrome.storage.local.get(keys);
+    const meta=saved[JOURNAL_META],request=saved[requestKey],cp=saved[cpKey],prior=cp?.sourceBindingSequence;
+    if(!live()||!Number.isSafeInteger(meta?.sequence)||meta.sequence<expected.requestSequence||meta.sequence>=Number.MAX_SAFE_INTEGER||
+        saved[GOAL_CAS_RECEIPT]!=null||saved[RETRY_CAS_RECEIPT]!=null||request?.schema!==1||request.sequence!==expected.requestSequence||
+        request.kind!=='request.started'||request.tabId!==tabId||request.requestId!==expected.requestId||request.eventAt!==expected.startedAt||
+        !(request.sourceUrl==='https://chatgpt.com/'||request.sourceUrl===url&&requestWireSource(request)===url&&request.wireUserId===submittedUserId)||
+        requestWireSource(request)&&(requestWireSource(request)!==url||request.wireUserId!==submittedUserId)||
+        retryDraftUrl(request.observedTabUrl)&&retryDraftUrl(request.observedTabUrl)!==url)
+      throw refuse();
+    const event={kind:'request.source_bound',tabId,operationId:request.operationId||null,requestSequence:expected.requestSequence,
+      requestId:expected.requestId,startedAt:expected.startedAt,userId:submittedUserId,promptKey,sourceUrl:url,
+      nativeUserSentAtMs:nativeAt,proof:'captured-native-user'};
+    if(prior!=null) {
+      if(!Number.isSafeInteger(prior)||prior<=expected.requestSequence||prior>meta.sequence||
+          JSON.stringify(cp)!==JSON.stringify({...next,sourceBindingSequence:prior}))throw refuse();
+      const eventKey=JOURNAL_PREFIX+String(prior).padStart(12,'0'),record=(await chrome.storage.local.get(eventKey))[eventKey];
+      if(!record||record.schema!==1||record.sequence!==prior||Object.keys(event).some(name=>JSON.stringify(record[name])!==JSON.stringify(event[name]))||!live())throw refuse();
+      return {ok:true,sequence:prior};
+    }
+    if(JSON.stringify(cp)!==JSON.stringify(expected))throw refuse();
+    const tab=await chrome.tabs.get(tabId),fresh=await chrome.storage.local.get(keys);
+    if(retryDraftUrl(tab.url)!==url||!live()||JSON.stringify(fresh)!==JSON.stringify(saved))throw refuse();
+    const sequence=meta.sequence+1,recordedAt=Date.now();
+    await chrome.storage.local.set({[JOURNAL_PREFIX+String(sequence).padStart(12,'0')]:{...event,schema:1,sequence,recordedAt,...journalVersionMetadata()},
+      [JOURNAL_META]:{...meta,sequence,lastAt:recordedAt},[cpKey]:{...next,sourceBindingSequence:sequence}});
+    return {ok:true,sequence};
+  });
+  journalQueue=work;
+  return work.catch(error=>{if(!error?.journalPolicy)rememberJournalFailure(error);throw error;});
+}
+// A positively confirmed Goal send is a distinct successor to an old retry
+// whose native user identity was never retained. This observes that successor;
+// it never releases the old consumed claim or certifies its unknown outcome.
+async function proveConfirmedGoalRetry(url,tabId,proof,binding,expectedMeta=null) {
+  if(proof?.kind!=='confirmed-goal'||retryDraftUrl(url)!==url||!proof.goalId||!proof.priorOperationId||
+      !proof.userId||proof.requestId!==binding.requestId||String(proof.startedAt)!==String(binding.attemptId)||
+      proof.promptKey!==binding.promptKey||typeof proof.userText!=='string'||proof.userText.length>10000)return false;
+  if(binding.kind==='retry.cancelled_recovered'&&(typeof proof.cancelledOperationId!=='string'||!proof.cancelledOperationId||
+      proof.cancelledOperationId!==binding.operationId))return false;
+  const cpKey='chatgpt-completion-checkpoint:'+tabId,goalKey='chatgpt-goal:'+url;
+  const saved=await chrome.storage.local.get([cpKey,goalKey]),cp=saved[cpKey],goal=saved[goalKey];
+  if(JSON.stringify(cp)!==JSON.stringify(proof.checkpoint)||cp?.schema!==1||cp.state!=='active'||cp.url!==url||
+      cp.promptKey!==binding.promptKey||cp.requestId!==proof.requestId||cp.startedAt!==proof.startedAt||
+      cp.requestSequence!==proof.requestSequence||cp.nativeUserId!==proof.userId||cp.submittedUserId!==proof.userId||
+      !/^[a-z0-9-]{16,64}$/i.test(cp.submittedUserId||'')||cp.nativeUserSentAtMs!==proof.userSentAtMs||
+      !Number.isFinite(proof.userSentAtMs)||Math.abs(proof.userSentAtMs-proof.startedAt)>10000||
+      goal?.id!==proof.goalId||!['waiting','recovering'].includes(goal.phase)||goal.pauseRequested||goal.stopRequested||goal.manualOverride||
+      goal.expectedPromptKey!==binding.promptKey||goal.lastConfirmedOperation?.id!==proof.priorOperationId||
+      goal.lastConfirmedOperation.tabId!==tabId||goal.operation||goal.manualPending||goal.handoffPending)return false;
+  let journal;try {journal=await ChatGPTGoalRecoveryJournal.read(chrome.storage.local,
+    {url,tabIds:[tabId],goalId:proof.goalId,operationId:proof.priorOperationId});}catch{return false;}
+  if(expectedMeta&&(journal.head!==expectedMeta.sequence||journal.meta.startedAt!==expectedMeta.startedAt))return false;
+  const own=journal.events.filter(e=>e.operationId===proof.priorOperationId),one=kind=>{
+    const rows=own.filter(e=>e.kind===kind);return rows.length===1?rows[0]:null;};
+  const intent=one('goal.send_intent'),grant=one('send.authorized'),request=one('request.started'),sent=one('send.dispatched'),
+    clicked=one('goal.clicked'),confirmed=one('goal.confirmed');
+  if(!intent||!grant||!request||!sent||!clicked||!confirmed||own.some(e=>e.tabId!==tabId||e.sourceUrl!==url||e.goalId&&e.goalId!==proof.goalId)||
+      intent.goalId!==proof.goalId||confirmed.goalId!==proof.goalId||confirmed.promptKey!==binding.promptKey||
+      request.sequence!==proof.requestSequence||request.requestId!==proof.requestId||request.eventAt!==proof.startedAt||
+      !(intent.sequence<grant.sequence&&grant.sequence<request.sequence&&grant.sequence<sent.sequence&&
+        sent.sequence<clicked.sequence&&clicked.sequence<confirmed.sequence&&request.sequence<confirmed.sequence)||
+      typeof grant.text!=='string'||!grant.text||intent.text!==grant.text||
+      grant.text!==(sent.requestedText===undefined?sent.text:sent.requestedText)||
+      ![sent.text,sent.requestedText].includes(proof.userText))return false;
+  const wire=requestWireSource(request),typed=journal.events.find(e=>e.sequence===cp.sourceBindingSequence);
+  if(wire&&(wire!==url||request.wireUserId!==proof.userId))return false;
+  const typedSource=typed?.kind==='request.source_bound'&&typed.schema===1&&typed.sequence>request.sequence&&
+    typed.operationId===proof.priorOperationId&&typed.tabId===tabId&&typed.requestSequence===request.sequence&&
+    typed.requestId===proof.requestId&&typed.startedAt===proof.startedAt&&typed.userId===proof.userId&&
+    typed.nativeUserSentAtMs===proof.userSentAtMs&&typed.sourceUrl===url&&typed.promptKey===binding.promptKey&&typed.proof==='captured-native-user';
+  if(proof.nativeConversationId!==new URL(url).pathname.split('/').at(-1)&&
+      !(/^local-chatgpt:[a-z0-9-]+$/.test(proof.nativeConversationId||'')&&(wire===url&&request.wireUserId===proof.userId||typedSource)))return false;
+  let foreign;try {foreign=await ChatGPTGoalRecoveryJournal.foreignSuffixEvents({storage:chrome.storage.local,url,tabId,
+    fence:{requestSequence:request.sequence,requestId:request.requestId,startedAt:request.eventAt,userId:proof.userId},
+    meta:journal.meta,goalId:proof.goalId,operationId:proof.priorOperationId});}catch{return false;}
+  const foreignRequests=new Set(foreign.requestSequences);
+  // Retained operation events omit unrelated routes. Captured wire routing
+  // can contradict those routes, so inspect the exact request suffix too.
+  for(let first=request.sequence+1;first<=journal.head;first+=50) {
+    const keys=Array.from({length:Math.min(50,journal.head-first+1)},(_,i)=>JOURNAL_PREFIX+String(first+i).padStart(12,'0'));
+    const rows=await chrome.storage.local.get(keys);
+    for(let i=0;i<keys.length;i++) {
+      const e=rows[keys[i]];
+      if(!e||e.sequence!==first+i||e.previousWriteError)return false;
+      if(e.kind==='request.started'&&(e.tabId===tabId||retryDraftUrl(e.sourceUrl)===url||retryDraftUrl(e.observedTabUrl)===url||
+          requestWireSource(e)===url||!retryDraftUrl(e.sourceUrl)&&!retryDraftUrl(e.observedTabUrl)&&!foreignRequests.has(e.sequence)))return false;
+    }
+  }
+  if(proof.cancelledOperationId) {
+    const cancelled=journal.events.filter(e=>e.operationId===proof.cancelledOperationId);
+    const oneCancelled=kind=>cancelled.filter(e=>e.kind===kind);
+    const duplicate=oneCancelled('retry.duplicate_suppressed'),cancel=oneCancelled('retry.cancelled'),finished=oneCancelled('retry.finished');
+    if(cancelled.length!==3||duplicate.length!==1||cancel.length!==1||finished.length!==1||
+        cancelled.some(e=>e.tabId!==tabId||e.sourceUrl!==url||e.requestId!==undefined&&e.requestId!==proof.requestId||
+          e.attemptId!==undefined&&e.attemptId!==String(proof.startedAt))||
+        !(request.sequence<duplicate[0].sequence&&duplicate[0].sequence<cancel[0].sequence&&cancel[0].sequence<finished[0].sequence)||
+        duplicate[0].requestId!==proof.requestId||finished[0].clicked!==false||finished[0].confirmed!==false)return false;
+  }
+  return JSON.stringify(await chrome.storage.local.get([cpKey,goalKey]))===JSON.stringify(saved)&&
+    retryDraftUrl((await chrome.tabs.get(tabId)).url)===url;
 }
 function appendJournal(event, tab = {}, options = {}) {
+  if(['handoff.unspent_token_revoked','request.source_bound'].includes(event?.kind))return Promise.reject(Object.assign(
+    Error('Handoff token revocation requires the internal writer'),{journalPolicy:true,code:'HANDOFF_TOKEN_INTERNAL'}));
+  const failureContext=journalFailureContext(event,tab,options);
   if(event?.kind==='request.started')recordJournalIngress(event,tab);
   const enqueueTabId=tab.id??event.tabId??null;
   const enqueueUrl=retryDraftUrl(options?.goalCAS?.url||event.sourceUrl||tab.url||event.url||'');
   const ingressAtEnqueue=journalIngressSnapshot(enqueueTabId,enqueueUrl);
+  let writeStage='queued',failureContextReliable=true;
   const write = journalQueue.catch(() => {}).then(async () => {
+    writeStage='read-meta';
     let savedMeta=(await chrome.storage.local.get(JOURNAL_META))[JOURNAL_META];
+    writeStage='read-receipts';
     const pendingRetry=(await chrome.storage.local.get(RETRY_CAS_RECEIPT))[RETRY_CAS_RECEIPT];
     if(pendingRetry!==null&&pendingRetry!==undefined) {
       const pendingUrl=retryDraftUrl(pendingRetry?.url),owner=tab.id??event.tabId;
@@ -363,10 +614,13 @@ function appendJournal(event, tab = {}, options = {}) {
       // Resolve before any same-chat journal event can mutate retryByChat.
       // Unknown sources fail closed; a proven different chat continues.
       if(!pendingUrl||source===pendingUrl||observed===pendingUrl||!source&&!observed) {
+        failureContextReliable=false;
         await recoverProvisionalRetryCASLocked();
         savedMeta=(await chrome.storage.local.get(JOURNAL_META))[JOURNAL_META];
+        failureContextReliable=true;
       }
     }
+    writeStage='validate-event';
     const goalCAS=options?.goalCAS, handoffCAS=options?.handoffAcceptanceCAS;
     const existingGoalCAS=goalCAS?(await chrome.storage.local.get(GOAL_CAS_RECEIPT))[GOAL_CAS_RECEIPT]:null;
     const goalFenceChanged=()=>Object.assign(new Error('Goal или журнал изменились до подтверждения ответа'),{journalPolicy:true,code:'GOAL_FENCE_CHANGED'});
@@ -382,19 +636,34 @@ function appendJournal(event, tab = {}, options = {}) {
     const meta = retryDraftMetadata(await retryMetadata(savedMeta || { sequence: 0, startedAt: Date.now() }));
     // Save a legacy replay even if the requested operation is then refused.
     // This checkpoint changes metadata only, under the same serialized writer.
-    if(savedMeta&&(savedMeta.retrySchema!==1||savedMeta.handoffSourceClaimSchema!==1||savedMeta.retrySendClaimSchema!==2))await chrome.storage.local.set({[JOURNAL_META]:meta});
+    if(savedMeta&&(savedMeta.retrySchema!==1||savedMeta.handoffSourceClaimSchema!==1||savedMeta.retrySendClaimSchema!==2)) {
+      failureContextReliable=false;
+      await chrome.storage.local.set({[JOURNAL_META]:meta});
+      failureContextReliable=true;
+    }
     const sequence = meta.sequence + 1;
     const tabId = tab.id ?? event.tabId ?? null;
     const tabs = {...meta.tabs};
     tab = {...tabs[tabId],...tab};
     if (tab.id != null && tab.url) tabs[tab.id] = {id:tab.id,url:tab.url,title:tab.title,windowId:tab.windowId};
     const sourceUrl = event.sourceUrl && event.sourceUrl !== 'https://chatgpt.com' ? event.sourceUrl : tab.url || event.sourceUrl || event.url || '';
+    const foreignSuffixes=new Map();
     async function verifyGoalFence(fence,url,anchorTabId) {
       const canonical=retryDraftUrl(url);
       if(!canonical||canonical!==url||!Number.isInteger(anchorTabId)||anchorTabId<0||
           !fence||typeof fence.requestId!=='string'||!fence.requestId||typeof fence.userId!=='string'||!fence.userId||
           !Number.isFinite(fence.startedAt)||!Number.isSafeInteger(fence.requestSequence)||fence.requestSequence<1||
           !Number.isSafeInteger(meta.sequence)||fence.requestSequence>meta.sequence||journalFailure)return false;
+      const scope={storage:chrome.storage.local,url,tabId:anchorTabId,fence,meta,
+        goalId:goalCAS?.expected?.id||event.goalId||meta.active?.[tabId]?.goalId,operationId:event.operationId};
+      const scopeKey=JSON.stringify([url,anchorTabId,fence,scope.goalId,scope.operationId]);
+      if(!foreignSuffixes.has(scopeKey)) {
+        try {foreignSuffixes.set(scopeKey,typeof globalThis.ChatGPTGoalRecoveryJournal?.foreignSuffixEvents==='function'
+          ?await globalThis.ChatGPTGoalRecoveryJournal.foreignSuffixEvents(scope):{requestSequences:[],writeErrorSequences:[]});}
+        catch(error) {if(String(error?.code||'').startsWith('GOAL_JOURNAL_'))return false;throw error;}
+      }
+      const resolved=foreignSuffixes.get(scopeKey),foreign={requestSequences:new Set(resolved.requestSequences),writeErrorSequences:new Set(resolved.writeErrorSequences)};
+      let rootProof=null,allocationSeen=true;
       for(let first=fence.requestSequence;first<=meta.sequence;first+=RETRY_MIGRATION_BATCH_SIZE) {
         const keys=[];
         for(let n=first;n<=Math.min(meta.sequence,first+RETRY_MIGRATION_BATCH_SIZE-1);n++)
@@ -402,19 +671,38 @@ function appendJournal(event, tab = {}, options = {}) {
         const values=await chrome.storage.local.get(keys);
         for(let i=0;i<keys.length;i++) {
           const entry=values[keys[i]],number=first+i;
-          if(!entry||entry.sequence!==number||number>fence.requestSequence&&entry.previousWriteError)return false;
+          if(!entry||entry.sequence!==number||number>fence.requestSequence&&entry.previousWriteError&&!foreign.writeErrorSequences.has(number))return false;
           if(number===fence.requestSequence) {
             const source=retryDraftUrl(entry.sourceUrl),observed=retryDraftUrl(entry.observedTabUrl);
-            const boundSource=source===canonical||!source&&(!entry.sourceUrl||entry.sourceUrl==='https://chatgpt.com/')&&observed===canonical;
+            if(requestWireSource(entry)&&(requestWireSource(entry)!==canonical||entry.wireUserId!==fence.userId))return false;
+            let boundSource=source===canonical||!source&&(!entry.sourceUrl||entry.sourceUrl==='https://chatgpt.com/')&&observed===canonical;
+            if(!boundSource&&entry.sourceUrl==='https://chatgpt.com/') {
+              const goal=goalCAS?.expected||(await chrome.storage.local.get('chatgpt-goal:'+url))['chatgpt-goal:'+url],proof=goal?.restoredOriginal;
+              if(goal?.restoredIntent?.confirmation!=='explicit-root-user'||goal.url!==url||goal.originUrl!==url||
+                  !proof||proof.sourceUrl!=='https://chatgpt.com/'||proof.allocationUrl!==url||proof.tabId!==anchorTabId||
+                  proof.requestId!==fence.requestId||proof.startedAt!==fence.startedAt||proof.submittedUserId!==fence.userId||
+                  proof.requestSequence!==fence.requestSequence||goal.restoredIntent.requestId!==proof.requestId||goal.restoredIntent.startedAt!==proof.startedAt||
+                  typeof proof.submittedText!=='string'||!proof.submittedText||!Number.isSafeInteger(proof.allocationSequence)||
+                  proof.allocationSequence<=proof.requestSequence||proof.allocationSequence>meta.sequence||entry.operationId||observed&&observed!==canonical||
+                  JSON.stringify(goal.operation?.queuedResumeFence||goal.queuedResumeFence)!==JSON.stringify(fence)||
+                  Object.entries(meta.active||{}).some(([owner,value])=>value&&!(value.kind==='goal.send_intent'&&goal.operation?.id&&value.operationId===goal.operation.id)&&
+                    (Number(owner)===anchorTabId||[value.chatUrl,value.sourceUrl,meta.tabs?.[owner]?.url].some(value=>retryDraftUrl(value)===url))))return false;
+              rootProof=proof;allocationSeen=false;boundSource=true;
+            }
             if(entry.kind!=='request.started'||entry.tabId!==anchorTabId||!boundSource||
                 entry.requestId!==fence.requestId||entry.eventAt!==fence.startedAt)return false;
           } else if(entry.kind==='request.started') {
             const source=retryDraftUrl(entry.sourceUrl),observed=retryDraftUrl(entry.observedTabUrl);
-            if(entry.tabId===anchorTabId||source===canonical||observed===canonical||!source&&!observed)return false;
+            if((entry.tabId===anchorTabId||source===canonical||observed===canonical||requestWireSource(entry)===canonical||!source&&!observed)&&!foreign.requestSequences.has(number))return false;
           }
+          if(rootProof&&number===rootProof.allocationSequence) {
+            if(entry.kind!=='tab.updated'||entry.tabId!==anchorTabId||entry.operationId||retryDraftUrl(entry.changes?.url)!==url)return false;
+            allocationSeen=true;
+          }
+          if(rootProof&&entry.kind==='tab.updated'&&entry.tabId===anchorTabId&&retryDraftUrl(entry.changes?.url)&&retryDraftUrl(entry.changes.url)!==url)return false;
         }
       }
-      return true;
+      return allocationSeen;
     }
     async function fenceAnchorTab(fence) {
       if(!Number.isSafeInteger(fence?.requestSequence)||fence.requestSequence<1)return null;
@@ -425,9 +713,31 @@ function appendJournal(event, tab = {}, options = {}) {
     let goalCASKey=null;
     if(goalCAS) {
       const {url,expected,next,fence}=goalCAS;
-      if(!['goal.answer_continue','goal.answer_complete','goal.answer_blocked','goal.answer_budget','goal.answer_deadline','goal.answer_unverified'].includes(event.kind)||
+      // Only answer_wait may attach a newly proved request fence. All existing
+      // transitions still require the persisted expected fence verbatim.
+      const wait=next?.taskWait;
+      const waitAcceptance=goalCAS.waitAcceptance===true&&event.kind==='goal.answer_wait'&&
+        expected&&!expected.operation&&!expected.taskWait&&['waiting','paused'].includes(expected.phase)&&
+        !expected.stopRequested&&(!expected.pauseRequested||expected.phase==='paused')&&!expected.manualPending&&!expected.manualOverride&&
+        next&&!next.operation&&next.phase===expected.phase&&wait?.tabId===tabId&&
+        wait.id===wait.completionKey&&wait.completionKey===next.lastCompletionKey&&
+        wait.promptKey===next.expectedPromptKey&&wait.userId===fence?.userId&&
+        Number.isInteger(wait.minutes)&&wait.minutes>=1&&wait.minutes<=1440&&
+        Number.isFinite(wait.startedAt)&&wait.dueAt===wait.startedAt+wait.minutes*60000&&
+        /^[a-f0-9]{64}$/.test(wait.replyDigest||'')&&
+        JSON.stringify(next.queuedResumeFence)===JSON.stringify(fence)&&
+        (!expected.queuedResumeFence||JSON.stringify(expected.queuedResumeFence)===JSON.stringify(fence))&&
+        ['goal','rules','goalLinkTargets','startedAt','deadlineAt','maxMinutes','maxContinuations','continuations','supplements',
+          'sourceContexts','originUrl','lineageId','manualStart','manualSupplementBinding'].every(name=>JSON.stringify(next[name])===JSON.stringify(expected[name]))&&
+        (expected.expectedPromptKey===wait.promptKey||expected.handoffPending&&expected.handoffAcceptedUserId===wait.userId);
+      if(!['goal.answer_continue','goal.answer_complete','goal.answer_blocked','goal.answer_budget','goal.answer_deadline','goal.answer_unverified','goal.answer_wait','goal.wait_elapsed'].includes(event.kind)||
           retryDraftUrl(sourceUrl)!==url||!expected||!next||expected.url!==url||next.url!==url||expected.id!==next.id||
-          event.goalId!==expected.id||JSON.stringify(expected.queuedResumeFence)!==JSON.stringify(fence)||
+          event.goalId!==expected.id||event.kind==='goal.answer_wait'&&!waitAcceptance||
+          (waitAcceptance||event.kind==='goal.wait_elapsed')&&(meta.retryPreparingByChat?.[url]||
+            Object.entries(meta.active||{}).some(([owner,value])=>value&&(Number(owner)===tabId||
+              [value.chatUrl,value.sourceUrl,meta.tabs?.[owner]?.url].some(item=>retryDraftUrl(item)===url)||
+              ![value.chatUrl,value.sourceUrl,meta.tabs?.[owner]?.url].some(item=>retryDraftUrl(item)))))||
+          !waitAcceptance&&JSON.stringify(expected.queuedResumeFence)!==JSON.stringify(fence)||
           next.operation&&JSON.stringify(next.operation.queuedResumeFence)!==JSON.stringify(fence)||
           !await verifyGoalFence(fence,url,tabId))throw goalFenceChanged();
       goalCASKey='chatgpt-goal:'+url;
@@ -488,6 +798,9 @@ function appendJournal(event, tab = {}, options = {}) {
           confirmed.confirmation==='native-user-and-request'&&confirmed.newPromptKey===binding.promptKey&&
           finished.clicked===true&&finished.confirmed===true);
       }
+      if(proof.kind==='confirmed-goal')return (binding!==event||event.kind!=='retry.planned'||
+        Number.isFinite(proof.observedAt)&&Date.now()>=proof.observedAt&&Date.now()-proof.observedAt<=3000)&&
+        await proveConfirmedGoalRetry(retrySource,tabId,proof,binding,meta);
       let seenSuperseded=0;
       for(let first=proof.requestSequence;first<=meta.sequence;first+=RETRY_MIGRATION_BATCH_SIZE) {
         const keys=[];
@@ -614,6 +927,10 @@ function appendJournal(event, tab = {}, options = {}) {
           (state.cancelledRecoveries||0)>=2||retryPreparingByChat[retrySource]||handoffSourceClaims[retrySource]||
           Object.values(active).some(a=>a&&(a.sourceUrl===retrySource||a.chatUrl===retrySource)))
         throw Object.assign(new Error('Отменённый повтор изменился до восстановления'),{journalPolicy:true,code:'RETRY_CANCELLED_RACE'});
+      if(event.legacyRetryProof?.kind==='confirmed-goal'&&(savedDraft||event.operationId!==event.legacyRetryProof.cancelledOperationId||
+          !Number.isFinite(event.legacyRetryProof.observedAt)||Date.now()<event.legacyRetryProof.observedAt||Date.now()-event.legacyRetryProof.observedAt>3000||
+          !await proveConfirmedGoalRetry(retrySource,tabId,event.legacyRetryProof,event,meta)))
+        throw Object.assign(new Error('Отменённый повтор не подтверждён'),{journalPolicy:true,code:'RETRY_CANCELLED_RACE'});
     }
     if(event.kind==='retry.late_recovered') {
       if(!Number.isInteger(event.expectedSequence)||meta.sequence!==event.expectedSequence)
@@ -874,9 +1191,11 @@ function appendJournal(event, tab = {}, options = {}) {
     const requestSource = boundRequestSource || requests[event.requestId]?.sourceUrl;
     if (['request.completed','request.failed'].includes(event.kind)) delete requests[event.requestId];
     const entry = { ...event, schema: 1, sequence, recordedAt: Date.now(),
-      ...(journalFailure ? {previousWriteError:journalFailure,note:'После ошибки записи возможен пропуск событий; автоматические отправки при ошибке записи блокируются'} : {}),
+      ...(journalFailure ? {previousWriteError:journalFailure,
+        previousWriteContexts:journalFailureContexts.length?journalFailureContexts.map(value=>({...value,routes:[...value.routes]})):[unknownJournalFailureContext()],
+        note:'После ошибки записи возможен пропуск событий; автоматические отправки при ошибке записи блокируются'} : {}),
       operationId, automatic: event.kind.startsWith('request.') ? Boolean(operationId) : event.automatic,
-      version: chrome.runtime.getManifest().version, tabId,
+      ...journalVersionMetadata(), tabId,
       windowId: tab.windowId ?? null, title: event.title || tab.title || '',
       sourceUrl:requestSource || sourceUrl, sourceChatId:journalChatId(requestSource || sourceUrl), targetUrl, targetChatId: journalChatId(targetUrl),
       observedTabUrl: tab.url || '', observedChatId: journalChatId(tab.url) };
@@ -886,7 +1205,8 @@ function appendJournal(event, tab = {}, options = {}) {
       expected:meta.retryByChat?.[journalChatId(retrySource)]}:null;
     const protectedDraftClaim=event.kind==='draft.restore_intent'&&unknownDraftClaim;
     const protectedUrl=goalCAS?.url||(protectedGoalGrant?active[tabId]?.chatUrl:null)||
-      (protectedRetryGrant?active[tabId]?.sourceUrl:null)||retryCAS?.url||(protectedDraftClaim?retrySource:null);
+      (protectedRetryGrant?active[tabId]?.sourceUrl:null)||retryCAS?.url||(protectedDraftClaim?retrySource:null)||
+      (['retry.planned','retry.cancelled_recovered'].includes(event.kind)&&event.legacyRetryProof?.kind==='confirmed-goal'?retrySource:null);
     const protectedIngressChanged=()=>journalIngressChanged(ingressAtEnqueue,tabId,protectedUrl,meta.tabs)||
       protectedGoalGrant&&(ingressAtEnqueue.tabs.get(protectedAnchorTab)||0)!==(journalIngressByTab.get(protectedAnchorTab)||0);
     const grantRace=()=>Object.assign(new Error('Запрос изменился до разрешения автоповтора'),{journalPolicy:true,code:'RETRY_GRANT_RACE'});
@@ -923,14 +1243,20 @@ function appendJournal(event, tab = {}, options = {}) {
         ...next.naming,targetUrl:target,transferred:true,confirmed:false}}:{})};
     }
     const provisional=goalCAS?{schema:1,url:goalCAS.url,tabId,sequence,kind:event.kind,expected:goalCAS.expected,next:goalCAS.next}:null;
+    writeStage='commit-event';
+    failureContextReliable=(entry.operationId||undefined)===failureContext.operationId&&entry.goalId===failureContext.goalId&&
+      [entry.sourceUrl,...(entry.observedTabUrl||!entry.kind.startsWith('request.')?[entry.observedTabUrl]:[]),
+        ...(entry.targetUrl?[entry.targetUrl]:[]),...(requestWireSource(entry)?[requestWireSource(entry)]:[])].every(value=>failureContext.routes.includes(value));
     await chrome.storage.local.set({ [`${JOURNAL_PREFIX}${String(sequence).padStart(12, '0')}`]: entry,
       [JOURNAL_META]: updatedMeta,...(goalCASKey?{[goalCASKey]:goalCAS.next,[GOAL_CAS_RECEIPT]:provisional}:{}),
       ...(retryCAS?{[RETRY_CAS_RECEIPT]:{schema:1,...retryCAS}}:{}),...handoffChanges });
+    failureContextReliable=false;
     if(retryCAS&&protectedIngressChanged()) {
       await recoverProvisionalRetryCASLocked();
       throw Object.assign(new Error('Запрос изменился до восстановления автоповтора'),{journalPolicy:true,code:'RETRY_LEGACY_RACE'});
     }
     if(retryCAS) {
+      writeStage='cleanup-retry';
       try {await chrome.storage.local.set({[RETRY_CAS_RECEIPT]:null});}
       catch(error) {throw Object.assign(new Error('Не удалось завершить восстановление автоповтора: '+String(error?.message||error)),
         {journalPolicy:true,code:'RETRY_CAS_CLEANUP_UNKNOWN'});}
@@ -946,6 +1272,7 @@ function appendJournal(event, tab = {}, options = {}) {
     // If cleanup fails or the worker dies before it, startup conservatively
     // restores expected while the provisional receipt still exists.
     if(goalCAS) {
+      writeStage='cleanup-goal';
       try { await chrome.storage.local.set({[GOAL_CAS_RECEIPT]:null}); }
       catch(error) {throw Object.assign(new Error('Не удалось завершить сохранение Goal: '+String(error?.message||error)),
         {journalPolicy:true,code:'GOAL_CAS_CLEANUP_UNKNOWN'});}
@@ -955,11 +1282,20 @@ function appendJournal(event, tab = {}, options = {}) {
     if((protectedGoalGrant||protectedRetryGrant||protectedDraftClaim)&&protectedIngressChanged())
       throw protectedRetryGrant||protectedDraftClaim?grantRace():goalFenceChanged();
     journalFailure = '';
+    journalFailureContexts = [];
     return { ok: !staleDraftSave, ...(staleDraftSave?{duplicate:true}:{}), ...(superseded?{superseded:true}:{}), sequence, sourceUrl:entry.sourceUrl, operationId:entry.operationId,
       ...(event.kind==='draft.restore_intent'?{record:{...retryDraftByChat[retryDraftUrl(entry.sourceUrl)],draft:claimedDraft.draft}}:{}) };
   });
   journalQueue = write;
-  return write.catch((error) => { if (!error.journalPolicy) {journalFailure = String(error?.message || error); console.error('Journal write failed', journalFailure);} throw error; });
+  return write.catch(error=>{
+    if(!error?.journalPolicy) {
+      const currentContext=journalFailureContext(event,tab,options);
+      rememberJournalFailure(error,failureContextReliable&&JSON.stringify(currentContext)===JSON.stringify(failureContext)?failureContext:unknownJournalFailureContext());
+      try {if(error&&typeof error==='object')error.journalStage=writeStage;}catch{}
+      console.error('Journal write failed',writeStage,error);
+    }
+    throw error;
+  });
 }
 function readRetryDraft(url) {
   const read=journalQueue.catch(()=>{}).then(async()=>{
@@ -999,11 +1335,13 @@ async function readRetryState(url) {
   return read;
 }
 function journalInBackground(event, tab) { void appendJournal(event, tab).catch(() => {}); }
-function journalRequest(kind, details) {
-  // Queue immediately, preserving request order; documentUrl is the URL at send time.
-  const requestId=details.requestId,eventAt=details.timeStamp;
+function journalRequest(kind, details, capturedWire=null) {
+  // Wire evidence is additive. Keep the original document/send-page semantics
+  // used by ROOT consent and handoff acknowledgement unchanged.
+  const wire=kind==='request.started'&&capturedWire?requestWireUrl(capturedWire.url,capturedWire.userId):null;
+  const requestId=details.requestId,eventAt=details.timeStamp,documentUrl=details.documentUrl||details.initiator||'';
   const write=appendJournal({kind, tabId:details.tabId, requestId, attemptId:String(eventAt),
-    eventAt, sourceUrl:details.documentUrl || details.initiator || '',
+    eventAt, sourceUrl:documentUrl,...(wire?{wireSourceUrl:wire,wireUserId:capturedWire.userId,wireSourceProof:'captured-conversation-id'}:{}),
     statusCode:details.statusCode, error:details.error});
   return kind==='request.started'?write.then(result=>({...result,kind,tabId:details.tabId,requestId,eventAt})):write;
 }

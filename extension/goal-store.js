@@ -122,11 +122,12 @@
         if(previous?.phase==='bound') {
           const boundUrl=previous.binding?.url;
           const bound=boundUrl?await read(boundUrl):null;
-          const expiredElsewhere=bound?.url!==target&&bound?.phase==='blocked'&&
-            Number.isFinite(bound.deadlineAt)&&now()>=bound.deadlineAt;
+          // Explicit Arm on another route replaces only this tab's pointer.
+          // Canonical Goals, binding indexes and unresolved sends stay intact.
+          const boundElsewhere=bound?.id===previous.id&&bound.url!==target&&!bound.operation;
           if(bound?.operation)requireAvailable(bound);
           if(bound?.id!==previous.id||
-              (!expiredElsewhere&&!['completed','stopped','moved'].includes(bound.phase)))
+              (!boundElsewhere&&!['completed','stopped','moved'].includes(bound.phase)))
             throw Error('Предыдущая ручная цель ещё активна; сначала явно выключите Goal');
         } else if(previous?.phase==='intent') {
           if(!canonical(previous.url)||previous.url===target)
@@ -222,7 +223,7 @@
     }
     // Keep the observed request with the consent intent, independent of the
     // bounded session cache. This grants no click and never adopts draft text.
-    async function composerRequest({tabId,armId,requestId,startedAt,url,submission}) {
+    async function composerRequest({tabId,armId,requestId,startedAt,url,submission,submittedUserId}) {
       requireTab(tabId);
       return serialize(async()=>{
         const current=await readComposer(tabId),intent=current?.intent;
@@ -248,11 +249,15 @@
             (url&&requirePage(url)!==current.url))return {ok:false};
         const witness=submission&&typeof submission.userId==='string'&&
           policy.submittedTextMatches(intent.text,submission.userText,null)?{userId:submission.userId,userText:submission.userText}:null;
-        const request={requestId,startedAt,url:url||current.url,...(witness?{submission:witness}:{})};
+        if(submission&&submittedUserId&&submission.userId!==submittedUserId)return {ok:false,record:current};
+        const identity=typeof submittedUserId==='string'&&/^[a-z0-9-]{16,64}$/i.test(submittedUserId)?submittedUserId:null;
+        const request={requestId,startedAt,url:url||current.url,...(witness?{submission:witness}:{}),...(identity?{submittedUserId:identity}:{})};
         if(current.request) {
           if(current.request.requestId!==requestId||current.request.startedAt!==startedAt||current.request.url!==request.url)
             return {ok:false,record:current};
-          if(!current.request.submission&&witness){const next={...current,request};await storage.set({[composerKey(tabId)]:next});return {ok:true,record:next};}
+          if(identity&&current.request.submittedUserId&&identity!==current.request.submittedUserId)return {ok:false,record:current};
+          if(identity&&!current.request.submittedUserId){const next={...current,request:{...current.request,...request}};await storage.set({[composerKey(tabId)]:next});return {ok:true,record:next};}
+          if(!current.request.submission&&witness){const next={...current,request:{...current.request,...request}};await storage.set({[composerKey(tabId)]:next});return {ok:true,record:next};}
           return {ok:!witness||JSON.stringify(current.request.submission)===JSON.stringify(witness),record:current};
         }
         const record={...current,request};
@@ -289,7 +294,7 @@
       });
     }
     async function composerBind({tabId,armId,url,requestId,startedAt,promptKey,userId,userText,userVisibleText,userSentAtMs,firstTurn,nativeVerified,recovery,
-        restoreArmed=false,userConfirmed=false,expectedComposer}) {
+        restoreArmed=false,userConfirmed=false,expectedComposer,requestUserIdProof=false,proofStillCurrent,sameChatRestore=false,expectedGoal,queuedResumeFence,capturedManualRecovery=false}) {
       requireTab(tabId);
       const target=requireUrl(url);
       return serialize(async()=>{
@@ -309,16 +314,35 @@
             request:candidate,phase:'intent'};
         }
         const intent=current?.intent;
+        const captured=current?.request?.submission;
+        if(capturedManualRecovery&&(userConfirmed||sameChatRestore||restoreArmed||requestUserIdProof||current?.phase!=='intent'||current.url!==target||
+            !intent?.baselineKey?.startsWith(new URL(target).pathname+'|')||JSON.stringify(current)!==JSON.stringify(expectedComposer)||
+            expectedGoal===undefined||typeof proofStillCurrent!=='function'||!proofCurrent(proofStillCurrent)||current.followupOverflow||
+            current.request?.url!==target||current.request.operationId||captured?.userId!==userId||captured?.userText!==userText||
+            current.request.submittedUserId&&current.request.submittedUserId!==userId||
+            recovery?.nativeVerified!==true||recovery.anchor||queuedResumeFence||!Array.isArray(current.sentFollowups)||!current.sentFollowups.length||
+            current.sentFollowups.length!==recovery.supplements?.length||
+            (userSentAtMs===null?recovery.originalNativeRequestIdentity!==true:!policy.nativeTimeMatches(userSentAtMs,startedAt))))
+          throw Error('История отправленных запросов Goal не подтверждена');
+        if(sameChatRestore&&(userConfirmed!==true||current?.url!==target||!intent?.baselineKey?.startsWith(new URL(target).pathname+'|')||
+            recovery?.nativeVerified!==true||restoreArmed||requestUserIdProof||JSON.stringify(current)!==JSON.stringify(expectedComposer)||
+            expectedGoal===undefined||typeof proofStillCurrent!=='function'||!proofCurrent(proofStillCurrent)))
+          throw Error('Восстановление Goal в текущем чате не подтверждено');
         if(!current||current.id!==armId||!['intent','bound'].includes(current.phase)||!intent)
           throw Error('Нет сохранённого намерения ручной отправки Goal');
         if(current.requestCandidateAmbiguous)throw Error('Наблюдалось несколько запросов до сохранения ручного намерения Goal');
         if(current.request&&(current.request.requestId!==requestId||current.request.startedAt!==startedAt))
           throw Error('Ручная отправка Goal уже связана с другим запросом');
+        const identityProof=requestUserIdProof===true&&userSentAtMs===null&&current.url===target&&
+          current.intent.baselineKey!==''&&current.request?.submittedUserId===userId&&
+          current.request.requestId===requestId&&current.request.startedAt===startedAt&&
+          recovery===undefined&&!restoreArmed&&typeof proofStillCurrent==='function'&&proofStillCurrent()===true;
         if(nativeVerified!==true||typeof requestId!=='string'||!requestId||typeof userId!=='string'||!userId||
             !Number.isFinite(startedAt)||startedAt<intent.eventAt||startedAt-intent.eventAt>10000||
-            !Number.isFinite(userSentAtMs)||Math.abs(userSentAtMs-startedAt)>10000||
+            (!identityProof&&!capturedManualRecovery&&(!Number.isFinite(userSentAtMs)||Math.abs(userSentAtMs-startedAt)>10000))||
             typeof userText!=='string'||!userText.trim()||userText.length>10000||
-            !policy.submittedTextMatches(intent.text,userText,userVisibleText,intent.linkTargets)||
+            !(policy.submittedTextMatches(intent.text,userText,userVisibleText,intent.linkTargets)||sameChatRestore&&
+              policy.richGoalHistoryMatches(intent.text,userText,intent.linkTargets))||
             typeof promptKey!=='string'||promptKey===intent.baselineKey||
             !promptKey.startsWith(new URL(target).pathname+'|'))
           throw Error('Нативная ручная отправка Goal не подтверждена точным запросом и текстом');
@@ -328,15 +352,19 @@
             throw Error('История ручной цели не подтверждена');
           let previousAt=startedAt;
           const ids=new Set([userId]),requests=new Set([requestId]);
-          for(const item of recovery.supplements) {
+          for(const [index,item] of recovery.supplements.entries()) {
+            const witness=capturedManualRecovery?current.sentFollowups[index]:null;
+            if(capturedManualRecovery&&(!witness||!item||witness.url!==target||witness.userId!==item.userId||witness.userText!==item.userText||
+                witness.requestId!==item.requestId||witness.startedAt!==item.startedAt))throw Error('Дополнение Goal не связано с сохранённым запросом');
             if(!item||typeof item.userId!=='string'||!item.userId||ids.has(item.userId)||
                 typeof item.requestId!=='string'||!item.requestId||requests.has(item.requestId)||
-                !Number.isFinite(item.startedAt)||item.startedAt<=previousAt||!Number.isFinite(item.userSentAtMs)||
-                Math.abs(item.userSentAtMs-item.startedAt)>10000||typeof item.userText!=='string'||!item.userText.trim()||
+                !Number.isFinite(item.startedAt)||item.startedAt<=previousAt||
+                !(capturedManualRecovery&&item.userSentAtMs===null&&item.nativeUserRequestIdentity===true||
+                  Number.isFinite(item.userSentAtMs)&&Math.abs(item.userSentAtMs-item.startedAt)<=10000)||typeof item.userText!=='string'||!item.userText.trim()||
                 item.userText.length>10000||typeof item.promptKey!=='string'||!item.promptKey.startsWith(new URL(target).pathname+'|'))
               throw Error('Дополнения ручной цели не подтверждены в исходном порядке');
             ids.add(item.userId);requests.add(item.requestId);previousAt=item.startedAt;
-            supplements.push({...item,tabId,text:item.userText,eventAt:Math.min(item.startedAt,item.userSentAtMs)});
+            supplements.push({...item,tabId,text:item.userText,eventAt:Math.min(item.startedAt,item.userSentAtMs??item.startedAt)});
           }
         }
         const anchor=recovery?.anchor;
@@ -346,18 +374,29 @@
             anchor.startedAt<=(supplements.at(-1)?.startedAt||startedAt)||
             typeof anchor.promptKey!=='string'||!anchor.promptKey.startsWith(new URL(target).pathname+'|')))
           throw Error('Автоматическое продолжение не подтверждено');
+        if(sameChatRestore) {
+          const last=anchor||supplements.at(-1)||{userId,startedAt};
+          if(!Number.isSafeInteger(queuedResumeFence?.requestSequence)||queuedResumeFence.requestSequence<1||
+              queuedResumeFence.userId!==last.userId||queuedResumeFence.startedAt!==last.startedAt||
+              queuedResumeFence.requestId!==(last.requestId||requestId))
+            throw Error('Текущий запрос Goal не подтверждён');
+        }
         if(current.url==='https://chatgpt.com/'?firstTurn!==true&&recovery?.firstUserId!==userId:current.url!==target)
           throw Error('Ручная отправка Goal относится к другому чату или не является первым сообщением');
         // Native Markdown may retain link targets absent from the visible
         // composer text. The worker proves the exact rendered submitted turn;
         // keep both forms so a replay cannot substitute a different payload.
         const binding={url:target,requestId,startedAt,promptKey,userId,userSentAtMs,
+          ...(identityProof?{bindingProof:'request-user-id'}:{}),
+          ...(sameChatRestore?{bindingProof:'explicit-native-timeline'}:{}),
           userText,userVisibleText:typeof userVisibleText==='string'?userVisibleText:null,
           ...(recovery?{recovery}: {})};
         const sameBinding=value=>value&&Object.keys(binding).every(name=>name==='recovery'?
           JSON.stringify(value[name])===JSON.stringify(binding[name]):value[name]===binding[name]);
         const name=composerBindingKey(armId),prior=(await storage.get(name))[name];
         const previous=await read(target);
+        if((sameChatRestore||capturedManualRecovery)&&JSON.stringify(previous?view(previous):null)!==JSON.stringify(expectedGoal))
+          throw Error('Предыдущая цель изменилась во время восстановления');
         if(current.phase==='bound') {
           if(!sameBinding(current.binding)||!sameBinding(prior)||prior.tabId!==tabId||previous?.id!==armId||previous.goal!==userText)
             throw Error('Разрешение Goal уже связано с другой отправкой или более новой целью');
@@ -366,16 +405,27 @@
         if(prior)throw Error('Разрешение Goal уже связано с другим чатом');
         requireAvailable(previous);
         const record={...current,phase:'bound',binding};
+        const deadlineAt=startedAt+current.config.maxMinutes*60000,expired=sameChatRestore&&now()>=deadlineAt;
         const next={schema:1,id:armId,url:target,originUrl:target,goal:userText,rules:current.config.rules,
           maxContinuations:current.config.maxContinuations,maxMinutes:current.config.maxMinutes,
-          startedAt,manualStartedAt:supplements.at(-1)?.startedAt||startedAt,deadlineAt:startedAt+current.config.maxMinutes*60000,phase:'waiting',reason:'',continuations:0,
+          startedAt,manualStartedAt:supplements.at(-1)?.startedAt||startedAt,deadlineAt,
+          phase:expired?'stopped':'waiting',reason:expired?'Время Goal истекло':'',continuations:0,
           expectedPromptKey:anchor?.promptKey||supplements.at(-1)?.promptKey||promptKey,lastCompletionKey:'',pendingCompletion:null,pauseRequested:false,stopRequested:false,
           ...(recovery?{supplements}:{}),
+          ...(sameChatRestore?{queuedResumeFence}:{}),
           handoffPending:false,handoffId:null,operation:null,manualStart:{...binding,tabId,sourceUrl:current.url}};
+        if((identityProof||sameChatRestore||capturedManualRecovery)&&!proofCurrent(proofStillCurrent))throw Error('Запрос изменился до записи Goal');
         await event('manual_started',next,tabId,{text:userText,intentText:intent.text,userVisibleText:binding.userVisibleText,rules:next.rules,
           maxContinuations:next.maxContinuations,maxMinutes:next.maxMinutes,deadlineAt:next.deadlineAt,
           requestId,startedAt,promptKey,userId,userSentAtMs,composerSourceUrl:current.url,
+          ...(identityProof?{bindingProof:'request-user-id'}:{}),
           ...(recovery?{recoveredSupplements:supplements}: {})});
+        if(capturedManualRecovery) {
+          const currentComposer=await readComposer(tabId),currentGoal=await read(target);
+          if(JSON.stringify(currentComposer)!==JSON.stringify(expectedComposer)||JSON.stringify(currentGoal?view(currentGoal):null)!==JSON.stringify(expectedGoal))
+            throw Error('Goal изменился до сохранения истории');
+        }
+        if((identityProof||sameChatRestore||capturedManualRecovery)&&!proofCurrent(proofStillCurrent))throw Error('Запрос изменился до сохранения Goal');
         await storage.set({[key(target)]:next,[composerKey(tabId)]:record,[name]:{...binding,tabId}});
         return {ok:true,record,goal:view(next)};
       });
@@ -384,21 +434,49 @@
     // pretending that the missing original message has been acknowledged.
     // Automatic restoration additionally needs an exact submitted-body witness.
     async function composerRestore({tabId,armId,url,expectedComposer,requestId,startedAt,supplements,anchor=null,originUrl=null,priorSupplements=[],sourceContexts=[],
-        nativeVerified,userConfirmed=false,requestBodyConfirmed=false}) {
+        nativeVerified,userConfirmed=false,requestBodyConfirmed=false,originalUserText=null,freshRootRestore=false,
+        originalAnchor=null,originalRequestProof=null,expectedGoal,proofStillCurrent,queuedResumeFence=null}) {
       requireTab(tabId);const target=requireUrl(url);
       return serialize(async()=>{
-        const current=await readComposer(tabId),intent=current?.intent,request=current?.request;
+        const current=await readComposer(tabId),intent=current?.intent,
+          request=current?.request||(freshRootRestore&&!current?.requestCandidateAmbiguous?current?.requestCandidate:null);
         if(current?.id!==armId||current.phase!=='intent'||JSON.stringify(current)!==JSON.stringify(expectedComposer)||
             current.url!=='https://chatgpt.com/'||!intent||intent.baselineKey!==''||
             request?.requestId!==requestId||request.startedAt!==startedAt||nativeVerified!==true||
             !Number.isFinite(startedAt)||startedAt<intent.eventAt||startedAt-intent.eventAt>10000||
             !(userConfirmed===true||requestBodyConfirmed===true&&request.submission&&
               policy.submittedTextMatches(intent.text,request.submission.userText,null))||
-            !Array.isArray(supplements)||(!supplements.length&&!anchor)||supplements.length>100)
+            !Array.isArray(supplements)||(!supplements.length&&!anchor&&!(freshRootRestore&&originalAnchor))||supplements.length>100)
           throw Error('Восстановление сохранённой цели не подтверждено');
+        if(freshRootRestore) {
+          const proof=originalRequestProof,candidate=current.requestCandidate,
+            saved=[request.submission,candidate?.requestId===requestId&&candidate.startedAt===startedAt?candidate.submission:null].filter(Boolean),receipt=proof?.receiptWitness;
+          const captured=saved.length&&saved.every(value=>value.userId===proof?.submittedUserId&&value.userText===proof?.submittedText);
+          const cached=receipt&&receipt.tabId===tabId&&receipt.requestId===requestId&&receipt.startedAt===startedAt&&
+            receipt.submittedUserId===proof?.submittedUserId&&!receipt.operationId&&['','https://chatgpt.com/',target].includes(receipt.url);
+          if(userConfirmed!==true||requestBodyConfirmed||originalUserText!==null||expectedGoal!==null||originUrl!==target||
+              priorSupplements.length||sourceContexts.length||current.requestCandidateAmbiguous||typeof proofStillCurrent!=='function'||!proofCurrent(proofStillCurrent)||
+              !proof||proof.sourceUrl!=='https://chatgpt.com/'||proof.tabId!==tabId||proof.requestId!==requestId||proof.startedAt!==startedAt||
+              typeof proof.submittedUserId!=='string'||!proof.submittedUserId||typeof proof.submittedText!=='string'||!proof.submittedText.trim()||proof.submittedText.length>10000||
+              !policy.nativeTimeMatches(proof.userSentAtMs,startedAt)||!Number.isSafeInteger(proof.requestSequence)||proof.requestSequence<1||
+              !Number.isSafeInteger(proof.allocationSequence)||proof.allocationSequence<=proof.requestSequence||proof.allocationUrl!==target||
+              !proof.promptKey?.startsWith(new URL(target).pathname+'|')||!originalAnchor||originalAnchor.userId!==proof.submittedUserId||
+              originalAnchor.requestId!==requestId||originalAnchor.startedAt!==startedAt||originalAnchor.promptKey!==proof.promptKey||originalAnchor.userSentAtMs!==proof.userSentAtMs||
+              saved.length&&!captured||!captured&&!cached||request.submittedUserId&&request.submittedUserId!==proof.submittedUserId||
+              !Array.isArray(intent.linkTargets===undefined?[]:intent.linkTargets)||(intent.linkTargets||[]).length>32||
+              (intent.linkTargets||[]).some(value=>typeof value!=='string'||!/^https?:\/\//.test(value)||value.length>2048))
+            throw Error('Явное восстановление первого Goal не подтверждено исходным запросом');
+        }
+        // Keep the native original, including verified rich-link targets.
+        // The restored spelling is still bound to the saved trusted intent.
+        if(originalUserText!==null&&(typeof originalUserText!=='string'||!originalUserText.trim()||originalUserText.length>10000||
+            !(policy.submittedTextMatches(intent.text,originalUserText,null)||userConfirmed===true&&
+              Array.isArray(intent.linkTargets)&&intent.linkTargets.length>0&&
+              policy.richGoalHistoryMatches(intent.text,originalUserText,intent.linkTargets))))
+          throw Error('Исходное сообщение сохранённой цели не подтверждено');
         if(await read(target)||(await storage.get(composerBindingKey(armId)))[composerBindingKey(armId)])
           throw Error('В этом чате уже есть Goal или прежняя привязка');
-        let previous=startedAt;const ids=new Set(),requests=new Set();
+        let previous=startedAt;const ids=new Set(freshRootRestore?[originalAnchor.userId]:[]),requests=new Set(freshRootRestore?[requestId]:[]);
         for(const item of supplements) {
           if(!item||typeof item.userId!=='string'||!item.userId||ids.has(item.userId)||
               typeof item.requestId!=='string'||!item.requestId||requests.has(item.requestId)||
@@ -412,24 +490,32 @@
         if(!Array.isArray(priorSupplements)||!Array.isArray(sourceContexts)||priorSupplements.length>100||sourceContexts.length>20||
             sourceContexts.some(x=>!canonical(x.url)||typeof x.text!=='string'||x.text.length>200000)||
             priorSupplements.some(x=>!canonical(x.url)||typeof x.requestId!=='string'||!x.requestId||typeof x.userText!=='string'||!x.userText.trim()||!Number.isFinite(x.startedAt)))throw Error('Контекст прежних чатов не подтверждён');
-        const last=anchor||supplements.at(-1);
+        const last=anchor||supplements.at(-1)||(freshRootRestore?originalAnchor:null);
         if(anchor&&(!anchor.automatic||typeof anchor.operationId!=='string'||!anchor.operationId||
             typeof anchor.userId!=='string'||!anchor.userId||typeof anchor.requestId!=='string'||!anchor.requestId||
             !Number.isFinite(anchor.startedAt)||anchor.startedAt<=startedAt||!Number.isFinite(anchor.userSentAtMs)||
             Math.abs(anchor.startedAt-anchor.userSentAtMs)>10000||typeof anchor.userText!=='string'||!anchor.userText.trim()||
             typeof anchor.promptKey!=='string'||!anchor.promptKey.startsWith(new URL(target).pathname+'|')||
             supplements.some(s=>s.startedAt>anchor.startedAt)))throw Error('Текущий автоматический ответ не подтверждён');
+        if(freshRootRestore&&(!Number.isSafeInteger(queuedResumeFence?.requestSequence)||queuedResumeFence.userId!==last.userId||
+            queuedResumeFence.requestId!==last.requestId||queuedResumeFence.startedAt!==last.startedAt||
+            (last===originalAnchor?queuedResumeFence.requestSequence!==originalRequestProof.requestSequence:
+              queuedResumeFence.requestSequence<=originalRequestProof.allocationSequence)))throw Error('Текущий запрос восстановленного Goal не подтверждён');
         const deadlineAt=startedAt+current.config.maxMinutes*60000;
         const binding={url:target,requestId,startedAt,restored:true,
-          confirmation:userConfirmed?'explicit-user':'request-body',anchorUserId:last.userId};
-        const next={schema:1,id:armId,url:target,originUrl:canonical(originUrl)||target,goal:intent.text,rules:current.config.rules,
+          confirmation:freshRootRestore?'explicit-root-user':userConfirmed?'explicit-user':'request-body',anchorUserId:last.userId};
+        const next={schema:1,id:armId,url:target,originUrl:canonical(originUrl)||target,goal:originalUserText??intent.text,rules:current.config.rules,
           maxContinuations:current.config.maxContinuations,maxMinutes:current.config.maxMinutes,
           startedAt,manualStartedAt:last.startedAt,deadlineAt,phase:now()>=deadlineAt?'stopped':'waiting',
           reason:now()>=deadlineAt?'Время Goal истекло':'',continuations:0,expectedPromptKey:last.promptKey,
           lastCompletionKey:'',pendingCompletion:null,pauseRequested:false,stopRequested:false,
           supplements:[...priorSupplements.map(s=>({...s,text:s.userText,tabId,eventAt:s.startedAt})),...supplements.map(s=>({...s,text:s.userText,tabId,eventAt:Math.min(s.startedAt,s.userSentAtMs)}))],sourceContexts,
-          manualSupplementBinding:last.automatic?null:last,restoredAnchor:last.automatic?last:null,handoffPending:false,handoffId:null,operation:null,restoredIntent:binding};
+          ...(freshRootRestore?{goalLinkTargets:[...(intent.linkTargets||[])],queuedResumeFence,
+            restoredOriginal:{...originalRequestProof,...(originalRequestProof.receiptWitness?{receiptWitness:{...originalRequestProof.receiptWitness}}:{})}}:{}),
+          manualSupplementBinding:last.automatic||last===originalAnchor?null:last,restoredAnchor:last.automatic||last===originalAnchor?last:null,handoffPending:false,handoffId:null,operation:null,restoredIntent:binding};
+        if(freshRootRestore&&!proofCurrent(proofStillCurrent))throw Error('Запрос изменился до восстановления Goal');
         await event('composer_restored',next,tabId,{requestId,startedAt,confirmation:binding.confirmation,anchorUserId:last.userId});
+        if(freshRootRestore&&!proofCurrent(proofStillCurrent))throw Error('Запрос изменился до сохранения восстановленного Goal');
         await storage.set({[key(target)]:next,[composerKey(tabId)]:{...current,phase:'bound',binding},
           [composerBindingKey(armId)]:{...binding,tabId}});
         return {ok:true,record:view(next),composer:{...current,phase:'bound',binding}};
@@ -480,7 +566,7 @@
       if(!record)return null;
       const {operation, recoveryJournalFailure, ...safe}=record;
       return {...safe,...(currentJournalFailure(record)?{recoveryJournalFailure}:{}),
-        operation:operation?{id:operation.id,kind:operation.kind,status:operation.status,createdAt:operation.createdAt}:null};
+        operation:operation?{id:operation.id,kind:operation.kind,status:operation.status,createdAt:operation.createdAt,...(operation.waitId?{waitId:operation.waitId}:{})}:null};
     }
     // A damaged or incomplete suffix is never evidence. Persist only a
     // diagnostic for the exact still-current operation; do not write another
@@ -512,14 +598,14 @@
     }
     function stopTransition(old) {
       const inFlight=['sending','clicked'].includes(old.phase);
-      return {...old,phase:inFlight?old.phase:'stopped',stopRequested:inFlight,stoppedAt:now(),resumeRequested:false,stoppedReconciliation:null,
+      return {...old,phase:inFlight?old.phase:'stopped',stopRequested:inFlight,stoppedAt:now(),resumeRequested:false,stoppedReconciliation:null,taskWait:null,taskWaitResumeAt:null,
         ...(old.phase==='preparing'||(old.phase==='blocked'&&old.operation?.status==='reserved')?{operation:null,pendingSendKind:null}:{}),
         reason:inFlight?'Остановка после исхода текущей отправки':old.phase==='blocked'?
           'Явно остановлено после неизвестного исхода; проверьте журнал перед новым запуском':'Остановлено пользователем'};
     }
     function canSend(record,tabId,id,operationId,phase) {
       return !!record&&record.id===id&&record.url&&record.operation?.id===operationId&&
-        record.operation.tabId===tabId&&record.phase===phase&&!record.pauseRequested&&!record.stopRequested&&!record.manualPending&&
+        record.operation.tabId===tabId&&record.phase===phase&&now()<record.deadlineAt&&!record.pauseRequested&&!record.stopRequested&&!record.manualPending&&
         !(record.manualSupplementBinding?.startedAt>record.operation.createdAt)&&operationProofCurrent(record);
     }
     async function parkRecovery(record) {
@@ -571,8 +657,8 @@
             reason:'Неподтверждённая отправка пережила перезапуск; автоматический повтор запрещён'};
           await event('blocked',record,record.operation.tabId);
           await save(record);
-        } else if(['preparing','waiting','paused','recovering'].includes(record.phase)&&now()>=record.deadlineAt) {
-          record={...record,phase:'stopped',operation:null,pendingSendKind:null,reason:'Время Goal истекло'};
+        } else if((['preparing','waiting','paused','recovering'].includes(record.phase)||record.taskWait&&record.phase==='blocked'&&record.operation?.status==='reserved')&&now()>=record.deadlineAt) {
+          record={...record,phase:'stopped',operation:null,pendingSendKind:null,taskWait:null,taskWaitResumeAt:null,reason:'Время Goal истекло'};
           await event('stopped',record,null);
           await save(record);
         }
@@ -581,7 +667,15 @@
     }
     async function start({url,tabId,goal,rules,maxContinuations,maxMinutes}) {
       const target=requireUrl(url),config=policy.settings({goal,rules,maxContinuations,maxMinutes});
+      requireTab(tabId);
       const result=await serialize(async()=>{
+        const composer=await readComposer(tabId);
+        if(['armed','intent'].includes(composer?.phase)&&
+            (composer.url===target||composer.url==='https://chatgpt.com/'))
+          throw Object.assign(Error(composer.phase==='intent'
+            ?'Your message is already awaiting Goal confirmation. Do not start another Goal for this chat.'
+            :'Goal is enabled in the message box. Send your objective there, or turn it off before starting here.'),
+            {code:'GOAL_COMPOSER_PENDING'});
         const previous=await read(target);
         requireAvailable(previous);
         const time=now();
@@ -618,6 +712,7 @@
         const current=await read(url);
         if(!current||current.phase!=='preparing'||current.operation?.status!=='reserved'||
             current.stopRequested||current.pauseRequested)return null;
+        if(current.operation.waitId)return null; // Fresh wait proof is mandatory after restart.
         // A persisted refusal survives worker restart; the volatile proof does
         // not. Only bounded recovery may establish a new guarded operation.
         if(!operationProofCurrent(current)){await parkRecovery(current);return null;}
@@ -743,6 +838,10 @@
             }
           }
           let record={...old,phase:'waiting',pauseRequested:false,manualOverride:false,resumeRequested:false,reason:''};
+          if(old.taskWait) {
+            record={...record,pendingSendKind:null,pendingCompletion:null,reason:'Waiting · '+old.taskWait.minutes+' min'};
+            await event('resumed',record,tabId);await save(record);return {record};
+          }
           const pendingKind=old.manualPending?null:old.pendingSendKind||
             (old.pendingCompletion||old.manualOverride||recoveryBlocked?'continuation':null);
           if(pendingKind) {
@@ -779,7 +878,7 @@
     async function retryPreparation({url,tabId,id,operationId,noGrantVerified=false,proofStillCurrent}) {
       const outcome=await serialize(async()=>{
         const record=await read(url),op=record?.operation;
-        if(!proofCurrent(proofStillCurrent)||record?.id!==id||record.phase!=='blocked'||op?.id!==operationId||op.tabId!==tabId||
+        if(!proofCurrent(proofStillCurrent)||record?.id!==id||record.phase!=='blocked'||op?.id!==operationId||op.tabId!==tabId||op.waitId||
             !(op.status==='reserved'||op.status==='intent'&&noGrantVerified===true)||record.pauseRequested||record.stopRequested||record.manualOverride||
             record.manualPending||now()>=record.deadlineAt)return {ok:false};
         const guarded=proofStillCurrent!==undefined;
@@ -798,6 +897,34 @@
         return {ok:true,record:next};
       });
       return {ok:outcome.ok?await deliver(outcome.record):false};
+    }
+    async function matureTaskWait({url,tabId,id,waitId,expectedRecord,proofStillCurrent}) {
+      const result=await serialize(async()=>{
+        const old=await read(url),wait=old?.taskWait;
+        if(typeof proofStillCurrent!=='function'||!proofCurrent(proofStillCurrent)||old?.id!==id||wait?.id!==waitId||
+            JSON.stringify(view(old))!==JSON.stringify(expectedRecord)||old.phase!=='waiting'||old.operation||
+            old.pauseRequested||old.stopRequested||old.manualPending||old.manualOverride||wait.tabId!==tabId||
+            now()<wait.dueAt||now()>=old.deadlineAt||old.continuations>=old.maxContinuations)return null;
+        const next={...old,phase:'preparing',reason:'',taskWaitResumeAt:now(),pendingCompletion:null};
+        next.operation={...operation(next,'continuation',tabId,now()),waitId,recoveryProofRequired:true,queuedResumeFence:old.queuedResumeFence};
+        await event('wait_elapsed',next,tabId,{waitId},{goalCAS:{url:old.url,expected:old,next,fence:old.queuedResumeFence}});
+        recoveryProofs.set(next.operation.id,{url:old.url,proof:proofStillCurrent});
+        return next;
+      });
+      return {ok:!!result&&await deliver(result)};
+    }
+    async function reproveTaskWait({url,tabId,id,operationId,waitId,expectedRecord,proofStillCurrent,noGrantVerified=false}) {
+      const result=await serialize(async()=>{
+        const old=await read(url);
+        if(typeof proofStillCurrent!=='function'||!proofCurrent(proofStillCurrent)||old?.id!==id||!['preparing','blocked'].includes(old.phase)||old.phase==='blocked'&&noGrantVerified!==true||
+            old.operation?.id!==operationId||old.operation.status!=='reserved'||old.operation.waitId!==waitId||
+            old.taskWait?.id!==waitId||old.operation.tabId!==tabId||JSON.stringify(view(old))!==JSON.stringify(expectedRecord)||
+            old.pauseRequested||old.stopRequested||old.manualPending||now()>=old.deadlineAt)return null;
+        const next=old.phase==='blocked'?{...old,phase:'preparing',reason:''}:old;
+        if(next!==old)await save(next);
+        recoveryProofs.set(operationId,{url:old.url,proof:proofStillCurrent});return next;
+      });
+      return {ok:!!result&&await deliver(result)};
     }
     async function check({url,tabId,id,operationId,phase='preparing'}) {
       return serialize(async()=>{
@@ -830,13 +957,24 @@
         return {ok:true};
       });
     }
-    async function report({url,tabId,id,operationId,status,reason='',newPromptKey='',nativeConfirmed=false}) {
+    // A confirmed wait send consumes the old answer's request fence, not a
+    // later manually bound request. Keep that fence until exact confirmation.
+    function confirmedWaitFields(record,op) {
+      if(!op.waitId)return {};
+      const current=record.queuedResumeFence,spent=op.queuedResumeFence;
+      const same=Boolean(current&&spent&&['requestId','startedAt','requestSequence','userId'].every(key=>current[key]===spent[key]));
+      return {taskWait:null,taskWaitResumeAt:null,...(same?{queuedResumeFence:null}:{})};
+    }
+    async function report({url,tabId,id,operationId,status,reason='',newPromptKey='',nativeConfirmed=false,nativeWaitAckRecord=null,nativeWaitAckCheckpoint=null,proofStillCurrent=null}) {
       const result=await serialize(async()=>{
         const record=await read(url);
         if(['clicked','confirmed'].includes(status)&&operationId&&record?.id===id&&record.lastConfirmedOperation?.id===operationId&&
             record.lastConfirmedOperation.tabId===tabId)return {ok:true,alreadyConfirmed:true};
         if(!record||record.id!==id||record.operation?.id!==operationId||
             record.operation.tabId!==tabId)return {ok:false,reason:'Операция Goal изменена'};
+        if(nativeWaitAckRecord!==null&&(JSON.stringify(record)!==JSON.stringify(nativeWaitAckRecord)||
+            typeof proofStillCurrent!=='function'||!proofCurrent(proofStillCurrent)))return {ok:false};
+        if(nativeWaitAckRecord!==null&&JSON.stringify((await storage.get('chatgpt-completion-checkpoint:'+tabId))['chatgpt-completion-checkpoint:'+tabId])!==JSON.stringify(nativeWaitAckCheckpoint))return {ok:false};
         if(status==='clicked') {
           if(!['sending','clicked'].includes(record.phase))return {ok:false};
           const next={...record,phase:'clicked',operation:{...record.operation,status:'clicked'}};
@@ -860,9 +998,10 @@
           const next={...record,phase:stop?'stopped':pause?'paused':'waiting',resumeRequested:false,
             reason:stop?'Остановлено пользователем':pause?'Приостановлено пользователем':'',
             expectedPromptKey:expected,confirmedPromptBinding:null,handoffPending:false,operation:null,
-            lastConfirmedOperation:{id:operationId,tabId},
+            lastConfirmedOperation:{id:operationId,tabId},...confirmedWaitFields(record,record.operation),
             earlyCompletion:stop?null:early,earlyCompletions:[],
             continuations:record.continuations+(record.operation.kind==='continuation'?1:0)};
+          if(nativeWaitAckRecord!==null&&!proofCurrent(proofStillCurrent))return {ok:false};
           await event('confirmed',next,tabId,{operationId,promptKey:newPromptKey});
           await save(next);
           return {ok:true,record:view(next),replay:early&&!stop?early:null};
@@ -909,7 +1048,7 @@
         const last=supplements.at(-1),expired=now()>=old.deadlineAt,stopped=old.phase==='stopped';
         const next={...old,phase:expired||stopped?'stopped':'waiting',reason:expired?'Время Goal истекло':stopped?'Остановлено пользователем':'',operation:null,resumeRequested:false,
           ...(stopped?{stoppedReconciliation:{operationId,promptKey:last?.promptKey||promptKey,userId:last?.userId||userId,...(latest?{userText:latest.userText,userSentAtMs:latest.userSentAtMs}:{})}}:{}),
-          lastConfirmedOperation:{id:operationId,tabId:op.tabId},
+          lastConfirmedOperation:{id:operationId,tabId:op.tabId},...confirmedWaitFields(old,op),
           expectedPromptKey:last?.promptKey||promptKey,confirmedPromptBinding:last?null:{operationId,userId},
           continuations:old.continuations+(op.kind==='continuation'?1:0),
           supplements:[...(old.supplements||[]),...supplements],
@@ -957,14 +1096,17 @@
         return {ok:proofCurrent(proofStillCurrent),record:view(next)};
       });
     }
-    async function completion({url,tabId,completionKey,promptKey,response,nativeVerified,rawExact,userId,nativeMarkerPending=false,verifiedQueuedResumeFence=null,handoffBinding=null,proofStillCurrent=null}) {
+    async function completion({url,tabId,completionKey,promptKey,response,nativeVerified,rawExact,userId,nativeMarkerPending=false,verifiedQueuedResumeFence=null,handoffBinding=null,proofStillCurrent=null,taskWaitEvidence=null,nativeTaskWaitRecord=null}) {
       const target=canonical(url);
-      if(!target||typeof completionKey!=='string'||!completionKey||typeof promptKey!=='string'||
+      if(nativeVerified!==true||!target||typeof completionKey!=='string'||!completionKey||typeof promptKey!=='string'||
           !completionKey.startsWith(promptKey+'|')||typeof response!=='string')return {ok:false};
       const result=await serialize(async()=>{
         if(proofStillCurrent!==null&&!proofCurrent(proofStillCurrent))return {ok:false};
         const record=await read(target);
         if(!record||record.lastCompletionKey===completionKey)return {ok:false};
+        if(nativeTaskWaitRecord!==null&&(JSON.stringify(view(record))!==JSON.stringify(nativeTaskWaitRecord)||
+            !['waiting','paused'].includes(record.phase)||record.operation||record.manualPending||record.handoffPending||
+            record.manualOverride||record.stopRequested||record.expectedPromptKey!==promptKey))return {ok:false};
         const deferred=record.handoffPending&&record.handoffEarlyCompletionDeferred;
         if(deferred&&(nativeVerified!==true||record.handoffTabId!==tabId||userId!==record.handoffAcceptedUserId||
             typeof handoffBinding?.id!=='string'||!handoffBinding.id||handoffBinding.id!==record.handoffId||
@@ -980,7 +1122,7 @@
           const saved=buffered(record,'manualEarlyCompletions','manualEarlyCompletion');
           const previous=saved.find(item=>item.completionKey===completionKey);
           if(previous&&!previous.nativeMarkerPending)return {ok:false};
-          const next={...record,manualEarlyCompletion:null,manualEarlyCompletions:[...saved.filter(item=>item.completionKey!==completionKey),{url:target,tabId,completionKey,promptKey,response,nativeVerified,rawExact,userId,nativeMarkerPending}].slice(-6)};
+          const next={...record,manualEarlyCompletion:null,manualEarlyCompletions:[...saved.filter(item=>item.completionKey!==completionKey),{url:target,tabId,completionKey,promptKey,response,nativeVerified,rawExact,userId,nativeMarkerPending,taskWaitEvidence}].slice(-6)};
           await event('manual_completion_staged',next,tabId,{completionKey,promptKey});
           if(deferred&&!proofCurrent(proofStillCurrent))return {ok:false};
           await save(next);return {ok:true,staged:true};
@@ -994,7 +1136,7 @@
           if(previous&&!previous.nativeMarkerPending)return {ok:false};
           const next={...record,earlyCompletion:null,
             earlyCompletions:[...saved.filter(item=>item.completionKey!==completionKey),{url:target,tabId,completionKey,promptKey,response,
-              nativeVerified,rawExact,userId,nativeMarkerPending}].slice(-6)};
+              nativeVerified,rawExact,userId,nativeMarkerPending,taskWaitEvidence}].slice(-6)};
           await event('completion_staged',next,tabId,{completionKey,promptKey});
           if(deferred&&!proofCurrent(proofStillCurrent))return {ok:false};
           await save(next);
@@ -1015,10 +1157,24 @@
           }
           return {ok:false,pendingMarker:true};
         }
-        const outcome=policy.decision(record,response,rawExact,nativeVerified,now());
-        let next={...record,queuedResumeFence:null,markerPending:null,lastCompletionKey:completionKey,expectedPromptKey:promptKey,
+        let outcome=policy.decision(record,response,rawExact,nativeVerified,now());
+        if(record.taskWait&&outcome==='continue')return {ok:false,pendingWait:true};
+        const requested=policy.taskWaitMinutes(response),evidence=taskWaitEvidence;
+        if(outcome==='continue'&&(requested!==null||evidence)) {
+          if(!evidence||!Number.isInteger(evidence.minutes)||evidence.minutes<1||evidence.minutes>1440||
+              requested!==null&&evidence.minutes!==requested||evidence.completionKey!==completionKey||evidence.promptKey!==promptKey||
+              evidence.userId!==userId||evidence.tabId!==tabId||!/^[a-f0-9]{64}$/.test(evidence.replyDigest||'')||
+              evidence.fence?.userId!==userId||!Number.isSafeInteger(evidence.fence.requestSequence))return {ok:false,pendingWait:true};
+          outcome='wait';
+        }
+        const completedAt=now();
+        let next={...record,...(outcome!=='wait'?{taskWait:null,taskWaitResumeAt:null}:{}),queuedResumeFence:null,markerPending:null,lastCompletionKey:completionKey,expectedPromptKey:promptKey,
           handoffPending:false,handoffEarlyCompletionDeferred:false,earlyCompletion:null,earlyCompletions:[]};
-        if(outcome==='unverified')next={...next,phase:'blocked',reason:'Нативная целостность финального ответа не подтверждена'};
+        if(outcome==='wait')next={...next,phase:record.phase==='paused'?'paused':'waiting',operation:null,pendingCompletion:null,
+          queuedResumeFence:evidence.fence,taskWait:{id:completionKey,completionKey,promptKey,userId,assistantKey:evidence.assistantKey,
+            replyDigest:evidence.replyDigest,minutes:evidence.minutes,startedAt:completedAt,dueAt:completedAt+evidence.minutes*60000,tabId,
+            ...(evidence.nativeOnly===true?{nativeOnly:true,nativeAssistantId:evidence.assistantId,nativeUserSentAtMs:evidence.nativeUserSentAtMs}:{})},
+          reason:record.phase==='paused'?record.reason:'Waiting · '+evidence.minutes+' min'};
         else if(outcome==='blocked')next={...next,phase:'blocked',reason:'Модель ответила точным маркером GOAL_BLOCKED',pendingCompletion:null};
         else if(outcome==='complete')next={...next,phase:'completed',reason:'Модель ответила точным маркером GOAL_COMPLETE'};
         else if(outcome==='budget'||outcome==='deadline')
@@ -1028,10 +1184,10 @@
         if(deferred&&next.operation)next={...next,operation:{...next.operation,recoveryProofRequired:true}};
         if(record.queuedResumeFence&&next.operation)next={...next,operation:{...next.operation,queuedResumeFence:record.queuedResumeFence}};
         const details={completionKey,promptKey,nativeVerified:nativeVerified===true,exactMarker:outcome==='complete',blockedMarker:outcome==='blocked'};
-        if(record.queuedResumeFence) {
+        if(record.queuedResumeFence||outcome==='wait') {
           try {
             await event(outcome==='continue'?'answer_continue':'answer_'+outcome,next,tabId,details,
-              {goalCAS:{url:target,expected:record,next,fence:record.queuedResumeFence}});
+              {goalCAS:{url:target,expected:record,next,fence:record.queuedResumeFence||evidence.fence,waitAcceptance:outcome==='wait'}});
           } catch(error) {
             if(error?.code==='GOAL_FENCE_CHANGED')return {ok:false};
             throw error;
@@ -1045,7 +1201,7 @@
         return {ok:true,record:next,dispatch:next.phase==='preparing'};
       });
       if(result.dispatch)await deliver(result.record);
-      return {ok:result.ok,...(result.pendingMarker?{pendingMarker:true}:{}),record:view(await getRaw(target))};
+      return {ok:result.ok,...(result.pendingMarker?{pendingMarker:true}:{}),...(result.pendingWait?{pendingWait:true}:{}),record:view(await getRaw(target))};
     }
     function pendingManuals(record) {
       return Array.isArray(record?.manualPendingQueue)?record.manualPendingQueue:
@@ -1082,7 +1238,7 @@
         if(!latest||latest.userId!==last.userId||latest.promptKey!==last.promptKey||latest.userText!==last.userText||
             latest.userSentAtMs!==last.userSentAtMs||!fence||fence.requestId!==last.requestId||
             fence.startedAt!==last.startedAt||fence.userId!==last.userId||!Number.isSafeInteger(fence.requestSequence)||fence.requestSequence<1)return {ok:false};
-        const next={...old,phase:'waiting',reason:'',operation:null,manualStartedAt:last.startedAt,
+        const next={...old,phase:'waiting',reason:'',operation:null,taskWait:null,taskWaitResumeAt:null,manualStartedAt:last.startedAt,
           supplements:[...(old.supplements||[]),...supplements.map(item=>({...item,text:item.userText,eventAt:item.startedAt}))],
           manualSupplementBinding:last,expectedPromptKey:last.promptKey,handoffPending:false,handoffEarlyCompletionDeferred:false,manualPending:null,manualPendingQueue:[],
           queuedResumeFence:{requestSequence:fence.requestSequence,requestId:fence.requestId,startedAt:fence.startedAt,userId:fence.userId},
@@ -1133,7 +1289,7 @@
           const pending=[...pendingManuals(record),{tabId,requestId,startedAt,eventAt,text,baselineKey,
             ...(submittedUserId?{submittedUserId}:{}),
             ...(linkTargets!==undefined?{linkTargets}: {})}];
-          const next={...record,phase:inFlight?record.phase:paused?'paused':'waiting',manualStartedAt:startedAt,resumeRequested:false,queuedResumeFence:null,
+          const next={...record,phase:inFlight?record.phase:paused?'paused':'waiting',taskWait:null,taskWaitResumeAt:null,manualStartedAt:startedAt,resumeRequested:false,queuedResumeFence:null,
             manualPending:pending[0],manualPendingQueue:pending,manualOverride:false,markerPending:null,
             pendingCompletion:null,pendingSendKind:null,earlyCompletion:null,earlyCompletions:[],
             ...(!inFlight?{operation:null}:{}),reason:'Подтверждается отправленное дополнение к цели'};
@@ -1145,7 +1301,10 @@
         // Explicit manual Stop remains a pause. Missing/invalid sent-text proof
         // cannot silently change an objective or authorize another send.
         const inFlight=['sending','clicked'].includes(record.phase),reserved=record.phase==='preparing'&&record.operation?.status==='reserved';
-        const next={...record,phase:inFlight?record.phase:'paused',pauseRequested:inFlight,manualOverride:!inFlight,
+        // A native Stop may race the send ACK. Retain the manual intervention
+        // through that ACK so explicit Resume checks idle and continues the
+        // interrupted answer; the in-flight operation remains untouched.
+        const next={...record,phase:inFlight?record.phase:'paused',pauseRequested:inFlight,manualOverride:true,
           ...(Number.isFinite(startedAt)&&startedAt>0?{manualStartedAt:Math.max(record.manualStartedAt||0,startedAt)}:{}),
           ...(reserved?{pendingSendKind:record.operation.kind,operation:null}:{}),
           reason:inFlight?'Ожидается исход отправки; ручное действие имеет приоритет':'Пауза: ручная отправка пользователя'};
@@ -1173,7 +1332,7 @@
         if(queuedResumeFence&&(queuedResumeFence.requestId!==requestId||queuedResumeFence.startedAt!==startedAt||
             queuedResumeFence.userId!==userId||!Number.isSafeInteger(queuedResumeFence.requestSequence)||queuedResumeFence.requestSequence<1))return {ok:false};
         if((old.supplements||[]).some(item=>item.userId===userId||item.requestId===requestId))return {ok:false};
-        const supplement={...binding,text:pending.text,eventAt:pending.eventAt,baselineKey:pending.baselineKey};
+        const supplement={...binding,sourceUrl:target,text:pending.text,eventAt:pending.eventAt,baselineKey:pending.baselineKey};
         const remaining=pendingManuals(old).slice(1);
         const early=remaining.length?null:buffered(old,'manualEarlyCompletions','manualEarlyCompletion').find(item=>item.userId===userId&&item.promptKey===promptKey)||null;
         const fenced=!!old.operation||old.phase==='blocked',paused=old.phase==='paused'||old.pauseRequested;
@@ -1240,15 +1399,30 @@
         await event('stopped',next,tabId);await save(next);return {ok:true,record:view(next)};
       });
     }
-    async function retry({url,tabId,kind,promptKey,attemptId,goalHandoff=false}) {
+    async function retry({url,tabId,kind,promptKey,attemptId,goalHandoff=false,expectedRecord,retryProof,queuedResumeFence,nativeVerified,proofStillCurrent}) {
       const target=canonical(url);
       if(!target)return;
-      await serialize(async()=>{
+      return serialize(async()=>{
         const record=await read(target);
         const recoveredBlock=record?.phase==='blocked'&&!record.operation&&
           record.reason==='Восстановление запроса завершилось ошибкой'&&['retry.confirmed','retry.preparation_recovered'].includes(kind);
         if(!record||!['waiting','recovering','paused'].includes(record.phase)&&!recoveredBlock)return;
         if(kind==='retry.confirmed'&&(record.stopRequested||record.pauseRequested||record.manualPending||record.operation||record.manualOverride||now()>=record.deadlineAt))return;
+        const fenced=kind==='retry.confirmed'&&record.queuedResumeFence;
+        if(fenced) {
+          const p=retryProof,f=queuedResumeFence,old=record.queuedResumeFence;
+          if(nativeVerified!==true||typeof proofStillCurrent!=='function'||!proofCurrent(proofStillCurrent)||
+              JSON.stringify(view(record))!==JSON.stringify(expectedRecord)||!p||!f||
+              JSON.stringify(p.priorFence)!==JSON.stringify(old)||p.priorPromptKey!==record.expectedPromptKey||
+              p.promptKey!==promptKey||p.priorUserId!==old.userId||typeof p.operationId!=='string'||!p.operationId||
+              typeof p.userText!=='string'||!p.userText.trim()||p.userText.length>10000||
+              typeof f.userId!=='string'||!f.userId||f.userId===old.userId||p.userId!==f.userId||
+              typeof f.requestId!=='string'||!f.requestId||p.requestId!==f.requestId||p.startedAt!==f.startedAt||Number(attemptId)!==f.startedAt||
+              !Number.isFinite(f.startedAt)||f.startedAt<=old.startedAt||!policy.nativeTimeMatches(p.userSentAtMs,f.startedAt)||
+              !Number.isSafeInteger(f.requestSequence)||f.requestSequence<=old.requestSequence||p.requestSequence!==f.requestSequence||
+              !Number.isSafeInteger(p.planSequence)||p.planSequence<=old.requestSequence||p.planSequence>=f.requestSequence||
+              !Number.isSafeInteger(p.confirmedSequence)||p.confirmedSequence<=f.requestSequence)return {ok:false};
+        }
         // Journal delivery and Goal writes use different queues. Recheck the
         // request fence here, after serialization: an accepted old callback
         // may arrive after a manual send or a newly started Goal.
@@ -1262,12 +1436,15 @@
         if(kind==='retry.preparation_recovered')next={...record,phase:'recovering',reason:''};
         if(kind==='retry.planned')next={...record,phase:record.phase==='paused'?'paused':'recovering'};
         if(kind==='retry.confirmed'&&typeof promptKey==='string'&&promptKey.startsWith(new URL(target).pathname+'|'))
-          next={...record,phase:record.phase==='paused'?'paused':'waiting',expectedPromptKey:promptKey,resumeRequested:false,reason:''};
+          next={...record,phase:record.phase==='paused'?'paused':'waiting',expectedPromptKey:promptKey,resumeRequested:false,reason:'',
+            taskWait:null,taskWaitResumeAt:null,...(fenced?{queuedResumeFence:{...queuedResumeFence}}:{})};
         if(['retry.failed','retry.blocked','draft.restore_failed'].includes(kind))
           next={...record,phase:record.phase==='paused'||record.pauseRequested?'paused':'blocked',reason:'Восстановление запроса завершилось ошибкой'};
         if(next===record)return;
         await event('recovery',next,tabId,{recoveryKind:kind});
+        if(fenced&&(!proofCurrent(proofStillCurrent)||JSON.stringify(await read(target))!==JSON.stringify(record)))return {ok:false};
         await save(next);
+        return {ok:true,record:view(next)};
       });
     }
     // A failed ordinary retry is recoverable through the native new-chat
@@ -1298,7 +1475,7 @@
             old.stopRequested||old.pauseRequested||old.manualPending||old.manualOverride||now()>=old.deadlineAt||
             witness.startedAt<=old.operation.createdAt||(old.supplements||[]).some(x=>x.requestId===witness.requestId||x.userId===witness.userId))return {ok:false};
         const supplement={...witness,tabId,text:witness.userText,eventAt:witness.startedAt};
-        const next={...old,phase:'handoff',preHandoffPhase:'recovering',handoffId,handoffTabId:tabId,
+        const next={...old,phase:'handoff',taskWait:null,taskWaitResumeAt:null,preHandoffPhase:'recovering',handoffId,handoffTabId:tabId,
           operation:null,reason:'',recoveredUnsentOperationId:operationId,
           supplements:[...(old.supplements||[]),supplement],manualSupplementBinding:supplement,
           manualStartedAt:witness.startedAt,expectedPromptKey:witness.promptKey};
@@ -1347,7 +1524,7 @@
         }
         if(!['waiting','paused','recovering'].includes(record.phase)&&!recoveryBlocked)throw Error('Goal отправляет сообщение; handoff остановлен');
         if(preflight)return {ok:true,required:true,goalId:record.id,claimed:false};
-        const next={...record,preHandoffPhase:recoveryBlocked?'recovering':record.phase,phase:'handoff',handoffId,handoffTabId:tabId};
+        const next={...record,preHandoffPhase:recoveryBlocked?'recovering':record.phase,phase:'handoff',taskWait:null,taskWaitResumeAt:null,handoffId,handoffTabId:tabId};
         await event('handoff_begin',next,tabId,{handoffId});
         await save(next);
         return {ok:true,required:true,goalId:record.id,claimed:true};
@@ -1430,7 +1607,7 @@
         // Keep one compact final proof per native user id; no assistant text is
         // needed beyond the exact marker for policy.decision().
         const compact={url:target,tabId,completionKey,promptKey,
-          response:policy.terminalMarker(response,rawExact,nativeVerified)?response:'',nativeVerified,rawExact,userId,nativeMarkerPending};
+          response:policy.terminalMarker(response,rawExact,nativeVerified)?response:policy.taskWaitMinutes(response)!==null?'TASK_WAIT '+policy.taskWaitMinutes(response):'',nativeVerified,rawExact,userId,nativeMarkerPending};
         const index=saved.findIndex(item=>item.userId===userId);
         const candidates=index<0?[...saved,compact]:saved.map((item,i)=>i===index?compact:item);
         if(candidates.length>256) {
@@ -1496,7 +1673,11 @@
           .find(item=>item.userId===acceptedUserId&&item.url===target)||null;
         const moved={...old,phase:'moved',reason:'Цель перенесена в '+target,
           operation:null,handoffEarlyCompletion:null,handoffEarlyCompletions:[]};
+        // The accepted successor has its own request identity. Keep the old
+        // fence on the moved source for audit, not on the new conversation.
+        // Deferred acceptance still requires the exact target native proof.
         const next={...old,url:target,phase:old.preHandoffPhase==='paused'?'paused':'waiting',
+          ...(old.queuedResumeFence?{queuedResumeFence:null}:{}),
           reason:'',expectedPromptKey:null,handoffPending:true,handoffAcceptedUserId:acceptedUserId,
           handoffEarlyCompletionDeferred:deferEarlyCompletion===true,
           operation:null,pendingCompletion:null,earlyCompletion:retained,earlyCompletions:[],
@@ -1515,7 +1696,18 @@
       if(early&&deferEarlyCompletion!==true)await completion(early);
     }
 
-    return Object.freeze({diagnostics:()=>({pending:pendingTasks,stage:queueStage}),get,recordJournalRecoveryFailure,start,composerGet,composerObserve,composerObserveBlockedRequest,composerArm,composerDisarm,composerIntent,composerRequest,composerObserveOrigin,composerFollowup,composerBind,composerRestore,restoreBoundHandoff,recoverTab,control,resumeObserved,resumeWithSupplements,expireQueuedResume,rebindPrompt,retryPreparation,check,intent,authorize,report,recoverAcknowledgement,clearStoppedPreparation,adoptObservedManuals,completion,manual,manualBind,retry,handoffBegin,contextSnapshot,handoffAfterUnsent,handoffFailed,handoffPreparationReady,handoffSourceCompleted,handoffConfirm,handoffRetryBind,stageHandoffCompletion,
+    async function acceptNativeTaskWait(input) {
+      const minutes=input?.taskWaitEvidence?.minutes;
+      if(input?.taskWaitEvidence?.nativeOnly!==true||input.response!=='TASK_WAIT '+minutes||
+          !Number.isInteger(minutes)||minutes<1||minutes>1440||input.rawExact!==false||
+          input.nativeMarkerPending!==false||typeof input.proofStillCurrent!=='function'||
+          typeof input.taskWaitEvidence.assistantId!=='string'||!input.taskWaitEvidence.assistantId)return {ok:false};
+      // This entry can record only a wait (or the existing exhausted budget),
+      // never a terminal marker or ordinary completed-answer continuation.
+      if(!input.nativeTaskWaitRecord)return {ok:false};
+      return completion({...input,nativeVerified:true});
+    }
+    return Object.freeze({diagnostics:()=>({pending:pendingTasks,stage:queueStage}),get,recordJournalRecoveryFailure,start,composerGet,composerObserve,composerObserveBlockedRequest,composerArm,composerDisarm,composerIntent,composerRequest,composerObserveOrigin,composerFollowup,composerBind,composerRestore,restoreBoundHandoff,recoverTab,control,resumeObserved,resumeWithSupplements,expireQueuedResume,rebindPrompt,retryPreparation,matureTaskWait,reproveTaskWait,check,intent,authorize,report,recoverAcknowledgement,clearStoppedPreparation,adoptObservedManuals,completion,acceptNativeTaskWait,manual,manualBind,retry,handoffBegin,contextSnapshot,handoffAfterUnsent,handoffFailed,handoffPreparationReady,handoffSourceCompleted,handoffConfirm,handoffRetryBind,stageHandoffCompletion,
       context:async url=>{const record=await getRaw(url);return record&&(!['moved','completed','stopped','blocked'].includes(record.phase)||retryBlockedForHandoff(record))?policy.handoffText(record):'';}});
   }
   const api=Object.freeze({create});

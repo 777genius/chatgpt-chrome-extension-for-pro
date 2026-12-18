@@ -8,13 +8,15 @@ const start=worker.indexOf('const ERROR_RECHECK_ALARM='),end=worker.indexOf('chr
 assert.ok(start>=0&&end>start,'browser-owned periodic scanner must be installed');
 const url='https://chatgpt.com/c/late-fixture';
 for(const existing of [null,{periodInMinutes:5}]) {
- let alarmListener:((alarm:any)=>void)|undefined,release!:()=>void;
+ let alarmListener:((alarm:any)=>void)|undefined,release!:()=>void,waitPumps=0,tokenChecks=0;
  const gate=new Promise<void>(resolve=>{release=resolve;}),sent:any[]=[],created:any[]=[];
  const tabs=[{id:1,url,status:'complete'},{id:2,url:'https://chatgpt.com/c/another',status:'complete'},
   {id:3,url,status:'complete',discarded:true},{id:4,url,status:'complete',frozen:true},
   {id:5,url,status:'loading'},{id:6,url:'https://example.test/c/foreign',status:'complete'},
   {id:7,url:'https://chatgpt.com/',status:'complete'}];
- const ctx=createContext({URL,Promise,console,setTimeout,clearTimeout,chrome:{alarms:{get:async()=>existing,create:(...args:any[])=>{created.push(args);},
+ const ctx=createContext({URL,Promise,console,setTimeout,clearTimeout,
+  TASK_WAIT_ALARM:'chatgpt-goal-task-wait',pumpTaskWaits:async()=>{waitPumps++;},revokeClosedHandoffTokens:async()=>{tokenChecks++;},
+  chrome:{alarms:{get:async()=>existing,create:(...args:any[])=>{created.push(args);},
   onAlarm:{addListener:(fn:(a:any)=>void)=>{alarmListener=fn;}}},tabs:{query:async()=>tabs,
   sendMessage:async(id:number,message:any)=>{sent.push({id,message});if(id===2)throw Error('Content context unavailable');await gate;return {ok:true};}}}});
  runInContext(readFileSync('extension/goal-policy.js','utf8'),ctx);
@@ -26,6 +28,12 @@ for(const existing of [null,{periodInMinutes:5}]) {
  alarmListener!({name:'chatgpt-periodic-error-recheck'});await nextTurn();
  assert.deepEqual(sent.map(x=>x.id),[1,2],'only loaded unfrozen saved chats receive an observation tick');
  assert.deepEqual(structuredClone(sent[0].message),{type:'CHATGPT_ERROR_RECHECK',url});
+ assert.equal(waitPumps,1,'the existing periodic alarm also backs up Goal waits');
+ assert.equal(tokenChecks,1,'the periodic wake checks orphaned unused tokens before pumping waits');
+ alarmListener!({name:'chatgpt-goal-task-wait'});await nextTurn();
+ assert.equal(waitPumps,2,'the dedicated wait alarm wakes the Goal coordinator');
+ assert.equal(tokenChecks,1,'a dedicated wait wake does not add a separate maintenance cycle');
+ assert.equal(sent.length,2,'a wait alarm does not start another error scan');
  alarmListener!({name:'chatgpt-periodic-error-recheck'});await nextTurn();assert.equal(sent.length,2,'overlapping ticks share one observation pass');
  release();await nextTurn();await nextTurn();
  alarmListener!({name:'chatgpt-periodic-error-recheck'});await nextTurn();
@@ -34,7 +42,7 @@ for(const existing of [null,{periodInMinutes:5}]) {
 // A permanently unresponsive renderer cannot stop every later browser tick.
 {
  let alarm!:(a:any)=>void,nextTimer=0;const timers=new Map<number,()=>void>(),sent:number[]=[];
- const ctx=createContext({URL,Promise,console,
+ const ctx=createContext({URL,Promise,console,TASK_WAIT_ALARM:'chatgpt-goal-task-wait',pumpTaskWaits:async()=>{},revokeClosedHandoffTokens:async()=>{},
   setTimeout:(fn:()=>void,delay:number)=>{assert.equal(delay,3000);timers.set(++nextTimer,fn);return nextTimer;},
   clearTimeout:(id:number)=>timers.delete(id),
   chrome:{alarms:{get:async()=>({periodInMinutes:5}),create:()=>{},onAlarm:{addListener:(fn:typeof alarm)=>{alarm=fn;}}},
@@ -70,11 +78,11 @@ for(const existing of [null,{periodInMinutes:5}]) {
 {
  const prompt='/c/late-fixture|turn:0:user',alert={isConnected:true,querySelector:()=>null};
  const state:any={failures:[],blocked:false,lastAttempt:'',remainingRetries:1},sent:any[]=[],replies:any[]=[];
- let now=100000,banner=false;
+ let now=100000,banner=false,titleChecks=0,goalChecks=0;
  class ClockDate extends Date {static override now(){return now;}}
  const ctx=createContext({Date:ClockDate,Number,Map,Set,location:{href:url,pathname:'/c/late-fixture'},document:{title:'Fixture',querySelectorAll:()=>[alert]},
   ChatGPTHandoffTitle:{chatUrl:(s:string)=>s},runtimeAvailable:()=>true,retryStateReady:()=>true,
-  stopContext:()=>{},replacingDraft:false,pendingDrafts:new Map(),errorScanTimer:null,
+  stopContext:()=>{},recoverGoalState:async()=>{goalChecks++;},renameHandoff:async()=>{titleChecks++;},replacingDraft:false,pendingDrafts:new Map(),errorScanTimer:null,
   currentErrors:()=>banner?[alert]:[],errorTextForAlert:()=> 'Delivery failed',latestPromptSnapshot:()=>({promptKey:prompt}),
   recoveryFirstSeen:new Map(),visibleErrors:new Set(),retryState:()=>state,watchToken:0,answerWaitSlot:{cancel(){}},
   RECOVERY_GRACE_MS:3000,RETRY_WINDOW_MS:120000,ERROR_SELECTOR:'aside',normalize:(x:string)=>x,
@@ -87,13 +95,15 @@ for(const existing of [null,{periodInMinutes:5}]) {
  const a=content.indexOf("    if(message?.type==='CHATGPT_ERROR_RECHECK')"),b=content.indexOf("    if(message?.type==='CHATGPT_HANDOFF_NAVIGATION_READY')",a);
  runInContext('function tick(message,sendResponse){'+content.slice(a,b)+'}',ctx);
  const tick=(target=url)=>ctx.tick({type:'CHATGPT_ERROR_RECHECK',url:target},(r:any)=>replies.push(r));
- tick();assert.equal(sent.length,0);
+ tick();assert.equal(sent.length,0);assert.equal(goalChecks,1,'background tick rediscovers pending Goal replies');assert.equal(titleChecks,1,'background tick also checks deferred title readiness');
  now+=8*60*60*1000;banner=true;tick();await nextTurn();
  assert.equal(sent.length,1,'an error appearing hours later reaches the existing guarded retry once');
  for(let i=0;i<5;i++){now+=300000;tick();}await nextTurn();
  assert.equal(sent.length,1,'periodic observation never resets same-request dedupe');
  assert.equal(state.remainingRetries,0,'ticks do not renew the retry budget');
+ const beforeForeignTitleCheck=titleChecks,beforeForeignGoalCheck=goalChecks;
  tick('https://chatgpt.com/c/foreign');assert.equal(replies.at(-1).ok,false,'foreign-route ticks cannot scan this page');
+ assert.equal(titleChecks,beforeForeignTitleCheck,'foreign-route tick cannot rename this page');assert.equal(goalChecks,beforeForeignGoalCheck,'foreign-route tick cannot recover another Goal');
  ctx.manuallyStoppedRequest={url,requestId:'failed-request',startedAt:100000};
  ctx.visibleErrors.clear();tick();await nextTurn();assert.equal(sent.length,1,'a trusted manual Stop remains fenced');
  ctx.manuallyStoppedRequest=null;ctx.visibleErrors.clear();state.lastAttempt='';state.blocked=true;

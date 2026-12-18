@@ -9,7 +9,7 @@ function completionCheckpointChange(tabId,change){
   const prior=completionCheckpointWrites.get(tabId)||Promise.resolve();
   const next=prior.catch(()=>{}).then(async()=>{
     const key=completionCheckpointKey(tabId),record=(await chrome.storage.local.get(key))[key]||null;
-    const result=change(record);
+    const result=await change(record);
     if(result.record)await chrome.storage.local.set({[key]:result.record});
     return result.value;
   });
@@ -18,6 +18,57 @@ function completionCheckpointChange(tabId,change){
   return next;
 }
 function completionCheckpointRead(tabId){return completionCheckpointChange(tabId,record=>({value:record}));}
+function completionCheckpointJournalAnchor(tabId,{requestId,startedAt,sequence}) {
+  if(!requestId||!Number.isFinite(startedAt)||!Number.isSafeInteger(sequence)||sequence<1)return Promise.resolve(false);
+  return completionCheckpointChange(tabId,current=>{
+    if(!current||current.requestId!==requestId||current.startedAt!==startedAt||current.requestSequence&&current.requestSequence!==sequence)return {value:false};
+    return {record:{...current,requestSequence:sequence},value:true};
+  });
+}
+// A failed notice is observation metadata, never a prompt or send grant.
+// Only a positively failed output with its exact terminal status may reopen
+// completion observation. Consuming that witness precedes every new output.
+function completionNotificationRetryEvidence(record,view) {
+  const delivery=record?.notificationDelivery,failed=delivery?.failedStatus,status=view?.status;
+  return record?.state==='active'&&view?.url===record.url&&delivery?.failed===true&&
+    Number.isInteger(delivery.attempts)&&delivery.attempts>0&&delivery.attempts<3&&
+    typeof record.promptKey==='string'&&record.promptKey&&typeof delivery.completionKey==='string'&&
+    delivery.completionKey.startsWith(record.promptKey+'|')&&['success','error'].includes(failed?.kind)&&
+    status?.kind===failed.kind&&status.eventAt===failed.eventAt&&
+    typeof failed.receipt?.epoch==='string'&&Number.isSafeInteger(failed.receipt?.order)&&failed.receipt.order>0&&
+    status.receipt?.epoch===failed.receipt.epoch&&status.receipt?.order===failed.receipt.order;
+}
+function completionNotificationRequestMatches(record,binding) {
+  return record?.state==='active'&&record.url===binding.url&&record.startedAt===binding.startedAt&&
+    (record.requestId||null)===(binding.requestId||null);
+}
+function completionCheckpointNotificationStart(tabId,binding,view) {
+  return completionCheckpointChange(tabId,current=>{
+    if(!current)return {value:{ok:true,legacy:true}};
+    if(!completionNotificationRequestMatches(current,binding))return {value:{ok:false}};
+    const prior=current.notificationDelivery;
+    // First delivery already passed exact request/checkpoint admission in
+    // the worker. An earlier stream error may legitimately precede its final.
+    if(prior&&(prior.completionKey!==binding.completionKey||prior.failed!==true||
+        !Number.isInteger(prior.attempts)||prior.attempts<1||prior.attempts>=3||
+        !completionNotificationRetryEvidence(current,view)))return {value:{ok:false}};
+    const attempts=(prior?.attempts||0)+1;
+    return {record:{...current,notificationDelivery:{completionKey:binding.completionKey,attempts,failed:false,failedStatus:null}},
+      value:{ok:true,attempts}};
+  });
+}
+function completionCheckpointNotificationFailed(tabId,binding,view) {
+  if(binding.legacy)return Promise.resolve(false);
+  return completionCheckpointChange(tabId,current=>{
+    const delivery=current?.notificationDelivery,status=view?.status;
+    if(!completionNotificationRequestMatches(current,binding)||delivery?.completionKey!==binding.completionKey||
+        delivery.attempts!==binding.attempts||delivery.failed!==false)return {value:false};
+    const failedStatus=['success','error'].includes(status?.kind)&&Number.isFinite(status.eventAt)&&
+      typeof status.receipt?.epoch==='string'&&Number.isSafeInteger(status.receipt?.order)&&status.receipt.order>0?
+      {kind:status.kind,eventAt:status.eventAt,receipt:status.receipt}:null;
+    return {record:{...current,notificationDelivery:{...delivery,failed:true,failedStatus}},value:Boolean(failedStatus)&&delivery.attempts<3};
+  });
+}
 function completionCheckpointIntent(tabId,intent){
   if(typeof intent.url!=='string'||typeof intent.baselineKey!=='string'||!Number.isFinite(intent.at))return Promise.resolve(false);
   return completionCheckpointChange(tabId,current=>({record:{...current,schema:1,pendingIntent:{url:intent.url,baselineKey:intent.baselineKey,at:intent.at}},value:true}));
@@ -26,9 +77,18 @@ function completionCheckpointStart(tabId,request){
   return completionCheckpointChange(tabId,current=>{
     if(current?.startedAt>request.startedAt||current?.startedAt===request.startedAt&&current.requestId===request.requestId)return {value:current};
     const intent=current?.pendingIntent;
-    const matches=intent&&intent.url===request.url&&request.startedAt>=intent.at&&request.startedAt-intent.at<=10000;
-    const record={schema:1,state:'active',url:request.url,startedAt:request.startedAt,attemptId:String(request.startedAt),requestId:request.requestId||null,
-      baselineKey:matches?intent.baselineKey:null,promptKey:'',httpCompleted:false};
+    const freshIntent=intent&&request.startedAt>=intent.at&&request.startedAt-intent.at<=10000;
+    // A missing document URL may report ROOT for a saved-chat send. Recover
+    // observation routing only from its exact trusted intent + captured wire
+    // identity; the original document source and send receipt stay unchanged.
+    const savedIntent=freshIntent&&request.url==='https://chatgpt.com/'&&request.requestSourceUrl==='https://chatgpt.com/'&&
+      /^https:\/\/chatgpt\.com\/c\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(request.wireSourceUrl||'')&&
+      typeof request.submittedUserId==='string'&&/^[a-z0-9-]{16,64}$/i.test(request.submittedUserId)&&intent.url===request.wireSourceUrl;
+    const url=savedIntent?intent.url:request.url,matches=freshIntent&&intent.url===url;
+    const record={schema:1,state:'active',url,startedAt:request.startedAt,attemptId:String(request.startedAt),requestId:request.requestId||null,
+      baselineKey:matches?intent.baselineKey:null,promptKey:'',httpCompleted:false,
+      ...(completionCheckpointUrl(request.requestSourceUrl)?{requestSourceUrl:completionCheckpointUrl(request.requestSourceUrl)}:{}),
+      ...(typeof request.submittedUserId==='string'&&/^[a-z0-9-]{16,64}$/i.test(request.submittedUserId)?{submittedUserId:request.submittedUserId}:{})};
     return {record,value:record};
   });
 }

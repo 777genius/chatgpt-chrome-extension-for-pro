@@ -17,7 +17,7 @@ function fixture() {
   latestRequestReceipt:async()=>structuredClone(request),inspectCompletedTurn:function(){},ChatGPTGoalPolicy:{canonical:(v:string)=>v===url?url:''},
   chrome:{storage:{local:{get:async(key:string)=>({[key]:structuredClone(data[key])})}},tabs:{get:async()=>({id:7,url:live})},
    scripting:{executeScript:async(options:Value)=>{probes.push(options);const result=structuredClone(native);afterProbe?.();return [{result}];}}}});
- runInContext(helper,context);
+ runInContext(readFileSync('extension/goal-policy.js','utf8'),context);runInContext(helper,context);
  const args={url,tabId:7,id:'goal',operationId:'operation',requestId:'actual-request',startedAt:1100};
  return {data,reports,probes,args,completions,proofReads:()=>proofReads,failProof:()=>{proofError=new Error('Full journal unavailable');},onProof:(fn:()=>void)=>{onProof=fn;},setProof:(value:Value)=>{proof=value;},record:()=>data['chatgpt-goal:'+url],native,setRequest:(v:Value|null)=>{request=v;},route:(v:string)=>{live=v;},onProbe:(fn:()=>void)=>{afterProbe=fn;},run:(patch:Value={})=>{context.args={...args,...patch};return runInContext('confirmNativeGoalSend(args)',context) as Promise<Value>;}};
 }
@@ -137,4 +137,10 @@ for(const scenario of ['native-user','native-text','new-request','route','operat
  });
  assert.equal((await h.run()).ok,false,scenario+' changed while historical proof was loading');
  assert.equal(h.proofReads(),1);assert.equal(h.probes.length,2);assert.equal(h.reports.length,0);
+}
+
+for(const [offset,accepted] of [[10000,true],[10001,false],[NaN,false]] as const) {
+ const h=fixture();h.native.userSentAtMs=1100+offset;
+ assert.equal((await h.run()).ok,accepted,'live ACK uses the shared finite native clock boundary');
+ assert.equal(h.reports.length,accepted?1:0);
 }

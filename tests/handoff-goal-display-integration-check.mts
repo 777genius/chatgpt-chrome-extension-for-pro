@@ -46,13 +46,13 @@ for(const phase of ['waiting','paused']) {
  assert.equal(data[targetKey].phase,phase);assert.equal(data[targetKey].handoffPending,true);
  assert.equal(banner().hidden,false,'confirmed Goal is visible above the composer');
  assert.match(banner().textContent!,/Complete the synthetic objective/);
- assert.equal(toggle().getAttribute('aria-checked'),'true');
+ assert.equal(toggle().getAttribute('aria-checked'),String(phase!=='paused'),'the switch reflects the preserved pause state');
  assert.equal((document.querySelector('[aria-label="Resume Goal"]') as HTMLElement).hidden,phase!=='paused');
  assert.equal(messages.length,0,'display and transfer do not independently send');
  assert.equal(events.filter(e=>e.kind==='goal.handoff_confirmed').length,1);
  inline.dispose();inline=makeBanner();await tick();
  assert.equal(banner().hidden,false,'the same target Goal appears again after UI reload');
  assert.match(banner().textContent!,/Complete the synthetic objective/);
- assert.equal(toggle().getAttribute('aria-checked'),'true');inline.dispose();
+ assert.equal(toggle().getAttribute('aria-checked'),String(phase!=='paused'),'UI reload retains the paused switch and the same Goal');inline.dispose();
 }
 console.log('Handoff Goal display: confirmed original objective, limits and pause state render and survive UI reload without extra sends.');

@@ -81,6 +81,14 @@ const goalPhases={
   paused:'Paused',completed:'Completed',
   blocked:'Needs attention',stopped:'Stopped',moved:'Moved to a new chat'
 };
+function taskWaitLabel(record) {
+  if(record?.stopRequested)return 'Stopping';
+  if(record?.pauseRequested)return 'Pausing';
+  const due=record?.taskWait?.dueAt;
+  if(!Number.isFinite(due))return 'Waiting';
+  const seconds=Math.max(0,Math.ceil((due-Date.now())/1000));
+  return seconds?'Waiting · '+String(Math.floor(seconds/60)).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0')+' left':'Ready to continue';
+}
 function showGoal(record) {
   goalRecord=record;
   const active=!!record&&!['completed','blocked','stopped','moved'].includes(record.phase);
@@ -95,7 +103,7 @@ function showGoal(record) {
     goalUi.rules.value=record.rules||'';
     goalUi.max.value=String(record.maxContinuations);
     goalUi.minutes.value=String(record.maxMinutes);
-    const parts=[goalPhases[record.phase]||record.phase,
+    const parts=[record.taskWait&&record.phase==='waiting'?taskWaitLabel(record):goalPhases[record.phase]||record.phase,
       record.continuations+' / '+record.maxContinuations+' follow-ups',
       'Until '+new Date(record.deadlineAt).toLocaleString()];
     if(record.operation&&['stopped','blocked'].includes(record.phase))parts.push('A previous message is still unconfirmed. Open another chat to start a new goal.');
@@ -162,3 +170,12 @@ retryForm.addEventListener('submit',async event=>{
     retrySave.disabled=false;
   }
 });
+
+// Display-only countdown; scheduling remains owned by the durable Goal worker.
+const goalWaitTick=globalThis.setInterval?.(()=>{
+  if(!goalBusy&&goalRecord?.phase==='waiting'&&goalRecord.taskWait) {
+    const status=goalUi.status.textContent||'';
+    goalUi.status.textContent=status.replace(/^(?:Waiting(?: · \d+:\d{2} left)?|Ready to continue|Pausing|Stopping)/,taskWaitLabel(goalRecord));
+  }
+},1000);
+globalThis.addEventListener?.('pagehide',()=>{if(goalWaitTick!=null)globalThis.clearInterval?.(goalWaitTick);},{once:true});

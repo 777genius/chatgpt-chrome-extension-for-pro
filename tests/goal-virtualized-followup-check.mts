@@ -13,7 +13,7 @@ const ingress=journal.slice(journal.indexOf('const journalIngressByTab ='),journ
 const listenerAt=worker.indexOf('chrome.runtime.onMessage.addListener');
 const broker=worker.slice(listenerAt,worker.indexOf('chrome.tabs.onRemoved.addListener',listenerAt));
 
-async function fixture(retainedBaseline=false) {
+async function fixture(retainedBaseline=false,unknownAck=false) {
  const data:Value={},events:Value[]=[],dispatches:Value[]=[];
  const meta:Value={sequence:0,startedAt:1,active:{}};let time=1000,id=0,live=url,probes=0,onProbe:((count:number)=>void)|null=null;
  let listener!:(message:Value,sender:Value,respond:(value:Value)=>void)=>unknown;
@@ -38,7 +38,11 @@ async function fixture(retainedBaseline=false) {
  time=2000;await append({kind:'request.started',operationId:op.id,requestId:'baseline-request',eventAt:2000});
  time=2100;await append({kind:'send.dispatched',operationId:op.id,requestedText:op.text,text:op.text});
  await store.report({url,tabId:7,id:record.id,operationId:op.id,status:'clicked'});
- time=2200;await store.report({url,tabId:7,id:record.id,operationId:op.id,status:'confirmed',newPromptKey:path+'|baseline:0:user'});
+ time=2200;
+ if(unknownAck) {
+  await store.report({url,tabId:7,id:record.id,operationId:op.id,status:'blocked',reason:'Synthetic lost acknowledgement'});
+  await store.control({action:'stop',url,tabId:7});
+ } else await store.report({url,tabId:7,id:record.id,operationId:op.id,status:'confirmed',newPromptKey:path+'|baseline:0:user'});
  const rows=[{id:'baseline',at:2000,text:op.text},{id:'manual-one',at:50000.5,text:'First exact clarification'},
   {id:'manual-two',at:80000.75,text:'Second exact clarification'}];
  const entries:Value[]=rows.map((row,index)=>({id:row.id,conversationId:'virtualized-followup-fixture',isMostRecentTurn:index===2,isReadOnly:false,
@@ -54,6 +58,7 @@ async function fixture(retainedBaseline=false) {
  time=100000;runInContext(helper,ctx);
  runInContext(worker.slice(worker.indexOf('function handoffKey(tabId)'),worker.indexOf('async function recoverHandoffAfterUnsentGoal(')),ctx);
  runInContext(worker.slice(worker.indexOf('async function handleHandoffMessage('),worker.indexOf('async function recoverNativeComposerGoal(')),ctx);
+ runInContext(worker.slice(worker.indexOf('async function reconcileStoppedGoalPreparation('),worker.indexOf('async function reconcileQueuedGoalResume(')),ctx);
  runInContext(worker.slice(worker.indexOf('async function bindNativeManualSupplement('),listenerAt),ctx);runInContext(broker,ctx);
  return {data,events,dispatches,entries,document,receipt,meta,ctx,op,route:(value:string)=>{live=value;},onProbe:(fn:(count:number)=>void)=>{onProbe=fn;},
   call:(message:Value)=>new Promise<Value>(resolve=>listener(message,{tab:{id:7,url},frameId:0},resolve)),
@@ -135,4 +140,52 @@ for(const scenario of ['unknown-baseline','missing-confirmation','wrong-text','w
  for(const name of ['id','goal','rules','startedAt','deadlineAt','maxContinuations','maxMinutes','continuations'])assert.equal(h.data[goalKey][name],before[name],name+' survives context capture and handoff');
  assert.equal(h.dispatches.length,sends,'preparing handoff does not dispatch a continuation');
 }
-console.log('Virtualized confirmed Goal baseline: real native/DOM probe recovers exact sent clarifications; unknown ACK, text/time/history ambiguity, mounted current, Pause/Stop and races remain fenced.');
+// Explicit Resume can observe an owned historical send through the validated
+// native timeline of the mounted current user. Background Stop stays strict.
+for(const reconcileFirst of [false,true]) {
+ const h=await fixture(false,true),before=structuredClone(h.data[goalKey]),sends=h.dispatches.length;
+ h.entries.at(-1)!.turn.status='in_progress';
+ const stop=h.document.createElement('button');stop.setAttribute('data-testid','stop-button');
+ Object.assign(stop,{getClientRects:()=>[{width:10,height:10}]});h.document.body.append(stop);
+ assert.equal(h.ctx.inspectCompletedTurn(url,true,null,2000,null,h.op.text).reason,'historical-user-not-rendered');
+ await h.ctx.reconcileNativeGoalAcknowledgement(7,url);
+ assert.deepEqual(h.data[goalKey],before,'background observation cannot clear an explicit Stop');
+ if(reconcileFirst) {
+  const acknowledged=await h.ctx.reconcileNativeGoalAcknowledgement(7,url,true);
+  assert.equal(acknowledged?.ok,true,'explicit reconciliation verifies the accepted historical send');
+  assert.equal(h.data[goalKey].phase,'stopped','acceptance observation alone preserves Stop');
+  assert.equal(h.data[goalKey].operation,null);assert.equal(h.dispatches.length,sends);
+ }
+ const result=await h.call({type:'CHATGPT_GOAL_INLINE',action:'resume',url,goalId:before.id});
+ assert.equal(result.ok,true,result.error);
+ const after=h.data[goalKey];assert.equal(after.phase,'waiting');assert.equal(after.operation,null);
+ assert.equal(h.dispatches.length,sends,'Resume waits for the active answer and never replays the historical send');
+ assert.deepEqual(after.supplements.map((s:Value)=>s.userText),['First exact clarification','Second exact clarification']);
+ for(const field of ['id','goal','rules','startedAt','deadlineAt','maxContinuations','maxMinutes','continuations'])assert.equal(after[field],before[field],field+' survives historical acceptance');
+ assert.equal(after.expectedPromptKey,path+'|manual-two:0:user');
+}
+for(const scenario of ['wrong-text','wrong-time','duplicate-history','readonly-history','missing-time','unmounted-current',
+ 'wrong-current-id','missing-grant','missing-followup','automatic-followup','history-race','goal-race','route-race','ingress-race']) {
+ const h=await fixture(false,true),record=h.data[goalKey],sends=h.dispatches.length;
+ if(scenario==='wrong-text')h.entries[0].turn.items[0].message='Different historical payload';
+ if(scenario==='wrong-time')h.entries[0].timestampTurns[0].sentAtMs=30000;
+ if(scenario==='duplicate-history')h.entries.unshift(structuredClone(h.entries[0]));
+ if(scenario==='readonly-history')h.entries[0].isReadOnly=true;
+ if(scenario==='missing-time')h.entries[1].timestampTurns=[];
+ if(scenario==='unmounted-current')h.document.querySelector('[data-chatgpt-search-unit-key$=":user"]')!.remove();
+ if(scenario==='wrong-current-id')h.document.querySelector('[data-chatgpt-search-unit-key$=":user"]')!.setAttribute('data-chatgpt-search-message-ids','different-user');
+ if(scenario==='missing-grant')h.events.find(e=>e.kind==='send.authorized')!.kind='unrelated';
+ if(scenario==='missing-followup')h.events.find(e=>e.requestId==='manual-one-request')!.kind='unrelated';
+ if(scenario==='automatic-followup')h.events.find(e=>e.requestId==='manual-one-request')!.operationId='another-send';
+ if(scenario.endsWith('-race'))h.onProbe(count=>{if(count!==4)return;
+  if(scenario==='history-race')h.entries[0].turn.items[0].message='Edited historical payload';
+  if(scenario==='goal-race')record.stopRequested=true;
+  if(scenario==='route-race')h.route('https://chatgpt.com/c/another-fixture');
+  if(scenario==='ingress-race')h.ctx.recordJournalIngress({kind:'request.started',sourceUrl:url},{id:7,url});
+ });
+ await h.ctx.reconcileNativeGoalAcknowledgement(7,url,true);
+ assert.equal(h.data[goalKey].operation?.id,h.op.id,scenario+' keeps the unknown send fenced');
+ assert.equal(h.data[goalKey].phase,'stopped');assert.equal((h.data[goalKey].supplements||[]).length,0);
+ assert.equal(h.dispatches.length,sends,scenario+' never dispatches or resets Goal');
+}
+console.log('Virtualized confirmed Goal baseline: native/DOM timeline recovers exact clarifications; explicit historical ACK waits for the active current answer.');

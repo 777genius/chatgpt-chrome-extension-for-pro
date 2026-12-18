@@ -35,10 +35,12 @@ async function playCompletionSound() {
   tone(ctx, 988, now + 0.18, 0.22, 0.20);
 }
 
-chrome.runtime.onMessage.addListener((message) => {
+chrome.runtime.onMessage.addListener((message,_sender,sendResponse) => {
   if (message?.type === 'PLAY_COMPLETION_SOUND') {
-    playCompletionSound().catch((error) => {
+    playCompletionSound().then(()=>sendResponse({ok:true}),error=>{
       console.error('ChatGPT Ready Signal offscreen audio failed', error);
+      sendResponse({ok:false});
     });
+    return true;
   }
 });

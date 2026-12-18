@@ -59,3 +59,14 @@ context.slashRecord={...context.rebindRecord,promptKey:context.rebindRecord.prom
 context.slashNative={...context.rebindNative,promptKey:context.rebindNative.promptKey.replace('/c/a|','/c/a/|')};
 assert.ok(await run('completionPromptRebindEvidence(slashRecord,slashRecord.url,slashNative)'),
  'trailing-slash native keys retain the same canonical chat during renumbering');
+
+// Original wire source/raw identity are immutable observation metadata, not
+// consent. Allocation and duplicate starts never rewrite them from later UI.
+await run("completionCheckpointStart(9,{url:'https://chatgpt.com/',requestSourceUrl:'https://chatgpt.com/',submittedUserId:'synthetic-wire-user-001',startedAt:2000,requestId:'root-wire'})");
+await run("completionCheckpointUpdate(9,{url:'https://chatgpt.com/c/wire',startedAt:2000,requestId:'root-wire',baselineKey:'',promptKey:'/c/wire|native'})");
+await run("completionCheckpointStart(9,{url:'https://chatgpt.com/c/other',requestSourceUrl:'https://chatgpt.com/c/other',submittedUserId:'different-wire-user-001',startedAt:2000,requestId:'root-wire'})");
+const wire=await run('completionCheckpointRead(9)');
+assert.equal(wire.requestSourceUrl,'https://chatgpt.com/');assert.equal(wire.submittedUserId,'synthetic-wire-user-001');assert.equal(wire.url,'https://chatgpt.com/c/wire');
+await run("completionCheckpointStart(10,{url:'https://chatgpt.com/',requestSourceUrl:'https://elsewhere.invalid/',submittedUserId:'short',startedAt:2000,requestId:'invalid-wire'})");
+const invalidWire=await run('completionCheckpointRead(10)');assert.equal(invalidWire.requestSourceUrl,undefined);assert.equal(invalidWire.submittedUserId,undefined);
+console.log('Checkpoint start: immutable valid original request source/raw user ID survive allocation and duplicate observation.');

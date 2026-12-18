@@ -55,10 +55,10 @@ function pendingFixture(historyFirst=false) {
    messages.push(message);
    if(message.type==='CHATGPT_GOAL_RECOVER')return {ok:true,pending:true,canRetry:true};
    if(message.type==='CHATGPT_GOAL_INLINE')return {ok:true,record:structuredClone(goal)};
-   return {ok:true,action:'new-chat',deliveryUserSentAtMs:100000,messages:[{role:'user',text:'Sent objective'}],incomplete:false};
+   return {ok:true,action:'new-chat',deliveryUserSentAtMs:100000,deliveryRequestVerified:true,messages:[{role:'user',text:'Sent objective'}],incomplete:false};
   },beginHandoff:async(error:Value,_info:Value,alert:typeof activeAlert)=>{
    attempts++;
-   if(historyFirst&&attempts===1)throw Error('Не удалось получить полные последние сообщения; исходный чат сохранён');
+   if(historyFirst&&attempts===1)throw Object.assign(Error('Не удалось получить полные последние сообщения; исходный чат сохранён'),{code:'HANDOFF_HISTORY_PENDING'});
    if(attempts===(historyFirst?2:1))throw Object.assign(Error('Goal preparation has not been reconciled'),
     {code:'HANDOFF_GOAL_PENDING',goalId:goal.id,goalDeadlineAt:goal.deadlineAt});
    navigations++;handoffs.push({error,alert});
@@ -122,7 +122,7 @@ for(const metadata of [{goalId:'original-goal',goalRequired:true},{goalId:null,g
  let navigations=0;
  let submitted:Value|undefined;
  const alert={isConnected:true},editor={},context=createContext({location:{href:url,pathname:'/c/terminal-goal-fixture'},
-  handoffBusy:false,handoffRecord:null,latestPromptSnapshot:()=>({promptKey:prompt}),errorTextForAlert:()=> 'Discussion length limit',
+  runtimeAvailable:()=>true,handoffBusy:false,handoffRecord:null,latestPromptSnapshot:()=>({promptKey:prompt}),errorTextForAlert:()=> 'Discussion length limit',
   isGenerating:()=>false,resolveHandoffSuccessor:async()=>{},handoffText:()=> 'Saved history',reasoningMode:async()=>({value:'max',model:'fixture-model'}),
   composer:()=>editor,rawEditorText:()=>'',composerHasAttachments:()=>false,document:{title:'Fixture'},crypto:{randomUUID:()=> 'handoff-fixture'},
   RETRY_WINDOW_MS:120000,runtimeMessage:async(message:Value)=>{
@@ -150,7 +150,7 @@ console.log('Terminal handoff: positively bound inherited banners re-observe onc
 for(const scenario of ['resume','Stop','request-changed','cancel-before-upgrade']) {
  const h=pendingFixture(true);await h.route();
  if(scenario==='cancel-before-upgrade')h.context.watchToken++;
- await h.tick();assert.equal(h.attempts(),2);assert.equal(h.navigations(),0);
+ await h.tick();assert.equal(h.attempts(),scenario==='cancel-before-upgrade'?1:2);assert.equal(h.navigations(),0);
  if(scenario==='cancel-before-upgrade'){assert.equal(h.timers.size,0);continue;}
  assert.equal(h.state.handoffGoalRetry.goalId,h.goal.id);assert.equal(h.timers.size,1);
  if(scenario==='Stop')h.goal.stopRequested=true;

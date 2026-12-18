@@ -6,7 +6,7 @@ import {parseHTML} from 'linkedom';
 type GoalRecord={stoppedReconciliation?:unknown;id:string;url:string;goal:string;rules:string;phase:string;reason?:string;resumeRequested?:boolean;continuations:number;maxContinuations:number;maxMinutes:number;deadlineAt:number;operation?:unknown;preHandoffPhase?:string;supplements?:{userText:string}[]};
 type Config={rules:string;maxContinuations:number;maxMinutes:number};
 type Composer={id:string;phase:'armed'|'intent'|'bound'|'disabled';url:string;config:Config;eventAt?:number;intent?:{text:string;baselineKey:string;eventAt:number};binding?:{url:string};requestCandidate?:{submission:{userText:string}};requestCandidateAmbiguous?:boolean};
-type Request={type:string;action:string;url:string;armId?:string;goalId?:string;text?:string;baselineKey?:string;eventAt?:number;rules?:string;maxContinuations?:number;maxMinutes?:number};
+type Request={type:string;action?:string;url:string;armId?:string;goalId?:string;text?:string;baselineKey?:string;eventAt?:number;rules?:string;maxContinuations?:number;maxMinutes?:number};
 type Result={ok:boolean;record?:GoalRecord|null;composer?:Composer|null;url?:string;tabId?:number;error?:string;pending?:boolean;refused?:boolean};
 type Instance={refresh:()=>Promise<void>;dispose:()=>void;manualIntent:(value:{text:string;baselineKey:string;eventAt:number})=>Promise<{ok:boolean}>};
 const chat='https://chatgpt.com/c/synthetic-goal-a',other='https://chatgpt.com/c/synthetic-goal-b';
@@ -22,7 +22,7 @@ function deferred<T>() {
   const promise=new Promise<T>(done=>{resolve=done;});
   return {promise,resolve};
 }
-function fixture(initial=chat,beforeRoot=false,hiddenComposer=false,nestedReasoning=false,failInitialGet=false,diagnose:((url:string)=>Promise<any>)|null=null) {
+function fixture(initial=chat,beforeRoot=false,hiddenComposer=false,nestedReasoning=false,failInitialGet=false,diagnose:((url:string)=>Promise<any>)|null=null,initialRead:Promise<Result>|null=null) {
   const {window,document}=parseHTML('<html><head></head><body><main></main></body></html>');
   const calls:Request[]=[];
   let url=initial,record:GoalRecord|null=null,composerState:Composer|null=null,bindable=false,armCounter=0,nativeText='',live=true,subscription:((keys?:string[])=>void)|null=null,unsubscribed=0;
@@ -79,6 +79,7 @@ function fixture(initial=chat,beforeRoot=false,hiddenComposer=false,nestedReason
   const instance:Instance=runInContext('ChatGPTGoalInline',context).create({document,getUrl:()=>url,alive:()=>live,diagnose,version:'fixture-build',
     request:async(value:Request)=>{
       calls.push(value);
+      if(value.action==='get'&&initialRead){const pending=initialRead;initialRead=null;return pending;}
       if(value.action==='get'&&failInitialGet){failInitialGet=false;return {ok:false,error:'Initial Goal load failed'};}
       if(responder)return responder(value);
       if(value.action==='arm')composerState={id:'synthetic-arm-'+(++armCounter),phase:'armed',url:value.url,
@@ -245,12 +246,61 @@ function fixture(initial=chat,beforeRoot=false,hiddenComposer=false,nestedReason
   assert.equal(f.calls.at(-1)!.action,'pause');
   assert.equal(f.action('pause').hidden,true);assert.equal(f.action('resume').hidden,false);
   assert.equal(f.action('resume').disabled,false);
-  assert.equal(f.toggle().getAttribute('aria-checked'),'true','a paused transfer remains armed');
+  assert.equal(f.toggle().getAttribute('aria-checked'),'false','a paused transfer keeps its Goal while showing continuations are paused');
   f.click(f.action('resume'));await tick();
   assert.equal(f.calls.at(-1)!.action,'resume');
   assert.equal(f.action('pause').hidden,false);assert.equal(f.action('resume').hidden,true);
   f.setRecord({...goal(chat,'handoff'),preHandoffPhase:'paused'});f.notify();await tick();
   assert.equal(f.action('resume').hidden,false,'persisted paused handoff exposes Resume');f.instance.dispose();
+}
+
+// A paused switch resumes the saved Goal, rather than stopping it or arming a
+// replacement objective. No composer access or native send belongs to the UI.
+for(const phase of ['paused','handoff']) {
+  const f=fixture();await tick();
+  const saved={...goal(chat,phase),...(phase==='handoff'?{preHandoffPhase:'paused'}:{})};
+  f.setRecord(saved);await f.instance.refresh();
+  assert.equal(f.toggle().getAttribute('aria-checked'),'false','paused Goal is not shown as running');
+  assert.equal(f.toggle().disabled,false);assert.match(f.toggle().title,/Resume/);
+  const before=f.calls.length;f.click(f.toggle());f.click(f.toggle());await tick();
+  assert.deepEqual(f.calls.slice(before).map(c=>[c.action,c.goalId]),[['resume',saved.id]],'one click resumes exactly the saved Goal');
+  assert.equal(f.toggle().getAttribute('aria-checked'),'true');
+  assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+{
+  const f=fixture();await tick();
+  f.setRecord({...goal(chat,'paused'),operation:{id:'unconfirmed',status:'clicked'}});await f.instance.refresh();
+  assert.equal(f.toggle().disabled,true,'a paused unknown send remains fenced');
+  const before=f.calls.length;f.click(f.toggle());await tick();assert.equal(f.calls.length,before);f.instance.dispose();
+}
+
+// Only an explicit root adapter call captures the trusted native-send intent.
+// A terminal old record must not repaint Stopped over a new pending Goal.
+for(const phase of ['stopped','completed','moved']) {
+ const f=fixture();await tick();
+ const previous={...goal(chat,phase),id:'previous-goal',goal:'Previous objective'};
+ f.setRecord(previous);await f.instance.refresh();f.click(f.toggle());await tick();
+ assert.equal(f.element<HTMLElement>('[data-chatgpt-goal-inline=banner]').hidden,true,'Arm hides only the old terminal banner');
+ const intent=await f.instance.manualIntent({text:'New submitted objective',baselineKey:'old-user',eventAt:f.now()});
+ assert.equal(intent.ok,true);await f.instance.refresh();
+ const banner=f.element<HTMLElement>('[data-chatgpt-goal-inline=banner]');
+ assert.match(banner.textContent!,/Goal pending/);assert.match(banner.textContent!,/New submitted objective/);
+ assert.doesNotMatch(banner.textContent!,/Stopped|Previous objective/);
+ await f.advance(5000);await f.instance.refresh();assert.match(banner.textContent!,/Goal pending/,'pending GET and bind observations do not revive old Stopped');
+ f.bindable();await f.advance(5000);await tick();
+  assert.equal(f.composerState()!.phase,'bound');assert.doesNotMatch(banner.textContent!,/Stopped|Goal pending/);
+  assert.match(banner.textContent!,/New submitted objective/);
+ assert.equal(previous.phase,phase);assert.equal(previous.id,'previous-goal','presentation never deletes the durable old Goal');
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+{
+ const f=fixture();await tick();
+ f.setRecord({...goal(chat,'stopped'),operation:{id:'unknown-old-send',status:'clicked'}});
+ f.setComposer({id:'another-arm',phase:'intent',url:chat,config:{rules:'',maxContinuations:30,maxMinutes:1440},
+  intent:{text:'Another pending objective',eventAt:f.now(),baselineKey:'old-user'}});
+ await f.instance.refresh();assert.match(f.element<HTMLElement>('[data-chatgpt-goal-inline=banner]').textContent!,/Stopped/,
+  'a pending composer cannot hide an unknown old send');
+ assert.equal(f.state.nativeSends,0);f.instance.dispose();
 }
 
 // Only an explicit root adapter call captures the trusted native-send intent.
@@ -628,7 +678,8 @@ for(const opStatus of ['intent','clicked']) {
  f.setRecord({...goal(),goal:original,supplements:[{userText:'First follow-up\nwith URL https://example.test/item'},{userText:'Second follow-up'}]});
  await f.instance.refresh();f.details().click();
  const objective=f.document.querySelector('[data-goal-objective]')!;
- assert.equal(objective.textContent,'Objective: '+original+'\n\nFollow-up 1: First follow-up\nwith URL https://example.test/item\n\nFollow-up 2: Second follow-up');
+ assert.equal(objective.textContent,original);
+ assert.equal(f.document.querySelector('[data-goal-followups]')!.textContent,'Update 1: First follow-up\nwith URL https://example.test/item\n\nUpdate 2: Second follow-up');
  assert.equal(objective.localName,'p');assert.equal(f.state.nativeSends,0);f.instance.dispose();
 }
 console.log('Inline Goal native arming, explicit intent, bounded confirmation, draft isolation, route fences, layout and disposal passed.');
@@ -721,6 +772,12 @@ console.log('Lag-tolerant Goal confirmation: 30-minute original window, sparse s
  assert.match(f.element<HTMLElement>('[data-chatgpt-goal-inline=banner]').textContent!,/Resume queued/);
  assert.equal(f.toggle().getAttribute('aria-checked'),'true');assert.equal(f.element<HTMLButtonElement>('[aria-label="Resume Goal"]').disabled,true);
  f.click(f.toggle());await tick();assert.equal(f.calls.at(-1)!.action,'stop','the user can cancel a queued resume');f.instance.dispose();
+}
+
+{
+ const f=fixture();await tick();f.setRecord({...goal(chat,'handoff'),preHandoffPhase:'paused',resumeRequested:true});
+ await f.instance.refresh();assert.equal(f.toggle().getAttribute('aria-checked'),'true');
+ f.click(f.toggle());await tick();assert.equal(f.calls.at(-1)!.action,'stop','queued Resume can be cancelled during paused handoff');f.instance.dispose();
 }
 
 // A burst of storage notices must not replace every slow read before it can
@@ -828,4 +885,316 @@ for(const status of ['intent','reserved','clicked']) {
  assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);
  assert.equal(f.element<HTMLButtonElement>('[aria-label="Resume Goal"]').disabled,true,'queued observation cannot issue a second Resume');
  f.instance.dispose();
+}
+
+// A lost GET must not leave the Goal switch disabled forever. A timeout only
+// permits another observation; it never authorizes an Arm or repeats a send.
+{
+ const lost=deferred<Result>();const f=fixture(chat,false,false,false,false,null,lost.promise);await tick();
+ assert.equal(f.toggle().disabled,true);
+ await f.advance(10000);
+ assert.equal(f.toggle().disabled,false,'a lost read leaves a safe retry control');
+ assert.match(f.toggle().title,/Retry loading/);
+ const saved={...goal(),supplements:[{userText:'Keep the synthetic follow-up'}]};f.setRecord(saved);
+ f.click(f.toggle());await tick();
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true');
+ assert.equal(f.calls.every(c=>c.action==='get'),true,'retrying the read never arms, stops or resends');
+ lost.resolve({ok:true,url:chat,record:null});await tick();
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true','a late obsolete GET cannot erase the saved Goal');
+ f.details().click();assert.match(f.panel().textContent!,/Keep the synthetic follow-up/);
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);assert.equal(f.timers(),0);f.instance.dispose();
+}
+
+{
+ const f=fixture();await tick();const pending=deferred<Result>();
+ f.respond(value=>value.action==='arm'?pending.promise:{ok:true,url:value.url});
+ f.click(f.toggle());await f.advance(10000);
+ assert.equal(f.toggle().disabled,true,'an unknown mutating Arm outcome is not released by the GET deadline');
+ assert.equal(f.calls.filter(c=>c.action==='arm').length,1);assert.equal(f.state.nativeSends,0);
+ f.instance.dispose();pending.resolve({ok:false,error:'Synthetic delayed Arm refusal'});await tick();assert.equal(f.timers(),0);
+}
+
+{
+ const f=fixture();await tick();f.setRecord({...goal(chat,'stopped'),operation:{id:'unknown-op',status:'clicked'}});await f.instance.refresh();
+ f.respond(()=>({ok:false,error:'Waiting for the earlier sent message. Goal and history are saved.',errorCode:'GOAL_ACK_HISTORY_UNAVAILABLE',detailCode:'historical-user-not-rendered'} as Result));
+ f.click(f.toggle());await tick();
+ const control=f.element<HTMLElement>('[data-chatgpt-goal-inline=controls]');
+ assert.equal(control.getAttribute('data-chatgpt-goal-error-code'),'GOAL_ACK_HISTORY_UNAVAILABLE');
+ assert.equal(control.getAttribute('data-chatgpt-goal-error-detail'),'historical-user-not-rendered');
+ assert.equal(f.toggle().getAttribute('aria-checked'),'false');assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);
+ f.respond(()=>({ok:true,url:chat,record:goal()}));await f.instance.refresh();
+ assert.equal(control.hasAttribute('data-chatgpt-goal-error-code'),false,'a successful fresh observation retires stale diagnostics');
+ f.instance.dispose();
+}
+
+// Persisted TASK_WAIT countdown is display-only; Goal elapsed stays distinct.
+{
+ const f=fixture();await tick();const record={...goal(),taskWait:{dueAt:f.now()+299000,minutes:5}};
+ f.setRecord(record);await f.instance.refresh();
+ const status=f.element('.cggi-banner strong');
+ assert.match(status.textContent!,/04:59 left/);
+ const before=f.calls.length;await f.advance(299000);await f.instance.refresh();
+ assert.match(status.textContent!,/Ready to continue/);assert.doesNotMatch(status.textContent!,/-\d/);
+ assert.ok(f.calls.slice(before).every(call=>['get','composer-get'].includes(call.action||'')),'countdown cannot dispatch a message');
+ const form=f.document.querySelector('form')!;
+ assert.ok(form.getAttribute('data-cggi-compact-composer'));
+ const css=f.document.querySelector('style')!.textContent!;
+ const selector=css.split('\n').find(line=>line.includes('width:36px!important'))!.split('{')[0]!;
+ const selected=Array.from(f.document.querySelectorAll(selector));
+ assert.ok(selected.includes(form.querySelector('[data-testid="send-button"]')!));
+ assert.ok(!selected.includes(form.querySelector('[data-composer-navigation-target="reasoning"]')!));
+ assert.ok(!selected.includes(f.toggle()),'Goal action remains full size');
+ const unrelated=f.document.createElement('form');unrelated.innerHTML='<button data-testid="send-button">Unrelated send</button>';
+ f.document.body.append(unrelated);assert.ok(!Array.from(f.document.querySelectorAll(selector)).includes(unrelated.firstElementChild!));
+ f.instance.dispose();assert.equal(form.hasAttribute('data-cggi-compact-composer'),false,'disposal restores native composer styling');
+}
+
+// Compact CSS must not collapse an empty native editor and make attach remove
+// and reinsert its own controls forever. Drain the real observer with a cap.
+{
+ const {window,document}=parseHTML('<html><head></head><body><main></main></body></html>');
+ let callbacks=0,childChanges=0,limited=false,draftReads=0,nativeSends=0;
+ const NativeObserver=window.MutationObserver;
+ class BoundedObserver {
+  readonly inner:MutationObserver;
+  constructor(callback:MutationCallback){this.inner=new NativeObserver(records=>{
+   callbacks++;childChanges+=records.filter(record=>record.type==='childList').length;
+   if(callbacks>=16){limited=true;this.inner.disconnect();return;}
+   callback(records,this.inner);
+  });}
+  observe(target:Node,options:MutationObserverInit){this.inner.observe(target,options);}
+  disconnect(){this.inner.disconnect();}
+ }
+ // linkedom's window proxy supplies its native MutationObserver directly;
+ // provide a scoped defaultView to wrap that real observer with the cap.
+ Object.defineProperty(document,'defaultView',{configurable:true,value:{
+  MutationObserver:BoundedObserver,setTimeout,clearTimeout,setInterval:()=>0,clearInterval:()=>{},
+  addEventListener:window.addEventListener.bind(window),removeEventListener:window.removeEventListener.bind(window),
+  getComputedStyle:(element:Element)=>({display:(element as HTMLElement).style.display||'block',visibility:'visible'}),
+  innerWidth:1200,innerHeight:900
+ }});
+ Object.defineProperty(window.HTMLElement.prototype,'getBoundingClientRect',{configurable:true,value:()=>({left:240,top:600,width:300,height:32})});
+ Object.defineProperty(window.HTMLElement.prototype,'getClientRects',{configurable:true,value(this:HTMLElement){
+  if(this.closest('[hidden],[inert],[aria-hidden="true"],[data-app-shell-active-page="false"]'))return [];
+  let height=32;
+  if(this.id==='prompt-textarea') {
+   // Model the native empty editor's min-height through the actual injected
+   // stylesheet declarations. Compact rules follow native styles and the
+   // editor-specific rule has higher specificity than its ancestry reset.
+   for(const style of document.querySelectorAll('style'))for(const candidate of style.sheet?.cssRules||[]) {
+    const rule=candidate as CSSStyleRule,value=rule.style?.getPropertyValue('min-height');
+    if(value&&rule.selectorText&&this.matches(rule.selectorText))height=Number.parseFloat(value);
+   }
+  }
+  return height>0?[{left:240,top:600,width:300,height}]:[];
+ }});
+ function mountComposer(){
+  const form=document.createElement('form');
+  form.innerHTML='<div data-composer-body><div id="prompt-textarea" contenteditable="true"></div><div><button type="button" data-composer-navigation-target="reasoning">Thinking</button><button type="submit" data-testid="send-button">Send</button></div></div>';
+  const editor=form.querySelector('#prompt-textarea')!;
+  Object.defineProperty(editor,'textContent',{configurable:true,get(){draftReads++;return '';}});
+  form.addEventListener('submit',event=>{event.preventDefault();nativeSends++;});
+  document.querySelector('main')!.append(form);return form;
+ }
+ let form=mountComposer();
+ const context=createContext({document,console,URL});runInContext(policy,context);runInContext(source,context);
+ const instance:Instance=runInContext('ChatGPTGoalInline',context).create({document,getUrl:()=>chat,
+  request:async()=>({ok:true,url:chat,record:null,composer:null})});
+ try {
+  await tick();assert.equal(limited,false,'own compact styles must settle before the real MutationObserver drain cap');
+  assert.ok(callbacks<8);assert.ok(childChanges<24);
+  assert.equal(form.querySelector('#prompt-textarea')!.getClientRects()[0]!.height,20,'an empty compact editor retains one visible line');
+  assert.equal(form.querySelectorAll('[data-chatgpt-goal-inline=controls]').length,1);
+  const settled=callbacks;await tick();assert.equal(callbacks,settled,'own mutations stop without another callback');
+  const old=form;old.remove();form=mountComposer();await tick();
+  assert.equal(limited,false);assert.equal(old.hasAttribute('data-cggi-compact-composer'),false);
+  assert.equal(form.querySelectorAll('[data-chatgpt-goal-inline=controls]').length,1,'a real composer remount still attaches once');
+  form.hidden=true;await tick();
+  assert.equal(form.hasAttribute('data-cggi-compact-composer'),false,'hidden composers remain ineligible');
+  assert.equal(document.querySelectorAll('[data-chatgpt-goal-inline=controls]').length,0);
+  form.hidden=false;await tick();
+  assert.equal(limited,false);assert.equal(form.querySelectorAll('[data-chatgpt-goal-inline=controls]').length,1);
+  assert.equal(draftReads,0);assert.equal(nativeSends,0);
+ } finally {instance.dispose();}
+}
+
+// A replacement UI owns its marker; disposing the old instance cannot erase it.
+{
+ const f=fixture();await tick();
+ const form=f.document.querySelector('form')!;
+ const oldToken=form.getAttribute('data-cggi-compact-composer');assert.ok(oldToken);
+ const next=runInContext('ChatGPTGoalInline',f.context).create({document:f.document,getUrl:()=>chat,
+  request:async()=>({ok:true,url:chat,tabId:7,record:null,composer:null}),alive:()=>true});
+ await tick();const newToken=form.getAttribute('data-cggi-compact-composer');assert.ok(newToken);assert.notEqual(newToken,oldToken);
+ f.instance.dispose();assert.equal(form.getAttribute('data-cggi-compact-composer'),newToken);
+ await next.refresh();assert.equal(form.getAttribute('data-cggi-compact-composer'),newToken);
+ next.dispose();assert.equal(form.hasAttribute('data-cggi-compact-composer'),false);
+}
+// The supported form-less composer body itself receives scoped padding.
+{
+ const f=fixture();await tick();const form=f.document.querySelector('form')!,body=form.querySelector('[data-composer-body]')!;
+ form.replaceWith(body);await f.instance.refresh();await tick();
+ assert.ok(body.getAttribute('data-cggi-compact-composer'));
+ const css=f.document.querySelector('style')!.textContent!;
+ const paddingSelector=css.split('\n').find(line=>line.includes('padding:4px 8px!important'))!.split('{')[0]!;
+ assert.ok(Array.from(f.document.querySelectorAll(paddingSelector)).includes(body),'self-marked native body receives padding');
+ f.instance.dispose();assert.equal(body.hasAttribute('data-cggi-compact-composer'),false);
+}
+
+// Copy preserves the original objective, leaves updates/status separate and never submits.
+{
+ const f=fixture();await tick();const text='Exact objective\n  with spacing';
+ f.setRecord({...goal(),goal:text,supplements:[{userText:'Keep this update'}]});await f.instance.refresh();f.details().click();
+ const copies:string[]=[];
+ f.context.navigator={clipboard:{writeText:async(value:string)=>{copies.push(value);}}};
+ const copy=f.element('[data-goal-copy]');copy.click();await tick();assert.deepEqual(copies,[],'untrusted page click cannot overwrite clipboard');
+ f.click(copy);await tick();assert.deepEqual(copies,[text]);assert.equal(f.element('[data-goal-copy-feedback]').textContent,'Copied.');
+ assert.equal(f.element('[data-goal-objective]').textContent,text);
+ assert.ok(!f.element('.cggi-status-card').contains(f.element('[data-goal-objective]')));
+ assert.match(f.element('[data-goal-followups]').textContent!,/Keep this update/);
+ f.context.navigator={clipboard:{writeText:async()=>{throw Error('denied');}}};
+ f.click(copy);await tick();assert.match(f.element('[data-goal-copy-feedback]').textContent!,/Ctrl\/Cmd\+C/);
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+
+// A trusted click can arrive after SPA navigation but before the old panel
+// is repainted. Copy and export may only use the current chat's state.
+for(const action of ['copy','journal']){
+ const f=fixture();await tick();
+ f.setRecord({...goal(),goal:'Old private objective'});await f.instance.refresh();f.details().click();
+ const copies:string[]=[];
+ f.context.navigator={clipboard:{writeText:async(value:string)=>{copies.push(value);}}};
+ const button=f.element('[data-goal-'+action+']');
+ const before=f.calls.length;
+ f.setUrl(other);f.setRecord({...goal(other),goal:'New objective'});
+ f.click(button);await tick();
+ assert.deepEqual(copies,[],'stale route cannot copy the old objective');
+ assert.equal(f.calls.slice(before).filter(call=>call.type==='CHATGPT_JOURNAL_DOWNLOAD').length,0,'stale route cannot request the old log');
+ assert.equal(f.calls.at(-1)?.url,other,'the stale action refreshes the actual route');
+ f.details().click();
+ f.click(f.element('[data-goal-'+action+']'));await tick();
+ if(action==='copy')assert.deepEqual(copies,['New objective']);
+ else assert.equal(f.calls.at(-1)?.url,other);
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);
+ f.instance.dispose();
+}
+
+// Unlabelled native wrappers also lose stacked padding; remounts are reversible.
+{
+ const f=fixture();await tick();const editor=f.document.querySelector('#prompt-textarea')!;
+ const wrapper=f.document.createElement('div');wrapper.style.padding='24px';editor.before(wrapper);wrapper.append(editor);
+ await f.instance.refresh();assert.ok(wrapper.hasAttribute('data-cggi-compact-padding'));
+ const previous=f.document.createElement('div');wrapper.before(previous);previous.append(wrapper);
+ await f.instance.refresh();assert.ok(previous.hasAttribute('data-cggi-compact-padding'),'new wrapper around the same editor is detected');
+ const reasoning=f.document.querySelector('[data-composer-navigation-target="reasoning"]')!;
+ assert.equal(reasoning.hasAttribute('data-cggi-compact-padding'),false,'model selector internals retain native spacing');
+ f.instance.dispose();assert.equal(wrapper.hasAttribute('data-cggi-compact-padding'),false);assert.equal(previous.hasAttribute('data-cggi-compact-padding'),false);
+ assert.equal(wrapper.style.padding,'24px','original inline styles survive disposal');
+}
+
+// Ambient GET notices cannot erase a refusal and make Arm silently fall back Off.
+{
+ const f=fixture();await tick();f.respond(value=>value.action==='arm'?{ok:false,error:'Arm refused by saved Goal'}:{ok:true,url:chat,record:null,composer:null});
+ f.click(f.toggle());await tick();assert.match(f.panel().textContent!,/Arm refused/);
+ f.notify();await tick();assert.match(f.panel().textContent!,/Arm refused/,'read-only refresh retains the actionable reason');
+ assert.equal(f.toggle().getAttribute('aria-checked'),'false');
+ f.respond(null);f.click(f.toggle());await tick();assert.equal(f.toggle().getAttribute('aria-checked'),'true');
+ assert.doesNotMatch(f.panel().textContent!,/Arm refused/);assert.equal(f.state.nativeSends,0);f.instance.dispose();
+}
+
+// Reconnection can select a different painted surface; stale markers cannot stack.
+{
+ const f=fixture();await tick();const form=f.document.querySelector('form')!,body=form.querySelector('[data-composer-body]')!;
+ assert.ok(body.hasAttribute('data-cggi-compact-surface'));
+ Object.defineProperty(f.document.defaultView!,'getComputedStyle',{configurable:true,value:(el:Element)=>({display:'block',visibility:'visible',borderBottomLeftRadius:el===form?'24px':'0px',backgroundColor:el===form?'rgb(36, 36, 36)':'transparent'})});
+ runInContext(source,f.context);
+ const next:Instance=runInContext('ChatGPTGoalInline',f.context).create({document:f.document,getUrl:()=>chat,alive:()=>true,request:async()=>({ok:true,url:chat,record:null,composer:null})});
+ await tick();assert.equal(body.hasAttribute('data-cggi-compact-surface'),false);assert.ok(form.hasAttribute('data-cggi-compact-surface'));
+ assert.equal(f.document.querySelectorAll('[data-cggi-compact-surface]').length,1);
+ const token=form.getAttribute('data-cggi-compact-surface');f.instance.dispose();assert.equal(form.getAttribute('data-cggi-compact-surface'),token);
+ next.dispose();assert.equal(f.document.querySelectorAll('[data-cggi-compact-surface]').length,0);
+}
+
+// Diagnostics must remain usable while Goal is pending, without taking over
+// its busy state, reading the draft or performing a Goal action.
+{
+ const f=fixture(),saved=goal(),beforeGoal=structuredClone(saved);await tick();f.setRecord(saved);await f.instance.refresh();f.details().click();
+ const button=f.element('[data-goal-journal]');
+ const prepared=deferred<Result>();f.respond(value=>value.type==='CHATGPT_JOURNAL_DOWNLOAD'?prepared.promise:{ok:true,url:chat,record:saved});
+ const before=f.calls.length;button.click();await tick();assert.equal(f.calls.length,before,'page-created clicks cannot export private logs');
+ f.click(button);await tick();assert.equal(button.disabled,true);assert.equal(f.calls.at(-1)!.type,'CHATGPT_JOURNAL_DOWNLOAD');
+ assert.equal(f.calls.at(-1)!.url,chat);assert.equal(f.calls.at(-1)!.action,undefined);
+ f.click(button);await tick();assert.equal(f.calls.length,before+1,'a pending export cannot be started twice');
+ assert.equal(f.toggle().disabled,false,'diagnostics do not disable Goal controls');
+ prepared.resolve({ok:true});await tick();assert.equal(button.disabled,false);assert.match(f.element<HTMLElement>('[data-goal-journal-feedback]').textContent!,/background/);
+ assert.deepEqual(saved,beforeGoal);assert.equal(f.calls.filter(call=>call.action&&call.action!=='get').length,0);assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+{
+ const f=fixture('https://chatgpt.com/');await tick();f.details().click();assert.equal(f.element('[data-goal-journal]').disabled,true,'unsaved chats cannot export unrelated logs');f.instance.dispose();
+}
+
+// A cold timed-out observation must not turn storage notices into an endless
+// disabled retry loop. Only an explicit retry observes again; it never Arms.
+{
+ const pending=deferred<Result>();const f=fixture(chat,false,false,false,false,null,pending.promise);await tick();
+ f.respond(()=>pending.promise);
+ f.notify(['chatgpt-goal:https://chatgpt.com/c/foreign']);
+ await f.advance(10000);
+ assert.equal(f.calls.length,1,'timeout discards queued storage refresh instead of immediately disabling Retry');
+ assert.equal(f.toggle().disabled,false,'unknown state exposes usable observation retry');
+ assert.match(f.toggle().getAttribute('aria-description')!,/taking longer/);
+ for(let i=0;i<3;i++){f.notify(['chatgpt-goal:https://chatgpt.com/c/foreign']);await f.advance(10000);}
+ assert.equal(f.calls.length,1,'foreign notices cannot restart a failed cold read');
+ const saved=goal();f.respond(()=>({ok:true,url:chat,record:saved,composer:null}));
+ f.toggle().click();await tick();assert.equal(f.calls.length,1,'untrusted switch clicks cannot retry');
+ f.click(f.toggle());await tick();assert.equal(f.calls.length,2);assert.equal(f.calls.at(-1)!.action,'get');
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true','successful explicit read adopts original saved Goal');
+ pending.resolve({ok:true,url:chat,record:null,composer:null});await tick();
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true','late timed-out result cannot erase adopted Goal');
+ assert.ok(f.calls.every(call=>call.action==='get'));assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+
+// A valid asynchronous bind retires an earlier GET failure and restores
+// same-chat observation, so a subsequent authoritative Stop is adopted.
+{
+ const f=fixture();await tick();f.click(f.toggle());await tick();
+ await f.instance.manualIntent({text:'Original verified objective',baselineKey:'/c/synthetic-goal-a|before',eventAt:f.now()});
+ const intent=f.composerState()!,get=deferred<Result>(),bind=deferred<Result>();
+ f.respond(value=>value.action==='get'?get.promise:value.action==='bind'?bind.promise:{ok:false});
+ const observing=f.instance.refresh();await f.advance(5000);await f.advance(5000);await observing;
+ assert.match(f.toggle().getAttribute('aria-description')!,/taking longer/);
+ const saved={...goal(),id:intent.id,goal:'Original verified objective'};
+ const bound:Composer={...intent,phase:'bound',binding:{url:chat}};
+ f.setRecord(saved);f.setComposer(bound);bind.resolve({ok:true,url:chat,tabId:7,record:saved,composer:bound});await tick();
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true');
+ f.respond(null);f.setRecord({...saved,phase:'stopped'});const before=f.calls.length;
+ f.notify(['chatgpt-goal:'+chat]);await tick();
+ assert.equal(f.calls.length,before+1,'successful binding clears failed-read suppression for authoritative updates');
+ assert.equal(f.calls.at(-1)!.action,'get');assert.equal(f.toggle().getAttribute('aria-checked'),'false','same-chat Stop remains authoritative');
+ get.resolve({ok:true,url:chat,record:saved,composer:bound});await tick();assert.equal(f.toggle().getAttribute('aria-checked'),'false','late timed-out GET cannot undo Stop');
+ assert.equal(f.state.nativeSends,0);assert.equal(f.state.draftReads,0);f.instance.dispose();
+}
+
+// A failed background GET must not hide a later exact-chat Stop notice.
+{
+ const f=fixture();await tick();const saved=goal();f.setRecord(saved);await f.instance.refresh();
+ const held=deferred<Result>();f.respond(()=>held.promise);const reading=f.instance.refresh();await f.advance(10000);await reading;
+ assert.equal(f.toggle().getAttribute('aria-checked'),'true','failed read preserves the known Goal');
+ f.respond(null);f.setRecord({...saved,phase:'stopped'});const before=f.calls.length;
+ f.notify(['chatgpt-goal:'+chat]);await tick();
+ assert.equal(f.calls.length,before+1,'exact-chat state change can recover a failed observation');
+ assert.equal(f.toggle().getAttribute('aria-checked'),'false','authoritative Stop must not remain stale');
+ held.resolve({ok:true,url:chat,record:saved,composer:null});await tick();assert.equal(f.toggle().getAttribute('aria-checked'),'false');
+ assert.equal(f.state.nativeSends,0);f.instance.dispose();
+}
+
+// An authoritative Stop arriving during a failing GET is not lost when that
+// GET times out. Foreign startup notices still cannot create a retry storm.
+{
+ const f=fixture();await tick();const saved=goal();f.setRecord(saved);await f.instance.refresh();
+ const held=deferred<Result>();f.respond(()=>held.promise);const reading=f.instance.refresh();await tick();
+ f.notify(['chatgpt-goal:'+chat]);f.setRecord({...saved,phase:'stopped'});f.respond(null);const before=f.calls.length;
+ await f.advance(10000);await reading;await tick();assert.equal(f.calls.length,before+1,'one queued authoritative refresh survives timeout');
+ assert.equal(f.toggle().getAttribute('aria-checked'),'false');held.resolve({ok:true,url:chat,record:saved,composer:null});await tick();
+ assert.equal(f.toggle().getAttribute('aria-checked'),'false');assert.equal(f.state.nativeSends,0);f.instance.dispose();
 }

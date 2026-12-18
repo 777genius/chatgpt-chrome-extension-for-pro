@@ -10,12 +10,12 @@ async function run(second:any) {
  const outcomes=[{ok:true,action:'new-chat',messages:[{role:'user',text:'Goal'}]},second,{ok:true,action:'new-chat',messages:[{role:'user',text:'Goal'}]}];
  let handoffs=0,scans=0;
  const ctx=createContext({location:{pathname:'/c/source'},document:{querySelectorAll:()=>[alert]},
-  ERROR_SELECTOR:'aside',historyRetryTimer:null,visibleErrors:new Set(),recoveryFirstSeen:new Map(),
+  ERROR_SELECTOR:'aside',currentErrors:()=>[alert],errorTextForAlert:()=> 'limit',historyRetryTimer:null,visibleErrors:new Set(),recoveryFirstSeen:new Map(),
   latestPromptSnapshot:()=>({promptKey:'prompt'}),retryState:()=>state,runtimeAvailable:()=>true,
   audit:async()=>{},notifyError:()=>{},notifyOperationWarning:()=>{},scheduleErrorCheck:()=>{},
   setTimeout:(fn:Function)=>{timers.push(fn);return timers.length},
   runtimeMessage:async()=>{scans++;const value=outcomes.shift();if(value==='throw')throw Error('temporary');return value;},
-  beginHandoff:async()=>{handoffs++;if(handoffs===1)throw Error('Не удалось получить полные последние сообщения; исходный чат сохранён');}});
+  beginHandoff:async()=>{handoffs++;if(handoffs===1)throw Object.assign(Error('Не удалось получить полные последние сообщения; исходный чат сохранён'),{code:'HANDOFF_HISTORY_PENDING'});}});
  runInContext(code.slice(start,end)+'\nglobalThis.route=routeError;',ctx);
  await ctx.route({fingerprint:'f',response:'limit'},'prompt',alert);
  assert.equal(timers.length,1);assert.equal(handoffs,1);
@@ -34,7 +34,7 @@ for(const value of [null,{ok:false,action:'unknown'},'throw',{ok:true,action:'ne
 for(const reason of ['Требуется новый чат','Неизвестный тип ошибки','Другое ограничение']) {
  const alert={isConnected:true},state={blocked:true,terminalHandled:true,reason};let handoffs=0;
  const ctx=createContext({location:{pathname:'/c/source'},document:{querySelectorAll:()=>[alert]},
-  ERROR_SELECTOR:'aside',historyRetryTimer:null,visibleErrors:new Set(),recoveryFirstSeen:new Map(),
+  ERROR_SELECTOR:'aside',currentErrors:()=>[alert],errorTextForAlert:()=> 'limit',historyRetryTimer:null,visibleErrors:new Set(),recoveryFirstSeen:new Map(),
   latestPromptSnapshot:()=>({promptKey:'prompt'}),retryState:()=>state,runtimeAvailable:()=>true,
   audit:async()=>{},notifyError:()=>{},notifyOperationWarning:()=>{},scheduleErrorCheck:()=>{},
   runtimeMessage:async()=>({ok:true,action:'new-chat',messages:[{role:'user',text:'Goal'}]}),

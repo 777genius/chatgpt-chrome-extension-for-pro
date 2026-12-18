@@ -16,8 +16,8 @@ native.setAttribute=(name:string,value:string)=>{if(name==='rel')nativeRelWrites
 let url='https://chatgpt.com/c/alpha',alive=true;
 const pending:Array<{url:string;resolve:(value:State)=>void}>=[];
 const world=createContext({URL});runInContext(source,world);
-let composerIdle=false, activeRequest=false;
-const indicator=(world.ChatGPTStatusIndicator as Factory).create({document,getUrl:()=>url,alive:()=>alive,composerActivity:()=>composerIdle?'idle':'generating',hasActiveRequest:(_url:string,startedAt:number)=>activeRequest&&startedAt===4000,
+let composerIdle=false, activeRequest=false, visibleError=false;
+const indicator=(world.ChatGPTStatusIndicator as Factory).create({document,getUrl:()=>url,alive:()=>alive,composerActivity:()=>composerIdle?'idle':'generating',hasVisibleError:()=>visibleError,hasActiveRequest:(_url:string,startedAt:number)=>activeRequest&&startedAt===4000,
  load:(requested:string)=>new Promise<State>(resolve=>pending.push({url:requested,resolve}))});
 const state=(kind:'error'|'success'|'loading'|null,revision:number,chat=url):State=>({ok:true,url:chat,revision,status:kind?{kind,eventAt:revision*1000}:null});
 const tick=()=>new Promise<void>(resolve=>setImmediate(resolve));
@@ -72,6 +72,12 @@ const failure=document.createElement('div');failure.className='rounded-xl border
 assert.equal(owned(),null,'visible matching chat load failure suppresses loading icon');
 assert.equal(indicator.loadingStartedAt(),4000,'visual suppression preserves the underlying request');
 failure.remove();await tick();assert.ok(owned(),'removing the failure restores the retained loading indicator');transcript.remove();
+visibleError=true;
+const delayedAlert=document.createElement('aside');delayedAlert.setAttribute('role','alert');document.body.append(delayedAlert);await tick();
+assert.match(decodeURIComponent(owned()!.getAttribute('href')!),/#f59e0b/,'late native error overrides retained loading without changing durable request');
+assert.equal(indicator.loadingStartedAt(),4000);
+visibleError=false;delayedAlert.remove();await tick();
+assert.doesNotMatch(decodeURIComponent(owned()!.getAttribute('href')!),/#f59e0b/,'removing current error restores normal status');
 const firstFrame=owned()!.getAttribute('href');
 assert.equal(indicator.tick({url,frame:1}),true);assert.notEqual(owned()!.getAttribute('href'),firstFrame,'loader really changes favicon frames');
 assert.match(decodeURIComponent(owned()!.getAttribute('href')!),/#2563eb/);
@@ -136,3 +142,48 @@ badge.accept(badgeState('success',4,false));assert.equal(badgeCircle(),null);ass
 badge.accept(badgeState('loading',5,true));assert.equal(badgeCircle(),null,'loader never renders an unread dot');
 badge.tick({url,frame:2});assert.equal(badgeCircle(),null);badge.dispose();
 console.log('Unread badge: blue top-right dot on terminal icons only, view preserves base glyph/color, loader remains unchanged.');
+
+// Exercise the actual content-script startup call and its real error callback
+// in their lexical source order. The indicator renders synchronously before
+// its first load; a selector declared below create would abort that load (TDZ).
+const content=readFileSync('extension/content-script.js','utf8');
+const startupEnd=content.indexOf('  inlineGoal=globalThis.ChatGPTGoalInline?.create(');
+const selector=content.match(/^  const ERROR_SELECTOR = .*;$/m)![0];
+const actualStartup=content.slice(0,startupEnd)+
+ (content.indexOf(selector)>startupEnd?selector+'\n':'')+
+ content.slice(content.indexOf('  function pageRoot()'),content.indexOf('  function assistantGoalMarker('))+
+ content.slice(content.indexOf('  function isElementVisible('),content.indexOf('  // Match the error component'))+
+ content.slice(content.indexOf('  function currentErrors()'),content.indexOf('  function checkErrors()'))+
+ content.slice(content.indexOf('  function composerActivity()'),content.indexOf('  function isGenerating()'))+
+ content.slice(content.indexOf('  function sendButton()'),content.indexOf('  async function sleepUntilNextCheck()'))+
+ '\n globalThis.startupIndicator=statusIndicator;})();';
+for(const scenario of ['empty','current','older','markdown','foreign','class-reveal','hidden-recovery']) {
+ const alert='<aside role="alert" class="text-danger">Synthetic native error</aside>';
+ const user='<section data-testid="conversation-turn-2" data-turn="user">Latest synthetic user</section>';
+ const body=scenario==='current'?user+alert:scenario==='older'?alert+user:scenario==='markdown'?user+'<div class="markdown">'+alert+'</div>':
+  scenario==='foreign'?user+'<div data-app-shell-active-page="false">'+alert+'</div>':scenario==='class-reveal'?user+'<aside role="alert">Delayed native error</aside>':scenario==='hidden-recovery'?user+'<div role="status">Ordinary status<span hidden class="text-chatgpt-recovery">Hidden recovery</span></div>':'';
+ const surface=parseHTML('<html><head><link rel="icon" href="startup-native.ico"></head><body>'+body+'</body></html>');
+ for(const element of surface.document.querySelectorAll('*'))(element as any).getClientRects=()=>[{width:100,height:20}];
+ let loads=0,turnScans=0;
+ const query=surface.document.querySelectorAll.bind(surface.document);
+ surface.document.querySelectorAll=(value:string)=>{if(value.startsWith('[data-testid^="conversation-turn-"'))turnScans++;return query(value);};
+ const context=createContext({URL,AbortController,Node:{DOCUMENT_POSITION_FOLLOWING:4},document:surface.document,window:surface.window,
+  location:{href:'https://chatgpt.com/c/startup-fixture',pathname:'/c/startup-fixture'},
+  ChatGPTNotifierMemory:{createLatestTaskSlot:()=>({cancel(){}})},
+  chrome:{runtime:{id:'synthetic-extension',sendMessage:async(message:Record<string,any>)=>{
+   if(message.type==='CHATGPT_STATUS_GET'){loads++;return {ok:true,url:message.url,revision:1,status:{kind:'loading',eventAt:1}};}
+   return {ok:true};
+  }}}});
+ runInContext(source,context);runInContext(actualStartup,context);
+ assert.equal(loads,1,'actual content startup reaches its first status load without callback TDZ: '+scenario);
+ await tick();
+ const favicon=()=>decodeURIComponent(surface.document.querySelector('[data-chatgpt-notifier-status]')!.getAttribute('href')!);
+ assert.equal(favicon().includes('#f59e0b'),scenario==='current','actual currentErrors visibility/latest-user/markdown scope: '+scenario);
+ if(scenario==='empty'||scenario==='class-reveal')assert.equal(turnScans,0,'no matching alert avoids all turn scans');
+ if(scenario==='class-reveal') {
+  surface.document.querySelector('aside')!.className='text-danger';await tick();
+  assert.match(favicon(),/#f59e0b/,'class-only reveal reaches the real current-error callback');
+ }
+ (context.startupIndicator as Indicator).dispose();
+}
+console.log('Actual content startup/error callback: first status load without TDZ, no-alert fast path, stale/foreign/markdown exclusions and class-only reveal passed.');

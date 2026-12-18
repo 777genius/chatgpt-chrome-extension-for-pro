@@ -12,19 +12,20 @@ function fixture() {
  const native:Value={ok:true,url,isLatest:true,isReadOnly:false,userId:'synthetic-user',userSentAtMs:50000.5,
   hasError:true,generating:false,turnStatus:'complete'};
  const error:Value={action:'retry',messages:[],deliveryUserSentAtMs:50000.5};
- let current:Value|null=receipt,route=url,receiptReads=0,tabReads=0,errorProbes=0,nativeProbes=0,afterNative:(()=>void)|null=null;
+ let current:Value|null=receipt,route=url,receiptReads=0,tabReads=0,errorProbes=0,nativeProbes=0,afterNative:(()=>void)|null=null,captureHistory=false;
  const ctx=createContext({URL,console,inspectChatError:function(){},inspectCompletedTurn:function(){},
   ChatGPTHandoffTitle:{chatUrl:(value:string)=>{try{const parsed=new URL(value);return parsed.origin==='https://chatgpt.com'&&/^\/c\/[a-z0-9-]+$/.test(parsed.pathname)?parsed.origin+parsed.pathname:null;}catch{return null;}}},
   latestRequestReceipt:async(tabId:number)=>{assert.equal(tabId,7);receiptReads++;return structuredClone(current);},
   readJournal:async()=>{throw Error('Error metadata binding must not load the journal');},
   chrome:{tabs:{get:async(tabId:number)=>{assert.equal(tabId,7);tabReads++;return {url:route};}},scripting:{executeScript:async(input:Value)=>{
    assert.equal(input.target.tabId,7);assert.equal(input.world,'MAIN');
-   if(input.func===ctx.inspectChatError){errorProbes++;assert.deepEqual(Array.from(input.args),[0,false,null,'','',null,false]);return [{result:structuredClone(error)}];}
+   if(input.func===ctx.inspectChatError){errorProbes++;assert.deepEqual(Array.from(input.args),[0,captureHistory,null,'','',null,false]);return [{result:structuredClone(error)}];}
    assert.equal(input.func,ctx.inspectCompletedTurn);assert.deepEqual(Array.from(input.args),[url,true]);nativeProbes++;
    const snapshot=structuredClone(native);afterNative?.();return [{result:snapshot}];
   }}}});
  runInContext('function handle(message,sender,sendResponse){'+worker.slice(start,end)+'}',ctx);
  const call=(fields:Value={expectedRequestId:'synthetic-request',expectedStartedAt:50000.75})=>new Promise<Value>(resolve=>{
+  captureHistory=Boolean(fields.captureHistory);
   ctx.handle({type:'CHATGPT_INSPECT_ERROR',alertIndex:0,...fields},{tab:{id:7,url},frameId:0},(value:Value)=>resolve(JSON.parse(JSON.stringify(value))));
  });
  return {receipt,native,error,call,route:(value:string)=>{route=value;},current:(value:Value|null)=>{current=value;},afterNative:(fn:()=>void)=>{afterNative=fn;},
@@ -78,3 +79,26 @@ for(const fields of [{expectedRequestId:'synthetic-request'},{expectedStartedAt:
  assert.deepEqual(h.reads(),{receiptReads:0,tabReads:0,errorProbes:1,nativeProbes:0},'unbound legacy inspection retains its existing behavior');
 }
 console.log('Error request binding: exact expected receipt, native latest writable error/user/time, unchanged receipt/route, partial-input refusal and legacy behavior passed without journal reads or sends.');
+
+
+// A null clock is never a generic retry witness. The deferred terminal
+// history probe may instead require both the exact captured server user and
+// the independently bound visible error row.
+for(const variant of ['valid','alias','no-route-alias','wrong-user','wrong-entry','wrong-error-url','wrong-clock','unbound','retry','unrequested-history','newer-request']) {
+ const h=fixture(),fields:Value={expectedRequestId:h.receipt.requestId,expectedStartedAt:h.receipt.startedAt,captureHistory:true};
+ Object.assign(h.native,{userSentAtMs:null,lastUserSentAtMs:null,nativeUserRequestIdentity:true,nativeConversationId:new URL(url).pathname.split('/').at(-1)});
+ Object.assign(h.error,{action:'new-chat',deliveryUserSentAtMs:null,recoveryBinding:{kind:'user',url,entryId:'bound-entry',userId:h.receipt.submittedUserId}});
+ if(variant==='alias'||variant==='no-route-alias'){h.native.nativeConversationId='local-chatgpt:synthetic';if(variant==='alias')h.receipt.url=url;}
+ if(variant==='wrong-user')h.error.recoveryBinding.userId='different';
+ if(variant==='wrong-entry')h.error.recoveryBinding.entryId='';
+ if(variant==='wrong-error-url')h.error.recoveryBinding.url='https://chatgpt.com/c/another';
+ if(variant==='wrong-clock')h.native.lastUserSentAtMs=50000;
+ if(variant==='unbound')h.native.nativeUserRequestIdentity=false;
+ if(variant==='retry')h.error.action='retry';
+ if(variant==='unrequested-history')fields.captureHistory=false;
+ if(variant==='newer-request')h.afterNative(()=>{h.receipt.requestId='changed';});
+ const result=await h.call(fields),accepted=variant==='valid'||variant==='alias';
+ assert.equal(result.ok,accepted,variant);
+ assert.equal(result.deliveryRequestProof,accepted?'request-user-id':undefined,variant);
+ if(accepted){assert.equal(result.deliveryRequestVerified,true);assert.equal(result.deliveryUserSentAtMs,null);}
+}

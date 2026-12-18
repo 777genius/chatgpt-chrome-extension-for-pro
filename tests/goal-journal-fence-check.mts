@@ -117,3 +117,12 @@ assert.equal((await log('retry.send_intent','next-recovery',18,reopened,{promptK
  const c=createContext({message:{type:'CHATGPT_LOG_EVENT',event:{kind:'handoff.superseded',operationId:'unknown',nativeVerified:true,manualRequestId:'forged',manualStartedAt:Date.now()+1000,userId:'forged-user',promptKey:'/c/fixture|user'}},sender:{tab:{id:7,url:'https://chatgpt.com/c/fixture'},frameId:0},sendResponse:(v:any)=>{reply=v;},appendJournal:()=>{writes++;}});
  runInContext('(function(){'+workerSource.slice(from,until)+'})()',c);assert.equal(reply?.ok,false);assert.equal(writes,0,'content telemetry cannot mint its own handoff retirement proof');
 }
+{
+ const worker=readFileSync('extension/service-worker.js','utf8'),from=worker.indexOf("  if (message?.type === 'CHATGPT_LOG_EVENT')"),until=worker.indexOf("  if (message?.type === 'CHATGPT_INSPECT_HANDOFF_SEED')",from);
+ let captured:any=null,resolveReply!:(value:any)=>void;const reply=new Promise<any>(resolve=>{resolveReply=resolve;});
+ const c=createContext({message:{type:'CHATGPT_LOG_EVENT',event:{kind:'watcher.started',sourceUrl:'https://chatgpt.com/',
+   wireSourceUrl:'https://chatgpt.com/c/11111111-1111-1111-1111-111111111111',wireUserId:'forged-user-00001',wireSourceProof:'captured-conversation-id'}},
+   sender:{tab:{id:7,url:'https://chatgpt.com/'},frameId:0},sendResponse:resolveReply,appendJournal:async(event:any)=>{captured=event;return {ok:true};}});
+ runInContext('(function(){'+worker.slice(from,until)+'})()',c);assert.equal((await reply).ok,true);
+ assert.equal(captured.sourceUrl,'https://chatgpt.com/');for(const field of ['wireSourceUrl','wireUserId','wireSourceProof'])assert.equal(Object.hasOwn(captured,field),false,'page telemetry cannot forge '+field);
+}

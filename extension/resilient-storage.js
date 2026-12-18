@@ -23,6 +23,7 @@
   const FLUSH_CHUNK_BYTES = 2 * 1024 * 1024;
   const PROBE_INTERVAL_MS = 60000;
   const CHANNEL_NAME = 'chatgpt-resilient-storage';
+  const PENDING_REASON = 'IndexedDB overlay holds records not yet copied back';
   const FAULT_PATTERN = /IO error|ChromeMethodBFE|NewWritableFile|Corruption|leveldb|No space left|ENOSPC|disk is full/i;
 
   function isStorageFault(error) {
@@ -113,7 +114,7 @@
   }
 
   function create({ primary, overlay, channel = null, now = Date.now, probeIntervalMs = PROBE_INTERVAL_MS, lock = defaultLock, onStateChange = () => {}, onOverlayWrite = () => {} }) {
-    const state = { degraded: false, since: 0, reason: '', lastProbeAt: 0, unknown: false };
+    const state = { degraded: false, since: 0, reason: '', lastProbeAt: 0, unknown: false, recoveryError: '', recoveryStage: '' };
     let tail = Promise.resolve();
     // One operation at a time per context, and one per origin through the Web Lock,
     // so overlay commits, reads and the copy-back are strictly ordered.
@@ -133,7 +134,7 @@
       if (state.unknown) { state.unknown = false; if (!state.degraded) state.reason = ''; }
       if (next === state.degraded) return;
       state.degraded = next;
-      if (next) { state.since = now(); state.reason = 'IndexedDB overlay holds records not yet copied back'; } else { state.since = 0; state.reason = ''; }
+      if (next) { state.since = now(); state.reason = PENDING_REASON; } else { state.since = 0; state.reason = ''; state.recoveryError = ''; state.recoveryStage = ''; }
       emit();
     }
 
@@ -160,12 +161,20 @@
       if (!state.degraded) return true;
       if (!force && now() - state.lastProbeAt < probeIntervalMs) return false;
       state.lastProbeAt = now();
+      let stage = 'primary-probe';
       try {
         await primary.set({ [PROBE_KEY]: state.lastProbeAt });
+        stage = 'copy-back';
         if (!(await copyBack())) return false;
-      } catch { return false; }
+      } catch (error) {
+        const message = String(error?.message || error).slice(0, 500);
+        const changed = state.recoveryError !== message || state.recoveryStage !== stage;
+        state.recoveryError = message; state.recoveryStage = stage;
+        if (changed) emit();
+        return false;
+      }
       primary.remove(PROBE_KEY).catch(() => {});
-      state.degraded = false; state.since = 0; state.reason = '';
+      state.degraded = false; state.since = 0; state.reason = ''; state.recoveryError = ''; state.recoveryStage = '';
       emit();
       try { channel?.postMessage('flushed'); } catch {}
       return true;
@@ -226,12 +235,16 @@
     return Object.freeze({
       async get(keys) {
         await ready;
-        if (!state.degraded) {
-          // Read-your-writes within this context.
-          await tail;
-          if (!state.degraded) return primary.get(keys);
-        }
-        return exclusive(async () => (state.degraded ? mergedGet(keys) : primary.get(keys)));
+        return exclusive(async () => {
+          // BroadcastChannel is a wake-up hint, not proof that another context
+          // has not committed newer overlay records. Verify under the same lock
+          // as writers even when this context last observed a healthy store.
+          await refresh();
+          if (state.unknown) throw Object.assign(new Error(`${state.reason}; read refused because saved overlay records may be newer`),
+            { code: 'STORAGE_OVERLAY_UNREADABLE' });
+          // A read never copies back the overlay.
+          return state.degraded ? mergedGet(keys) : primary.get(keys);
+        });
       },
       set(items) {
         return ready.then(() => exclusive(() => write(() => primary.set(items), Object.entries(items).map(([key, value]) => [key, { value }]))));
@@ -261,8 +274,10 @@
     try { if (typeof BroadcastChannel === 'function') channel = new BroadcastChannel(CHANNEL_NAME); } catch {}
     const store = create({
       primary: area, overlay, channel,
-      onStateChange: ({ degraded, reason }) => {
-        if (degraded) console.warn('ChatGPT storage: chrome.storage.local rejects writes, using IndexedDB overlay.', reason);
+      onStateChange: ({ degraded, reason, recoveryError, recoveryStage }) => {
+        if (degraded && recoveryError) console.warn('ChatGPT storage: IndexedDB overlay remains active; recovery failed at ' + recoveryStage + '.', recoveryError);
+        else if (degraded && reason !== PENDING_REASON) console.warn('ChatGPT storage: primary write failed; using IndexedDB overlay.', reason);
+        else if (degraded) console.info('ChatGPT storage: IndexedDB overlay holds pending records.', reason);
         else console.info('ChatGPT storage: chrome.storage.local writable again, overlay copied back.');
         try {
           globalThis.chrome.action?.setBadgeText?.({ text: degraded ? '!' : '' });

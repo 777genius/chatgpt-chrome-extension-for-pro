@@ -117,11 +117,19 @@ assert.throws(()=>policy.settings({goal:'x',maxContinuations:1,maxMinutes:Infini
   assert.equal(state(env).phase,'stopped','finite continuation budget');
   assert.equal(env.messages.length,3);
 }
-{
+for(const response of ['GOAL_COMPLETE','Still working','GOAL_BLOCKED']) {
   const env=fixture();await begin(env);await confirm(env);
-  await answer(env,{response:'GOAL_COMPLETE',rawExact:true,nativeVerified:false});
-  assert.equal(state(env).phase,'blocked','transport fallback cannot complete Goal');
-  assert.equal(env.messages.length,1);
+  const before=structuredClone(state(env)),events=env.events.length;
+  await answer(env,{response,rawExact:true,nativeVerified:false});
+  assert.deepEqual(state(env),before,'an unverified observation must not poison the saved completion key or stop Goal');
+  assert.equal(env.events.length,events);assert.equal(env.messages.length,1,'unverified evidence grants no continuation');
+  env.store=env.fresh();
+  assert.equal((await answer(env,{response,rawExact:response!=='Still working',nativeVerified:true})).ok,true,
+    'the same completion is accepted once its native proof arrives, including after restart');
+  assert.equal(state(env).id,before.id);assert.equal(state(env).deadlineAt,before.deadlineAt);
+  assert.equal(state(env).phase,response==='GOAL_COMPLETE'?'completed':response==='GOAL_BLOCKED'?'blocked':'preparing');
+  assert.equal(env.messages.length,response==='Still working'?2:1);
+  assert.equal((await answer(env,{response,rawExact:true,nativeVerified:true})).ok,false,'verified duplicate stays deduplicated');
 }
 
 // Two tabs delivering the same bound completion race through one durable claim.
@@ -164,6 +172,33 @@ assert.throws(()=>policy.settings({goal:'x',maxContinuations:1,maxMinutes:Infini
   assert.equal(state(env).phase,'preparing');
   assert.equal(state(env).operation.kind,'continuation');
   assert.equal(env.messages.length,2);
+}
+
+// Native Stop can precede acknowledgement of the already-sent Goal message.
+// Resume must still check readiness and continue the interrupted answer.
+for(const phase of ['sending','clicked']) {
+  const env=fixture();await begin(env);
+  const original=structuredClone(state(env)),op=original.operation;
+  await env.store.intent({url:URL_A,tabId:7,id:original.id,operationId:op.id,text:op.text});
+  if(phase==='clicked')await env.store.report({url:URL_A,tabId:7,id:original.id,operationId:op.id,status:'clicked'});
+  await env.store.manual({url:URL_A,tabId:7});
+  await assert.rejects(()=>env.store.control({action:'resume',url:URL_A,tabId:7}),/неподтверждённую/);
+  assert.equal(env.messages.length,1,'Stop cannot acknowledge or replay the pending send');
+  await env.store.report({url:URL_A,tabId:7,id:original.id,operationId:op.id,status:'confirmed',newPromptKey:'/c/goal-fixture-a|stopped-user'});
+  assert.equal(state(env).phase,'paused');assert.equal(state(env).operation,null);
+  const paused=structuredClone(state(env));env.store=env.fresh();env.busy=true;
+  await assert.rejects(()=>env.store.control({action:'resume',url:URL_A,tabId:7}),/Synthetic manual/,
+    'Resume after Stop-before-ACK must check current readiness');
+  assert.deepEqual(state(env),paused);assert.equal(env.messages.length,1);
+  env.busy=false;
+  await env.store.control({action:'resume',url:URL_A,tabId:7,id:original.id});
+  assert.equal(state(env).phase,'preparing','Resume cannot wait forever for an interrupted answer');
+  assert.equal(state(env).operation.kind,'continuation');assert.notEqual(state(env).operation.id,op.id);
+  assert.equal(env.messages.length,2,'one explicit Resume creates one new protected continuation');
+  for(const field of ['id','goal','rules','startedAt','deadlineAt','maxMinutes','maxContinuations','continuations'])
+    assert.deepEqual(state(env)[field],original[field],field+' survives Stop, ACK, restart and Resume');
+  await assert.rejects(()=>env.store.control({action:'resume',url:URL_A,tabId:7}),/неподтверждённую/);
+  assert.equal(env.messages.length,2,'a duplicate Resume cannot dispatch again');
 }
 
 // A delayed older manual ACK must not cancel a reservation created after a
@@ -456,6 +491,32 @@ assert.throws(()=>policy.settings({goal:'x',maxContinuations:1,maxMinutes:Infini
   assert.equal(env.messages.length,1);
 }
 
+// An accepted successor must not inherit a request fence from the source.
+{
+ const env=fixture();await begin(env);await confirm(env);
+ const oldFence={requestId:'source-request',startedAt:env.time,requestSequence:1,userId:'source-user'};
+ state(env).queuedResumeFence=oldFence;
+ state(env).taskWait={id:'source-wait',minutes:2};
+ const original=structuredClone(state(env)),handoffId='fenced-source-transfer';
+ await env.store.handoffBegin({sourceUrl:URL_A,handoffId,tabId:7});
+ assert.deepEqual(state(env).queuedResumeFence,oldFence,'source retains its proof until exact target acceptance');
+ await env.store.handoffConfirm({sourceUrl:URL_A,targetUrl:URL_B,handoffId,tabId:7,
+   acceptedUserId:'accepted-target-user',deferEarlyCompletion:true});
+ assert.equal(state(env).phase,'moved');assert.deepEqual(state(env).queuedResumeFence,oldFence);
+ const target=state(env,URL_B);
+ assert.equal(target.queuedResumeFence,null);assert.equal(target.taskWait,null);
+ for(const field of ['id','goal','rules','startedAt','deadlineAt','maxContinuations','continuations'])
+  assert.equal(target[field],original[field],field+' remains unchanged');
+ assert.equal(env.messages.length,1,'transfer does not dispatch a continuation');
+ env.tabs[7]=URL_B;
+ const input={url:URL_B,tabId:7,completionKey:'/c/goal-fixture-b|accepted|answer',
+   promptKey:'/c/goal-fixture-b|accepted',response:'GOAL_COMPLETE',nativeVerified:true,rawExact:true,userId:'accepted-target-user'};
+ assert.equal((await env.store.completion(input)).ok,false,'a cached reply without the target acceptance proof stays fenced');
+ assert.equal((await env.store.completion({...input,handoffBinding:{id:'wrong',acceptedUserId:input.userId},proofStillCurrent:()=>true})).ok,false);
+ assert.equal((await env.store.completion({...input,handoffBinding:{id:handoffId,acceptedUserId:input.userId},proofStillCurrent:()=>true})).ok,true);
+ assert.equal(state(env,URL_B).phase,'completed');assert.equal(env.messages.length,1);
+}
+
 // A native-final response arriving before a handoff is confirmed is durable
 // and accepted only when its userId matches the native accepted handoff turn.
 {
@@ -693,6 +754,7 @@ console.log('Terminal marker render-settle: persisted pending, no continuation, 
  await env.store.completion(payload);
  assert.equal(state(env).manualEarlyCompletions[0].nativeMarkerPending,true);
  await env.store.manualBind({url:URL_A,tabId:7,id:state(env).id,requestId,startedAt,promptKey,userId:payload.userId,userText:'Clarify existing goal',userSentAtMs:startedAt,nativeVerified:true});
+ assert.equal(state(env).manualSupplementBinding.sourceUrl,URL_A,'new verified clarifications retain their exact source for reload recovery');
  assert.equal(state(env).phase,'waiting');assert.ok(state(env).markerPending);assert.equal(env.messages.length,1);
  await env.store.completion({...payload,rawExact:true,nativeMarkerPending:false});
  assert.equal(state(env).phase,'blocked');assert.equal(env.messages.length,1);
@@ -906,4 +968,21 @@ for(const scenario of ['valid','stale','duplicate','stopped','expired']) {
  assert.equal(result.ok,scenario==='valid',scenario);
  assert.equal((state(env).supplements||[]).length,scenario==='valid'?2:0,scenario+' is atomic');
  assert.equal(env.messages.length,1,'adopting supplements never dispatches');
+}
+
+// Journal/storage latency may cross the deadline after a valid intent. The
+// final authorization must refuse without clearing the unknown send fence.
+{
+ const env=fixture();await begin(env);const record=state(env),op=record.operation;
+ env.time=record.deadlineAt-1;
+ await env.store.intent({url:URL_A,tabId:7,id:record.id,operationId:op.id,text:op.text,baselineKey:'/c/goal-fixture-a|baseline'});
+ const saved=structuredClone(state(env)),events=env.events.length;env.time=record.deadlineAt;
+ await assert.rejects(()=>env.store.authorize({url:URL_A,tabId:7,id:record.id,operationId:op.id,text:op.text}),/разрешена|истекло/);
+ assert.deepEqual(state(env),saved,'expiry refusal preserves the persisted intent and history');assert.equal(env.events.length,events);
+ assert.equal(env.messages.length,1);assert.equal((await env.store.check({url:URL_A,tabId:7,id:record.id,operationId:op.id,phase:'sending'})).ok,false);
+}
+{
+ let env:Env;env=fixture(async()=>{env.time=state(env).deadlineAt;});
+ await env.store.start({url:URL_A,tabId:7,goal:'Do not dispatch past the deadline',maxContinuations:2,maxMinutes:1});
+ assert.equal(env.messages.length,0,'a title/preparation wait crossing the deadline cannot dispatch');
 }

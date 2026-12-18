@@ -14,12 +14,80 @@ alert.compareDocumentPosition=(node:Element)=>{
 };
 const entry:any={id:'latest',isMostRecentTurn:true,isReadOnly:false,timestampTurns:[{role:'user',sentAtMs:100000}],turn:{status:'in_progress',items:[{type:'user-message',messageId:'native-user',message:'Sent objective'},{type:'assistant-message',messageId:'native-answer'}]}};
 const fiber:any={memoizedProps:{entry},return:null};button.__reactFiber$test=fiber;alert.__reactFiber$test=fiber;
-const context=createContext({document,URL,location:{origin:'https://chatgpt.com',pathname:'/c/synthetic',href:'https://chatgpt.com/c/synthetic'}});runInContext(probe,context);
+const context=createContext({document,URL,getComputedStyle:(node:HTMLElement)=>({display:node.style.display||'block',visibility:node.style.visibility||'visible'}),
+ location:{origin:'https://chatgpt.com',pathname:'/c/synthetic',href:'https://chatgpt.com/c/synthetic'}});runInContext(probe,context);
 const inspect=()=>JSON.parse(JSON.stringify(runInContext('inspectChatError()',context)));
 assert.equal(inspect().action,'retry','current native red container does not need catalog IDs or legacy delivery flags');
 assert.equal(inspect().deliveryUserSentAtMs,100000);
 assert.equal(inspect().recoverySurface,'native-error');
 const binding=inspect().recoveryBinding;assert.equal(binding.userId,'native-user');assert.equal(binding.assistantId,'native-answer');
+
+// Retained inactive rows must not make the one visible current native row
+// ambiguous. Use the real MAIN reader with a buttonless terminal banner.
+for(const alias of [false,true]) {
+ const row=alert.parentElement!,unit=row.querySelector('[data-message-author-role="user"]')!;
+ if(alias) {
+  row.setAttribute('data-content-search-turn-key','native-user');
+  unit.setAttribute('data-chatgpt-search-unit-key','native-user:0:user');
+  unit.setAttribute('data-chatgpt-search-message-ids','native-user');
+ }
+ const originalText=alert.firstChild!.textContent;alert.firstChild!.textContent=terminal;button.remove();
+ assert.equal(inspect().action,'new-chat');
+ for(const variant of ['hidden','inert','aria-hidden','display','visibility','ancestor-hidden','ancestor-inert','ancestor-aria-hidden','ancestor-display','ancestor-visibility','inactive-shell']) {
+  const retained=row.cloneNode(true) as HTMLElement;retained.querySelector('aside')!.remove();
+  const envelope=document.createElement('section');row.before(envelope);envelope.append(retained);
+  const owner=variant.startsWith('ancestor-')||variant==='inactive-shell'?envelope:retained;
+  const attr=variant.replace('ancestor-','');
+  if(attr==='display')owner.style.display='none';
+  else if(attr==='visibility')owner.style.visibility='hidden';
+  else if(attr==='inactive-shell')owner.setAttribute('data-app-shell-active-page','false');
+  else owner.setAttribute(attr,attr==='aria-hidden'?'true':'');
+  assert.equal(inspect().action,'new-chat',`${alias?'first-user alias':'aggregate ID'} ${variant} duplicate is not a second visible owner`);
+  envelope.remove();
+ }
+ const duplicate=row.cloneNode(true);duplicate.querySelector('aside')!.remove();row.before(duplicate);
+ assert.equal(inspect().action,'unknown','two visible rows still cannot establish unique current-turn ownership');duplicate.remove();
+ alert.firstChild!.textContent=originalText;alert.append(button);
+ row.setAttribute('data-content-search-turn-key','latest');unit.removeAttribute('data-chatgpt-search-unit-key');unit.removeAttribute('data-chatgpt-search-message-ids');
+}
+{const row=alert.parentElement!,next=row.nextSibling;row.after(alert);row.remove();assert.equal(inspect().action,'unknown','an unmounted native row cannot bind an orphaned banner');document.querySelector('main')!.insertBefore(row,next);row.append(alert);}
+
+// The current renderer keys the native row by its first message, not entry.id.
+{
+ const row=alert.parentElement!,unit=row.querySelector('[data-message-author-role="user"]')!;
+ row.setAttribute('data-content-search-turn-key','native-user');
+ unit.setAttribute('data-chatgpt-search-unit-key','native-user:0:user');
+ unit.setAttribute('data-chatgpt-search-message-ids','native-user');
+ assert.equal(inspect().action,'retry','message-keyed latest red error is recognized structurally');
+ assert.equal(inspect().recoveryBinding.entryId,'latest','the durable binding retains the native aggregate ID');
+ assert.equal(inspect().deliveryUserSentAtMs,100000);
+ unit.setAttribute('data-chatgpt-search-message-ids','wrong-user');assert.equal(inspect().action,'unknown');
+ unit.setAttribute('data-chatgpt-search-message-ids','native-user');
+ const conflict=structuredClone(entry);conflict.turn.items[0].messageId='conflicting-first-user';
+ fiber.return={memoizedProps:{entry:conflict},return:null};
+ assert.equal(inspect().action,'unknown','a mismatched alias copy of the same native aggregate remains a conflict');fiber.return=null;
+ const duplicate=row.cloneNode(true);row.after(duplicate);assert.equal(inspect().action,'unknown','duplicate alias rows cannot bind');
+ (duplicate as HTMLElement).hidden=true;
+ assert.equal(inspect().action,'retry','a retained hidden alias row does not make the current error ambiguous');
+ duplicate.remove();
+ const malformed=row.cloneNode(true) as HTMLElement;
+ malformed.querySelector('aside')!.remove();
+ malformed.querySelector('[data-chatgpt-search-unit-key$=":user"]')!.setAttribute('data-chatgpt-search-message-ids','wrong-user');
+ row.before(malformed);
+ assert.equal(inspect().action,'unknown','a malformed visible alias cannot be discarded before checking row uniqueness');
+ malformed.hidden=true;
+ assert.equal(inspect().action,'retry','a malformed hidden copy still cannot shadow the visible owner');
+ malformed.remove();
+ const originalItems=entry.turn.items,originalTimes=entry.timestampTurns;
+ entry.turn.items=[...originalItems,{type:'user-message',messageId:'later-user',message:'Later sent request',sentAtMs:123000}];
+ const later=document.createElement('div');later.setAttribute('data-chatgpt-search-unit-key','native-user:2:user');later.setAttribute('data-chatgpt-search-message-ids','later-user');row.insertBefore(later,alert);
+ assert.equal(inspect().deliveryUserSentAtMs,123000,'the later user keeps its own per-message time');
+ assert.equal(inspect().recoveryBinding.userId,'later-user');
+ entry.turn.items[2].sentAtMs=null;assert.equal(inspect().deliveryUserSentAtMs,null,'never borrow the original group timestamp for a later user');
+ entry.turn.items=originalItems;entry.timestampTurns=originalTimes;later.remove();
+ row.setAttribute('data-content-search-turn-key','latest');unit.removeAttribute('data-chatgpt-search-unit-key');unit.removeAttribute('data-chatgpt-search-message-ids');
+}
+
 for(const text of ['配信がタイムアウトしました','Unknown error','A different server error']){alert.firstChild!.textContent=text;assert.equal(inspect().action,'retry');}
 for(const field of ['isMostRecentTurn','isReadOnly']){const before=entry[field];entry[field]=!before;assert.equal(inspect().action,'unknown');entry[field]=before;}
 const article=alert.parentElement!;article.setAttribute('data-content-search-turn-key','older');assert.equal(inspect().action,'unknown');article.setAttribute('data-content-search-turn-key','latest');

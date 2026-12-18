@@ -11,6 +11,27 @@ Object.assign(rows[1],{__reactFiber$test:{memoizedProps:{entries},return:null}})
 const g=globalThis as any,old={document:g.document,location:g.location};
 g.document=document;g.location={origin:'https://chatgpt.com',pathname:'/c/probe-recovery'};
 try{
+ const mountOwner=(depth:number,ownerEntries:unknown=entries)=>{
+  type Fiber={memoizedProps:Record<string,unknown>;return:Fiber|null};
+  let fiber:Fiber={memoizedProps:{entries:ownerEntries},return:null};
+  for(let i=0;i<depth;i++)fiber={memoizedProps:{},return:fiber};
+  (rows[1] as any).__reactFiber$test=fiber;
+ };
+ for(const depth of [20,43,63]) {
+  mountOwner(depth);
+  const deep=inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true);
+  assert.equal(deep.ok,true,'native entries owner at depth '+depth+' retains exact latest-row binding');
+  assert.equal(deep.userId,'user-1');assert.equal(deep.isLatest,true);assert.equal(deep.isReadOnly,false);
+ }
+ mountOwner(64);
+ assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true).reason,'native-turn-missing','owners outside the fixed 64-fiber bound remain refused');
+ for(const depth of [20,43]) {
+  mountOwner(depth,[{...entries[0],isMostRecentTurn:true}]);
+  assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true).reason,'native-turn-missing','a foreign latest row at depth '+depth+' cannot bind this mounted row');
+  mountOwner(depth,[{...entries[1],isMostRecentTurn:false}]);
+  assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true).reason,'native-turn-missing','a non-latest native entry remains refused at depth '+depth);
+ }
+ mountOwner(0);
  const n=inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true,null,100000);
  assert.deepEqual(n.recoveryTimeline.map((u:any)=>u.userId),['user-0','user-1']);
  assert.equal(n.userId,'user-0');assert.equal(n.isLatest,false);assert.equal(n.firstTurn,false,'history recovery does not falsify latest-only allocation evidence');
@@ -37,6 +58,46 @@ try{
  const aggregate=inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true,null,120000,null,'Message 1');
  assert.equal(aggregate.isLatest,true);assert.equal(aggregate.userId,'user-1');assert.equal(aggregate.historicalUserBound,true,
    'historical-user proof is independent from latest aggregate identity');
+ // Current ChatGPT rows can use the first native message ID rather than the
+ // aggregate entry ID. Later manual messages still belong to that same row.
+ for(const [i,row] of rows.entries()) {
+  row.setAttribute('data-content-search-turn-key','user-'+i);
+  for(const unit of row.querySelectorAll('[data-chatgpt-search-unit-key]'))
+   unit.setAttribute('data-chatgpt-search-unit-key',unit.getAttribute('data-chatgpt-search-unit-key')!.replace('turn-'+i,'user-'+i));
+  row.querySelector('[data-chatgpt-search-unit-key]')!.setAttribute('data-chatgpt-search-message-ids','user-'+i);
+ }
+ assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true).userId,'user-2');
+ assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',false,'/c/probe-recovery|user-0:0:user').absentPromptKey,null,
+   'a retained first-message row identity must not be declared absent');
+ const messageRow=inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true,null,120000,null,'Message 1');
+ assert.equal(messageRow.userId,'user-1');assert.equal(messageRow.historicalUserBound,true);
+ assert.deepEqual(messageRow.recoveryTimeline.map((x:any)=>x.userId),['user-0','user-1','user-2']);
+ {
+  const duplicate=rows[0].cloneNode(true) as HTMLElement;
+  for(const element of [duplicate,...duplicate.querySelectorAll('*')])Object.assign(element,{getClientRects:()=>[{width:10,height:10}]});
+  duplicate.querySelector('[data-chatgpt-search-unit-key]')!.setAttribute('data-chatgpt-search-message-ids','wrong-user');
+  rows[0].before(duplicate);
+  assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true,null,100000).reason,'historical-row-ambiguous',
+    'a malformed visible duplicate cannot disappear from the candidate count');
+  const latest=inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true,null,120000,null,'Message 1');
+  assert.equal(latest.ok,true);assert.equal(latest.recoveryTimeline,null,'ambiguous older row invalidates the timeline, not the exact current message');
+  duplicate.hidden=true;
+  assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true,null,100000).ok,true,'ordinary timestamp proof still ignores hidden retained copies');
+  duplicate.remove();
+ }
+ rows[1].setAttribute('data-content-search-turn-key','unrelated-message');
+ assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true).ok,false,'unrelated row cannot bind the latest native entry');
+ rows[1].setAttribute('data-content-search-turn-key','user-1');
+ rows[1].querySelector('[data-chatgpt-search-unit-key]')!.setAttribute('data-chatgpt-search-message-ids','unrelated-id');
+ assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true).ok,false,'row alias needs the exact native first message ID');
+ rows[1].querySelector('[data-chatgpt-search-unit-key]')!.setAttribute('data-chatgpt-search-message-ids','user-1');
+ // Restore legacy keys for the remaining independent cases.
+ for(const [i,row] of rows.entries()) {
+  row.setAttribute('data-content-search-turn-key','turn-'+i);
+  for(const unit of row.querySelectorAll('[data-chatgpt-search-unit-key]'))
+   unit.setAttribute('data-chatgpt-search-unit-key',unit.getAttribute('data-chatgpt-search-unit-key')!.replace('user-'+i+':','turn-'+i+':'));
+  row.querySelector('[data-chatgpt-search-unit-key]')!.removeAttribute('data-chatgpt-search-message-ids');
+ }
  entries[1].isReadOnly=false;rows[0].remove();
  assert.equal(inspectCompletedTurn('https://chatgpt.com/c/probe-recovery',true,null,100000).ok,false,'unrendered history cannot authorize recovery');
  entries[0].conversationId=entries[1].conversationId='local-chatgpt:fixture';

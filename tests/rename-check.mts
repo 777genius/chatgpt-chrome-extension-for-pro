@@ -7,8 +7,8 @@ type Request = { tabId: number; method: string; url: string; requestId: string; 
 type Completion = { tabId: number; url: string; requestId: string; statusCode: number };
 type ProbeOptions = { action: string; url: string; operationId: string; title: string; previousTitle?: string };
 type Result = {ok: boolean; reason?: string; clicked?: boolean; ready?: boolean; waiting?:boolean;retryable?:boolean; streaming?:boolean; title?: string; conversationId?: string};
-type Stored = {id: string; stage: string; sourceUrl: string; targetUrl: string; sentAt: number; naming: unknown; titleStatus?: string; titleReason?: string; previousTitle?: string; titleSaveStartedAt?: number; titlePreviousTargetUrl?: string; titleTargetAlias?: string; titleRetryable?:boolean;titleRetryAfter?:number;titlePrepareAttempts?:number;titlePreparationVersion?:number;titlePreparationTitle?:string;titleRefusalRetries?:number};
-type Mode = 'late-ack' | 'success' | 'no-ack' | 'failed-ack' | 'wrong-request' | 'wrong-path' | 'split-utf8' | 'wrong-cache' | 'missing-cache' | 'error-cache' | 'unsaved' | 'navigate' | 'deadline' | 'optimistic' | 'temporary-to-server' | 'wrong-alias' | 'query-normalization' | 'plural' | 'plural-post' | 'plural-wrong-id' | 'plural-wrong-title' | 'plural-failed-ack' | 'plural-get' | 'plural-wrong-tab' | 'native' | 'native-wrong-id' | 'native-wrong-title' | 'native-patch' | 'native-failed-ack' | 'native-wrong-tab' | 'streaming' | 'late-menu' | 'no-header' | 'sidebar-no-header' | 'sidebar-hidden-no-header' | 'sidebar-outside-header' | 'sidebar-menu' | 'sidebar-hidden' | 'sidebar-wrong-chat' | 'sidebar-hidden-delayed-cancel' | 'sidebar-modal' | 'sidebar-native-title' | 'sidebar-stale-visible' | 'sidebar-stale-title' | 'sidebar-stale-no-ack' | 'sidebar-stale-failed-ack';
+type Stored = {id: string; stage: string; sourceUrl: string; targetUrl: string; sentAt: number; naming: unknown; titleStatus?: string; titleReason?: string; previousTitle?: string; titleSaveStartedAt?: number; titlePreviousTargetUrl?: string; titleTargetAlias?: string; titleRetryable?:boolean;titleRetryAfter?:number;titlePrepareAttempts?:number;titlePreparationVersion?:number;titlePreparationTitle?:string;titleRefusalRetries?:number;titleNativeReadinessUnavailable?:boolean};
+type Mode = 'readiness-race' | 'late-ack' | 'success' | 'no-ack' | 'failed-ack' | 'wrong-request' | 'wrong-path' | 'split-utf8' | 'wrong-cache' | 'missing-cache' | 'error-cache' | 'unsaved' | 'navigate' | 'deadline' | 'optimistic' | 'temporary-to-server' | 'wrong-alias' | 'query-normalization' | 'plural' | 'plural-post' | 'plural-wrong-id' | 'plural-wrong-title' | 'plural-failed-ack' | 'plural-get' | 'plural-wrong-tab' | 'native' | 'native-wrong-id' | 'native-wrong-title' | 'native-patch' | 'native-failed-ack' | 'native-wrong-tab' | 'streaming' | 'late-menu' | 'no-header' | 'sidebar-no-header' | 'sidebar-hidden-no-header' | 'sidebar-outside-header' | 'sidebar-menu' | 'sidebar-svg' | 'sidebar-inline' | 'sidebar-inline-blur' | 'sidebar-inline-blur-delayed' | 'sidebar-inline-blur-late-request' | 'sidebar-inline-no-ack' | 'sidebar-inline-owner-edit' | 'sidebar-hidden' | 'sidebar-wrong-chat' | 'sidebar-hidden-delayed-cancel' | 'sidebar-modal' | 'sidebar-native-title' | 'sidebar-stale-visible' | 'sidebar-stale-title' | 'sidebar-stale-no-ack' | 'sidebar-stale-failed-ack';
 const sourceUrl = 'https://chatgpt.com/c/source';
 const targetUrl = 'https://chatgpt.com/c/target';
 const temporaryUrl='https://chatgpt.com/c/local-chatgpt%3Alocal-target-id';
@@ -21,7 +21,7 @@ const scripts = ['handoff-title.js','chat-title-probe.js','handoff-renamer.js'].
 function harness(mode: Mode = 'success') {
   const {document,window} = parseHTML(`<html><head><title>${evidence.title}</title></head><body>${evidence.header}<main><form data-composer-body><div contenteditable="true">Owner draft\nKeep this exact</div><button type="submit">Send</button></form></main></body></html>`);
   Object.defineProperty(window.HTMLElement.prototype,'getClientRects',{value(){return this.hidden ? [] : [{width:240,height:32}];},configurable:true});
-  let time = 100;
+  let time = 100, inspections = 0, readinessRaced = false;
   const location = {href:mode==='temporary-to-server'?temporaryUrl:mode==='query-normalization'?`${targetUrl}/?model=pro#latest`:targetUrl};
   const events: Record<string,unknown>[] = [];
   const storage: Record<string,unknown> = {};
@@ -29,6 +29,8 @@ function harness(mode: Mode = 'success') {
   let opened = 0, selected = 0, saved = 0, sent = 0, cancels = 0;
   let clickAt = 0;
   let delayedCompletion:(()=>void)|null=null;
+  let journalHook:((event:Record<string,unknown>)=>void|Promise<void>)|null=null,inspectHook:(()=>void)|null=null,fillRefused=false;
+  const handoffWrites=new Map<number,Promise<unknown>>();let transientFill=false;
   let menuReady=mode!=='late-menu'&&!mode.startsWith('sidebar-');
   const sourceTitle=mode==='split-utf8'?'Задача 🦊':'Original';
   const before: ((value: Request)=>void)[] = [], complete: ((value: Completion)=>void)[] = [];
@@ -55,8 +57,47 @@ function harness(mode: Mode = 'success') {
       const mask=icon.getAttribute('style')!.match(/mask-image:\s*(.*?);\s*mask-position/s)?.[1]||'';
       Object.defineProperty(icon,'style',{value:{maskImage:mask},configurable:true});
     }
+    if(withRename&&(mode==='sidebar-svg'||mode.startsWith('sidebar-inline')))menu.querySelector('[role="menuitem"]')!.innerHTML='<svg><use href="/assets/icons.svg#codex-icon-pencil-light-16" /></svg>Rename';
     menu.querySelector('[role="menuitem"]')!.addEventListener('click',()=>{
       selected++;
+      if(mode.startsWith('sidebar-inline')) {
+        const row=trigger.closest('[data-sidebar-cycle-item]')!,link=row.querySelector('a')!,input=document.createElement('input');
+        input.setAttribute('data-inline-rename-input','true');input.value=link.textContent!;
+        (input as any).__reactProps$test={value:input.value};
+        input.addEventListener('input',()=>{
+          assert.equal((storage['handoff:7'] as Stored).titleStatus,'saving','blur-capable input requires intent before edit');
+          assert.ok((storage['handoff:7'] as Stored).titleSaveStartedAt);
+          (input as any).__reactProps$test={value:input.value};
+          if(mode.startsWith('sidebar-inline-blur'))input.dispatchEvent(new window.Event('blur'));
+        });
+        const commitInline=()=>{
+          saved++;clickAt=time;
+          const request:Request={tabId:7,method:'POST',url:'https://chatgpt.com/backend-api/conversation/id/target/rename',requestId:'inline-title',requestBody:{raw:[{bytes:new TextEncoder().encode(JSON.stringify({title:input.value})).buffer as ArrayBuffer}]}};
+          const observe=()=>before.forEach(fn=>fn(request));
+          const acknowledge=()=>complete.forEach(fn=>fn({tabId:7,url:request.url,requestId:request.requestId,statusCode:200}));
+          if(mode==='sidebar-inline-blur-delayed'||mode==='sidebar-inline-blur-late-request') {
+            // Retain the editor and old browser title until the delayed native
+            // result. A second Enter here would execute commitInline again.
+            if(mode==='sidebar-inline-blur-delayed')observe();
+            delayedCompletion=()=>{
+              if(mode==='sidebar-inline-blur-late-request')observe();
+              link.textContent=input.value;input.replaceWith(link);acknowledge();
+            };
+            return;
+          }
+          document.title=input.value;link.textContent=input.value;input.replaceWith(link);
+          if(mode==='sidebar-inline-no-ack')return;
+          observe();acknowledge();
+        };
+        input.addEventListener('blur',commitInline);
+        input.addEventListener('keydown',event=>{
+          if((event as KeyboardEvent).key==='Escape'){input.replaceWith(link);return;}
+          if((event as KeyboardEvent).key==='Enter')commitInline();
+        });
+        link.replaceWith(input);menu.remove();
+        if(mode==='sidebar-inline-owner-edit'){input.value='Owner edited title';(input as any).__reactProps$test={value:input.value};}
+        return;
+      }
       const dialog=document.createElement('section');dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');dialog.innerHTML=dialogEvidence.html;document.body.append(dialog);
       // Native modal temporarily makes the header inert; the stored operation
       // must still permit fill/save without reauthorizing through that header.
@@ -90,6 +131,7 @@ function harness(mode: Mode = 'success') {
   if(mode==='no-header'||mode==='sidebar-no-header'||mode==='sidebar-hidden-no-header'||mode==='sidebar-outside-header')actions.remove();
   if(mode.startsWith('sidebar-')) {
     const row=document.createElement('div');row.setAttribute('data-sidebar-cycle-item','');
+    row.setAttribute('data-sidebar-archive-chatgpt-id','target');row.setAttribute('aria-current','page');
     row.innerHTML=`<a aria-current="page" href="${mode==='sidebar-wrong-chat'?'https://chatgpt.com/c/other':targetUrl}">Native saved chat</a><button id="saved-chat-menu" aria-haspopup="menu"><svg><use href="#ellipsis-horizontal" /></svg></button>`;
     const link=row.querySelector('a')!,trigger=row.querySelector('button')!;
     link.textContent=mode==='sidebar-native-title'||mode.startsWith('sidebar-stale')?'Server stored title':document.title;
@@ -113,7 +155,8 @@ function harness(mode: Mode = 'success') {
     Date:class extends Date{static now(){return time;}},setTimeout:(fn:()=>void,ms:number)=>{time+=ms;if(delayedCompletion&&time>=clickAt+59000){delayedCompletion();delayedCompletion=null;}if(mode==='temporary-to-server'&&time>=10100)location.href=targetUrl;queueMicrotask(fn);},
     handoffKey:(id:number)=>`handoff:${id}`,
     journalChatId:(url:string)=>new URL(url).pathname.split('/').at(-1),
-    appendJournal:async(event:Record<string,unknown>)=>events.push(structuredClone(event)),
+    handoffWrites,
+    appendJournal:async(event:Record<string,unknown>)=>{events.push(structuredClone(event));await journalHook?.(event);},
     journalInBackground:(event:Record<string,unknown>)=>events.push(structuredClone(event)),
     chrome:{
       storage:{local:{get:async(key:string|string[])=>structuredClone(Object.fromEntries((Array.isArray(key)?key:[key]).map(k=>[k,storage[k]]))),set:async(value:Record<string,unknown>)=>{storageWrites.push(structuredClone(value));Object.assign(storage,structuredClone(value));}}},
@@ -124,6 +167,9 @@ function harness(mode: Mode = 'success') {
           readiness.isReady=time>=69100;
           if(args[0].action!=='inspect')time+=250;
         }
+        if(args[0].action==='inspect'){inspections++;if(saved)inspectHook?.();}
+        if(mode==='sidebar-inline'&&transientFill&&args[0].action==='fill'&&(args[0] as any).saveIntent===true&&!fillRefused){fillRefused=true;return [{result:{ok:false,retryable:true,reason:'title-model-not-ready'}}];}
+        if(mode==='readiness-race'&&args[0].action==='open'&&!readinessRaced){readinessRaced=true;readiness.isReady=false;}
         return [{result:func(args[0])}];
       }}
     }});
@@ -133,9 +179,11 @@ function harness(mode: Mode = 'success') {
   storage['handoff:7']={id:'handoff',stage:'sent',sourceUrl,targetUrl:mode==='temporary-to-server'?temporaryUrl:targetUrl,sentAt:100,naming} satisfies Stored;
   const rename = (options?:{recoverTemporaryTarget?:boolean;goalOperationId?:string;recoverNativeTitle?:string})=>{ctx.renameOptions=options;return runInContext('renameSavedHandoff(7,"handoff",renameOptions)',ctx) as Promise<Result>;};
   const probe = (options:ProbeOptions)=>{ctx.options=options;return runInContext('controlChatTitle(options)',ctx) as Result;};
-  return {rename,probe,events,storage,storageWrites,document,location,
+  return {rename,probe,events,storage,storageWrites,document,location,handoffWrites,
+    onJournal:(hook:typeof journalHook)=>{journalHook=hook;},onSavedInspect:(hook:typeof inspectHook)=>{inspectHook=hook;},refuseFillOnce:()=>{transientFill=true;},get fillRefused(){return fillRefused;},
+    duplicateRequest:()=>before.forEach(fn=>fn({tabId:7,method:'POST',url:'https://chatgpt.com/backend-api/conversation/id/target/rename',requestId:'different-native-request',requestBody:{raw:[{bytes:new TextEncoder().encode(JSON.stringify({title:expectedTitle})).buffer as ArrayBuffer}]}})),
     advance(ms:number){time+=ms;},allowReady(){readiness.isReady=true;readiness.isStreaming=false;(share as unknown as HTMLButtonElement).disabled=false;},allowMenu(){menuReady=true;},
-    get record(){return storage['handoff:7'] as Stored;},get time(){return time;},get opened(){return opened;},get selected(){return selected;},get saved(){return saved;},get sent(){return sent;},get clickAt(){return clickAt;}};
+    setNativeReady(value:boolean){readiness.isReady=value;},get inspections(){return inspections;},get record(){return storage['handoff:7'] as Stored;},get time(){return time;},get opened(){return opened;},get selected(){return selected;},get saved(){return saved;},get sent(){return sent;},get clickAt(){return clickAt;}};
 }
 
 {
@@ -158,6 +206,62 @@ function harness(mode: Mode = 'success') {
   assert.equal(result.ok,true);assert.equal(h.record.titleStatus,'confirmed');
   assert.equal(h.saved,1,'exact sidebar menu renames even when the header has no ellipsis');
   assert.equal(h.sent,0,'rename never submits the message composer');
+}
+{
+  const h=harness('sidebar-svg');
+  const share=h.document.querySelector('header button[aria-label="Поделиться"]')||
+    Array.from(h.document.querySelectorAll('header button')).find(n=>n.textContent?.includes('Поделиться'))!;
+  share.setAttribute('aria-disabled','true');
+  const result=await h.rename();
+  assert.equal(result.ok,true,result.reason||'disabled Share does not disable native sidebar Rename');
+  assert.equal(h.record.titleStatus,'confirmed');
+  assert.equal(h.document.title,expectedTitle);
+  assert.equal(h.saved,1);assert.equal(h.sent,0);
+}
+for(const mode of ['sidebar-inline','sidebar-inline-blur','sidebar-inline-blur-delayed','sidebar-inline-blur-late-request'] as const) {
+  const h=harness(mode);
+  const result=await h.rename();assert.equal(result.ok,true,result.reason||'inline rename');assert.equal(h.record.titleStatus,'confirmed');
+  assert.equal(h.document.title,expectedTitle);assert.equal(h.saved,1);assert.equal(h.sent,0);
+  assert.equal(h.events.filter(event=>event.kind==='handoff.title_request').length,1,'blur and Enter never create two matching requests');
+  await h.rename();assert.equal(h.saved,1,'confirmed inline Enter is never repeated');
+}
+{
+  const h=harness('sidebar-inline'),options={url:targetUrl,operationId:'handoff',title:expectedTitle,previousTitle:evidence.title};
+  assert.equal(h.probe({...options,action:'open'}).ok,true);
+  for(let i=0;i<4&&!h.document.querySelector('input[data-inline-rename-input]');i++)h.probe({...options,action:'select'});
+  const input=h.document.querySelector('input[data-inline-rename-input]')!;
+  assert.ok(input);
+  h.location.href='https://chatgpt.com/c/another-chat';
+  h.probe({...options,action:'cancel'});
+  assert.equal(input.isConnected,true,'old inline editor cannot be cancelled from a different live route');
+  assert.equal(h.saved,0);
+}
+{
+  const h=harness('sidebar-svg');
+  const share=Array.from(h.document.querySelectorAll('header button')).find(n=>n.textContent?.includes('Поделиться'))!;
+  const props=(share as any).__reactFiber$test.memoizedProps;props.isStreaming=true;
+  share.setAttribute('aria-disabled','true');
+  await h.rename();assert.equal(h.opened,0,'sidebar fallback never opens during native streaming');
+  assert.equal(h.saved,0);assert.equal(h.record.titlePrepareAttempts,0);
+}
+{
+  const h=harness('sidebar-inline-no-ack');
+  assert.equal((await h.rename()).ok,false);assert.equal(h.saved,1);
+  await h.rename();assert.equal(h.saved,1,'unknown inline save is never repeated');
+}
+{
+  const h=harness('sidebar-inline-owner-edit');
+  assert.equal((await h.rename()).ok,false);assert.equal(h.saved,0);
+  assert.equal(h.record.titleSaveStartedAt,undefined,'owner edit is refused before save intent');
+  assert.equal(h.document.querySelector('input[data-inline-rename-input]')?.getAttribute('value'),'Owner edited title');
+}
+{
+  const h=harness(),options={url:targetUrl,operationId:'handoff',title:expectedTitle,previousTitle:evidence.title};
+  for(const action of ['open','select'])assert.equal(h.probe({...options,action}).ok,true);
+  h.document.querySelector('[role="dialog"]')!.remove();
+  const result=h.probe({...options,action:'fill'});
+  assert.equal(result.ok,false);assert.equal(result.reason,'rename-form-not-ready');
+  assert.equal(h.saved,0,'a remounted/missing native input is a no-save wait, not a TypeError');
 }
 {
   const h=harness('sidebar-hidden-no-header');const result=await h.rename();
@@ -357,9 +461,14 @@ for(const mode of ['streaming','late-menu'] as const) {
 {
   const h=harness('unsaved');
   for(let i=0;i<3;i++){await h.rename();h.advance(10000);}
-  assert.equal(h.record.titlePrepareAttempts,3);assert.equal(h.record.titleRetryable,false);
-  h.allowReady();const before=h.time;
-  await h.rename();assert.equal(h.time,before);assert.equal(h.opened,0);assert.equal(h.saved,0,'exhausted preparation never starts an unbounded background job');
+  assert.equal(h.record.titlePrepareAttempts,3);assert.equal(h.record.titleRetryable,true);
+  h.advance(300000);const before=h.time,inspections=h.inspections;
+  await h.rename();assert.equal(h.time,before);assert.equal(h.inspections,inspections+1,'exhausted preparation makes only one passive readiness observation');
+  assert.equal(h.opened,0);assert.equal(h.saved,0);assert.equal(h.record.titlePrepareAttempts,3);
+  await h.rename();assert.equal(h.inspections,inspections+1,'duplicate events obey the passive cooldown');
+  h.allowReady();h.advance(300000);await h.rename();
+  assert.equal(h.record.titleStatus,'confirmed');assert.equal(h.saved,1,'late concrete native readiness can prepare exactly one save');
+  await h.rename();assert.equal(h.saved,1);
 }
 {
   const h=harness('unsaved');
@@ -581,4 +690,164 @@ for(const mode of ['sidebar-stale-no-ack','sidebar-stale-failed-ack'] as const){
  assert.equal(result.ok,true,result.reason||'slow native save acknowledgement retains the complete save window');
  assert.equal(h.record.titleStatus,'confirmed');assert.equal(h.saved,1);assert.ok(h.time-h.clickAt>=59000);
  await h.rename({goalOperationId:'goal-slow-ack'});assert.equal(h.saved,1,'late accepted save is never replayed');
+}
+
+
+// The rename job shares the handoff writer without holding it during native
+// ACK waits. A replaced handoff can never be restored by an older title write.
+for(const phase of ['waiting','saving','confirmed']) {
+ const h=harness();const replacement=structuredClone({...h.record,id:'newer-handoff',stage:'navigating',targetUrl:'https://chatgpt.com/c/next'});
+ let raced=false;
+ h.onJournal(event=>{if(!raced&&event.kind===(phase==='confirmed'?'handoff.title_confirmation_attempted':'handoff.title_'+phase)){raced=true;h.storage['handoff:7']=structuredClone(replacement);}});
+ const result=await h.rename();
+ assert.equal(raced,true,phase);
+ assert.equal(result.ok,false,phase+' refuses the replaced record');
+ assert.deepEqual(h.record,replacement,phase+' cannot overwrite the newer handoff');
+ assert.equal(h.handoffWrites.size,0,'title commit releases the shared writer');
+ if(phase!=='confirmed')assert.equal(h.saved,0,'a refused title intent never submits');
+ assert.equal(h.sent,0);
+}
+{
+ const h=harness();let release!:()=>void;
+ const pending=new Promise<void>(resolve=>{release=resolve;});
+ h.handoffWrites.set(7,pending);
+ const rename=h.rename();
+ for(let i=0;i<8;i++)await Promise.resolve();
+ assert.equal(h.events.length,0,'title write waits for the earlier handoff writer');
+ release();assert.equal((await rename).ok,true);
+ assert.equal(h.handoffWrites.size,0);
+ const confirmed=h.storageWrites.find(write=>(write['handoff:7'] as Stored)?.titleStatus==='confirmed');
+ assert.ok(confirmed?.['chatgpt-handoff-title:'+targetUrl],'title lineage and confirmed handoff status commit together');
+}
+{
+ const h=harness('sidebar-inline');
+ Object.assign(h.record,{titleStatus:'failed',titleReason:'title-form-changed',titleSaveStartedAt:100,titleInlineSaveIntent:true,previousTitle:h.document.title});
+ await h.rename();
+ assert.equal(h.saved,0);assert.equal(h.opened,0);
+ assert.equal(h.record.titleSaveStartedAt,100,'uncertain inline blur/save intent cannot be erased by preparation recovery');
+}
+
+// Losing native readiness after inspect is an explicit pre-open refusal.
+{
+ const h=harness('readiness-race');const first=await h.rename();
+ assert.equal(first.waiting,true);assert.equal(first.retryable,true);assert.equal(h.opened,0);assert.equal(h.saved,0);
+ assert.equal(h.record.titleSaveStartedAt,undefined);h.allowReady();h.advance(10000);
+ await h.rename();assert.equal(h.record.titleStatus,'confirmed');assert.equal(h.saved,1);
+}
+// Legacy pre-open failures may resume only without any durable save intent.
+for(const unsafe of [false,'previousTitle','titleSaveStartedAt','titleInlineSaveIntent'] as const){
+ const h=harness();Object.assign(h.record,{titleStatus:'failed',titleReason:'chat-not-ready',titlePreparationTitle:h.document.title});
+ if(unsafe)(h.record as any)[unsafe]=unsafe==='titleInlineSaveIntent'?true:100;
+ await h.rename();assert.equal(h.saved,unsafe?0:1);assert.equal(h.opened,unsafe?0:1);
+}
+for(const change of ['owner-title','foreign-modal','new-handoff','route'] as const){
+ const h=harness('unsaved');for(let i=0;i<3;i++){await h.rename();h.advance(10000);}
+ h.allowReady();h.advance(300000);h.record.titlePreparationTitle=h.document.title;
+ if(change==='owner-title')h.document.title='Owner changed title';
+ if(change==='foreign-modal'){const modal=h.document.createElement('div');modal.setAttribute('role','dialog');modal.setAttribute('aria-modal','true');h.document.body.append(modal);}
+ if(change==='new-handoff')h.record.id='replacement-handoff';
+ if(change==='route')h.location.href='https://chatgpt.com/c/other';
+ await h.rename();assert.equal(h.saved,0,change);assert.equal(h.opened,0,change);
+}
+
+// The real content trigger can run before the native first response settles,
+// including when no legacy Stop test-id is mounted. Native streaming wins;
+// a later completion/focus trigger observes readiness and saves only once.
+{
+ const h=harness('streaming'),content=readFileSync('extension/content-script.js','utf8');
+ const first=content.indexOf('  async function renameHandoff() {'),last=content.indexOf('  function errorTextForAlert(',first);
+ assert.ok(first>0&&last>first);let calls=0;
+ const ctx=createContext({URL,location:h.location,document:h.document,handoffRecord:h.record,
+  isGenerating:()=>false,notifyOperationWarning:()=>{},runtimeMessage:async(message:{type:string})=>{
+   assert.equal(message.type,'CHATGPT_HANDOFF_RENAME');calls++;return h.rename();
+  }});
+ runInContext(readFileSync('extension/handoff-title.js','utf8'),ctx);runInContext(content.slice(first,last),ctx);
+ await runInContext('renameHandoff()',ctx);assert.equal(h.saved,0);assert.equal(h.opened,0);
+ assert.equal(h.record.titlePrepareAttempts,0,'native streaming does not consume preparation');
+ h.allowReady();await runInContext('renameHandoff()',ctx);
+ assert.equal(h.saved,1);assert.equal(h.record.titleStatus,'confirmed');
+ await runInContext('renameHandoff()',ctx);assert.equal(h.saved,1);assert.equal(calls,2,'confirmed content trigger is idempotent');
+}
+
+
+// A permanently ready header is not new evidence that an unsupported menu
+// gained Rename. Passive checks cannot renew intrusive preparation forever.
+{
+ const h=harness('late-menu');for(let i=0;i<3;i++){await h.rename();h.advance(10000);}
+ const opened=h.opened;assert.equal(opened,3);
+ const unchanged=structuredClone(h.record),writes=h.storageWrites.length,journal=h.events.length;
+ for(let i=0;i<4;i++){
+  h.advance(300000);const probes=h.inspections;await h.rename();
+  assert.equal(h.inspections,probes+1);assert.equal(h.opened,opened);
+  assert.deepEqual(h.record,unchanged,'unchanged passive observation does not rewrite handoff');
+  assert.equal(h.storageWrites.length,writes);assert.equal(h.events.length,journal);assert.equal(h.handoffWrites.size,0);
+  await h.rename();assert.equal(h.inspections,probes+1,'in-memory cooldown suppresses duplicate wake');
+ }
+ h.setNativeReady(false);h.advance(300000);await h.rename();assert.equal(h.opened,opened);
+ assert.equal(h.record.titleNativeReadinessUnavailable,true,'new evidence is still durable');
+ assert.equal(h.storageWrites.length,writes+1);assert.equal(h.events.length,journal+1);
+ h.allowReady();h.allowMenu();h.advance(300000);await h.rename();
+ assert.equal(h.saved,1,'a proven native not-ready to ready transition permits one bounded recovery window');
+}
+{
+ const h=harness('late-menu');for(let i=0;i<3;i++){await h.rename();h.advance(10000);}
+ h.setNativeReady(false);h.advance(300000);await h.rename();h.allowReady();h.advance(300000);
+ for(let i=0;i<3;i++){await h.rename();h.advance(10000);}
+ const opened=h.opened;assert.equal(opened,6,'one readiness recovery retains a bounded menu budget');
+ h.setNativeReady(false);h.advance(300000);await h.rename();h.allowReady();h.advance(300000);await h.rename();
+ assert.equal(h.opened,opened,'unsupported UI cannot recycle readiness recovery windows');assert.equal(h.saved,0);
+}
+
+for(const change of ['missing-baseline','owner-title'] as const){
+ const h=harness();Object.assign(h.record,{titleStatus:'failed',titleReason:'chat-not-ready'});
+ if(change==='owner-title'){h.record.titlePreparationTitle=h.document.title;h.document.title='Owner changed title';}
+ await h.rename();assert.equal(h.opened,0,change);assert.equal(h.saved,0,change);
+ assert.equal(h.record.titleStatus,'failed','legacy refusal cannot acquire a new owner-title baseline');
+}
+
+
+// The durable inline intent is an async boundary: neither a replacement
+// inline editor nor a same-title dialog for another chat belongs to it.
+for(const replacement of ['dialog','inline']) {
+ const h=harness('sidebar-inline');
+ let foreign:HTMLInputElement|null=null,edits=0,submits=0;
+ h.onJournal(event=>{
+  if(event.kind!=='handoff.title_saving'||foreign)return;
+  const old=h.document.querySelector('input[data-inline-rename-input]')! as HTMLInputElement;
+  assert.ok(old);const value=old.value;
+  if(replacement==='dialog') {
+   old.remove();const dialog=h.document.createElement('section');
+   dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');dialog.innerHTML=dialogEvidence.html;
+   h.document.body.append(dialog);foreign=dialog.querySelector('input')!;
+   dialog.querySelector('button[type="submit"]')!.addEventListener('click',()=>submits++);
+  } else {
+   foreign=old.cloneNode(true) as HTMLInputElement;old.replaceWith(foreign);
+   foreign.addEventListener('keydown',()=>submits++);
+  }
+  foreign.value=value;(foreign as any).__reactProps$foreign={value};
+  foreign.addEventListener('input',()=>edits++);
+ });
+ const result=await h.rename();
+ assert.equal(result.ok,false,replacement+' cannot inherit the bound inline editor');
+ assert.equal(result.reason,'title-form-changed');
+ assert.equal(edits,0);assert.equal(submits,0);assert.equal(h.saved,0);
+ assert.ok(foreign);assert.equal((foreign as HTMLInputElement).value,evidence.title);
+ assert.equal(h.record.titleStatus,'failed');
+ await h.rename();assert.equal(h.saved,0,'uncertain inline intent remains fenced');
+}
+
+// A second matching HTTP request invalidates the first ACK until the exact
+// confirmation commit seals request observation.
+for(const race of ['inspect','commit']) {
+ const h=harness();let duplicated=false;const duplicate=()=>{if(!duplicated){duplicated=true;h.duplicateRequest();}};
+ if(race==='inspect')h.onSavedInspect(duplicate);else h.onJournal(event=>{if(event.kind==='handoff.title_confirmation_attempted')duplicate();});
+ const result=await h.rename();assert.equal(duplicated,true);assert.equal(result.ok,false,race);assert.equal(h.record.titleStatus,'failed');
+ assert.equal(h.storage['chatgpt-handoff-title:'+targetUrl],undefined);assert.equal(h.events.some(event=>event.kind==='handoff.title_confirmed'),false);
+ await h.rename();assert.equal(h.saved,1,'an ambiguous save is not retried');
+}
+
+{
+ const h=harness('sidebar-inline');h.refuseFillOnce();const result=await h.rename();
+ assert.equal(h.fillRefused,true,'explicit pre-mutation refusal exercised after intent');assert.equal(result.ok,true);assert.equal(h.saved,1);assert.equal(h.record.titleStatus,'confirmed');
+ await h.rename();assert.equal(h.saved,1,'bounded preparation retry does not repeat the save');
 }

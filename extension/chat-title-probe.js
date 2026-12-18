@@ -29,9 +29,35 @@ function controlChatTitle(options) {
       .find(node=>visible(node)&&!node.disabled&&
         node.querySelector('use[href$="#codex-icon-sidebar-hidden-light-16"]'));
   }
+  function inlineInput(state) {
+    const row=state?.inlineRow;
+    if(!row?.isConnected||row.getAttribute('data-sidebar-archive-chatgpt-id')!==new URL(state.url).pathname.split('/').at(-1)||
+        row.getAttribute('aria-current')!=='page')return null;
+    const inputs=Array.from(row.querySelectorAll('input[data-inline-rename-input="true"]')).filter(visible);
+    return inputs.length===1?inputs[0]:null;
+  }
   if (options.action==='cancel') {
     const state=globalThis.__chatgptNotifierTitleOperation;
     if(state?.id===options.operationId) {
+      if(chatUrl(location.href)!==state.url) {
+        // A retained sidebar can still contain the old editor after navigation.
+        delete globalThis.__chatgptNotifierTitleOperation;
+        return {ok:true};
+      }
+      const inline=inlineInput(state);
+      if(inline&&(!state.inlineEditor||state.inlineEditor===inline)&&!state.form&&!state.saved&&!state.inlineBlurred&&options.saveObserved!==true&&
+          [state.title,state.previousFormTitle].includes(inline.value)) {
+        inline.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',bubbles:true,cancelable:true}));
+        // Closing the sidebar while this input is mounted can trigger onBlur
+        // and save it. Wait for native Escape cleanup instead.
+        if(inline.isConnected) {
+          if(options.finalCleanup)delete globalThis.__chatgptNotifierTitleOperation;
+          return {ok:true,pending:!options.finalCleanup};
+        }
+      } else if(inline) {
+        if(options.finalCleanup)delete globalThis.__chatgptNotifierTitleOperation;
+        return {ok:true,pending:!options.finalCleanup};
+      }
       const input=state.form?.isConnected?state.form.querySelector('input'):null;
       const unchanged=[state.title,state.previousTitle,state.previousFormTitle];
       const unchangedInput=input&&input.closest('form')===state.form&&unchanged.includes(input.value);
@@ -68,6 +94,7 @@ function controlChatTitle(options) {
   const sidebarMenu=Array.from(sidebarRow?.querySelectorAll('button[aria-haspopup="menu"]')||[])
     .find(node=>visible(node)&&!node.disabled&&node.id&&node.querySelector('use[href*="ellipsis-horizontal"]'));
   let ready = false;
+  let nativeReady = false;
   let streaming = false;
   const nativeConversationIds=new Set();
   // Native share control exposes server readiness for this conversation.
@@ -80,6 +107,7 @@ function controlChatTitle(options) {
           (props.conversationId===chatId||/^local-chatgpt:/.test(props.conversationId)))streaming=true;
       if (props?.isReady===true && typeof props.conversationId==='string') {
         nativeConversationIds.add(props.conversationId);
+        if(props.conversationId===chatId || /^local-chatgpt:/.test(props.conversationId))nativeReady=true;
         // Native isReady can become true while the share/action control is
         // still disabled for the first streaming response. That menu omits
         // Rename entirely; wait for its real enabled state before opening it.
@@ -106,7 +134,10 @@ function controlChatTitle(options) {
     const query=client.getQueryCache().getAll().find(q=>q.queryKey?.[0]==='chatgpt-conversation'&&q.queryKey[1]===chatId);
     if(query?.state?.data?.conversation_id && query.state.data.conversation_id!==chatId)canonicalMismatch=true;
   }
-  ready=ready&&!canonicalMismatch&&!streaming;
+  // Share can stay aria-disabled after the first response even though the
+  // saved chat's sidebar Rename works. Native identity/readiness still gates
+  // opening the sidebar; selection below requires its exact current-chat row.
+  ready=(ready||nativeReady&&Boolean(sidebarMenu||sidebarToggle))&&!canonicalMismatch&&!streaming;
   if (options.action === 'inspect') return {ok:true,ready:ready&&Boolean(actions||sidebarMenu||sidebarToggle),streaming,
     modalOpen:Array.from(document.querySelectorAll('[role="dialog"][aria-modal="true"]')).some(visible),title:document.title,
     sidebarTitle:savedChatLink(options.url)?.textContent||null,url:location.href,
@@ -129,7 +160,7 @@ function controlChatTitle(options) {
   }
   if (!state || state.id!==options.operationId || state.url!==options.url || state.title!==options.title || Date.now()-state.createdAt>60000) return {ok:false,reason:'title-operation-changed'};
   if(options.action==='sync-title') {
-    if(state.saved!==true||options.serverConfirmed!==true||savedChatLink(state.url)?.textContent!==state.title)
+    if(state.saved!==true&&state.inlineBlurred!==true||options.serverConfirmed!==true||savedChatLink(state.url)?.textContent!==state.title)
       return {ok:false,reason:'native-title-not-confirmed'};
     if(document.title!==state.previousTitle&&document.title!==state.title)return {ok:false,reason:'title-edited-by-user'};
     document.title=state.title;
@@ -137,9 +168,12 @@ function controlChatTitle(options) {
   }
   if (options.action==='select') {
     let menu=Array.from(document.querySelectorAll('[role="menu"]')).find(n=>state.triggerId&&visible(n)&&n.getAttribute('aria-labelledby')===state.triggerId);
-    const rename=Array.from(menu?.querySelectorAll('[role="menuitem"]')||[]).find(n=>Array.from(n.querySelectorAll('[style]')).some(icon=>{
-      try {return decodeURIComponent(icon.style.maskImage||'').includes('M11.7313 4.20472');} catch {return false;}
-    }));
+    const renameItems=Array.from(menu?.querySelectorAll('[role="menuitem"]')||[]).filter(n=>
+      Array.from(n.querySelectorAll('use[href]')).some(icon=>/#codex-icon-pencil-light-(?:16|20)$/.test(icon.getAttribute('href')||''))||
+      Array.from(n.querySelectorAll('[style]')).some(icon=>{
+        try {return decodeURIComponent(icon.style.maskImage||'').includes('M11.7313 4.20472');} catch {return false;}
+      }));
+    const rename=renameItems.length===1?renameItems[0]:null;
     if (!rename && !state.selected) {
       // A newly saved chat can retain its local header identity. Its native
       // sidebar menu already exposes Rename for the confirmed server URL.
@@ -166,6 +200,7 @@ function controlChatTitle(options) {
           if(typeof state.expectedNativeTitle==='string'&&link.textContent!==state.expectedNativeTitle)
             return {ok:false,reason:'native-title-changed'};
           state.previousFormTitle=link.textContent;
+          state.inlineRow=link.closest('[data-sidebar-archive-chatgpt-id]');
           state.triggerId=trigger.id;
           trigger.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,pointerType:'mouse',ctrlKey:false}));
           trigger.click();
@@ -179,8 +214,43 @@ function controlChatTitle(options) {
     return {ok:true};
   }
   if (!state.selected) return {ok:false,reason:'rename-not-selected'};
+  if(options.action==='save'&&state.inlineBlurred===true) {
+    return options.saveIntent===true?{ok:true,awaitingAck:true}:{ok:false,reason:'title-save-intent-missing'};
+  }
+  const inline=inlineInput(state);
+  // The first fill identifies a blur-capable editor before the worker awaits
+  // durable intent. Its disappearance cannot authorize a different form.
+  if(state.inlineEditor&&state.inlineEditor!==inline||inline&&state.form)
+    return {ok:false,reason:'title-form-changed'};
+  if(inline) {
+    if(document.title!==state.previousTitle||state.input&&state.input!==inline)return {ok:false,reason:'title-form-changed'};
+    const key=Object.keys(inline).find(key=>key.startsWith('__reactProps$'));
+    if(!key||inline[key]?.value!==inline.value)return {ok:false,retryable:true,reason:'title-model-not-ready'};
+    if(options.action==='fill') {
+      if(inline.value!==state.previousFormTitle)return {ok:false,reason:'title-edited-by-user'};
+      // Inline Rename commits on blur as well as Enter. The worker must save
+      // its durable intent and start ACK observation before changing the value.
+      state.inlineEditor=inline;
+      state.input=inline;
+      if(options.saveIntent!==true)return {ok:true,saveIntentRequired:true};
+      // Native inline Rename can submit on blur before a network event or ACK
+      // reaches the worker. Never dispatch Enter after observing that blur.
+      inline.addEventListener('blur',()=>{state.inlineBlurred=true;},{once:true,capture:true});
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(inline,state.title);
+      inline.dispatchEvent(new Event('input',{bubbles:true}));
+      return {ok:true};
+    }
+    if(options.action==='save') {
+      if(options.saveIntent!==true||state.saved||state.input!==inline||inline.value!==state.title)
+        return {ok:false,reason:'title-form-changed'};
+      state.saved=true;
+      inline.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',bubbles:true,cancelable:true}));
+      return {ok:true,clicked:true};
+    }
+    return {ok:false,reason:'unknown-title-action'};
+  }
   const inputs=Array.from(document.querySelectorAll('[role="dialog"][aria-modal="true"] form input')).filter(visible);
-  const input=state.input?.isConnected?state.input:(inputs.length===1&&inputs[0]);
+  const input=state.input?.isConnected?state.input:(inputs.length===1?inputs[0]:null);
   // React may replace the input between fill and save. Rebind only inside
   // this operation's same mounted form with the already verified value.
   if(options.action==='save'&&state.input&&!state.input.isConnected&&input&&

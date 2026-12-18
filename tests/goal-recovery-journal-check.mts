@@ -6,7 +6,13 @@ type Row=Record<string,any>;
 type Manual={tabId:number;requestId:string;startedAt:number;sourceUrl:string};
 type Scope={url:string;goalId:string;operationId:string;baselineOperationId?:string|null;baselineHandoff?:{id:string;sourceUrl:string};manualStart?:Manual;tabIds?:number[]};
 type Snapshot={ok:true;meta:Row;events:Row[];firstSequence:number;head:number;scope:Scope;verification:Row};
-type Reader={read:(storage:Storage,input:Scope)=>Promise<Snapshot>;refresh:(storage:Storage,snapshot:Snapshot)=>Promise<Snapshot>};
+type ClosedPlan={ok:true;code:string;head:number;journalStartedAt:number};
+type ClosedInput={storage:Storage;owner:number;openTabIds:number[];journalError?:string;live?:()=>boolean;expectedOwner?:number;expectedOperationId?:string;expectedToken?:Row};
+type ForeignResult={requestSequences:number[];writeErrorSequences:number[]};
+type Reader={read:(storage:Storage,input:Scope)=>Promise<Snapshot>;refresh:(storage:Storage,snapshot:Snapshot)=>Promise<Snapshot>;
+ foreignSuffixEvents:(input:{storage:Storage;url:string;tabId:number;fence:Row;meta:Row;goalId?:string;operationId?:string;firstSequence?:number})=>Promise<ForeignResult>;
+ observeClosedUnspentHandoff:(input:ClosedInput)=>Promise<ClosedPlan>;
+ refreshClosedUnspentHandoff:(input:Omit<ClosedInput,'owner'>&{plan:ClosedPlan})=>Promise<ClosedPlan>};
 const url='https://chatgpt.com/c/scoped-goal',foreign='https://chatgpt.com/c/foreign-fixture';
 const metaKey='chatgpt-journal:meta',prefix='chatgpt-journal:event:';
 const key=(sequence:number)=>prefix+String(sequence).padStart(12,'0');
@@ -41,6 +47,7 @@ class Storage {
     if(names.length>this.splitAbove)throw Error('Synthetic response-size limit');
     return Object.fromEntries(names.flatMap(name=>{
       if(name===metaKey)return [[name,structuredClone(this.meta)]];
+      if(!name.startsWith(prefix))return this.data[name]===undefined?[]:[[name,structuredClone(this.data[name])]];
       const sequence=Number(name.slice(prefix.length));
       if(this.missing.has(sequence))return [];
       return [[name,structuredClone(this.data[name]||{schema:1,sequence,kind:'handoff.fixture',sourceUrl:foreign,
@@ -50,7 +57,7 @@ class Storage {
   async set(_value:Row) {this.writes++;throw Error('Recovery is read-only');}
   async remove(_keys:string[]) {this.writes++;throw Error('Recovery is read-only');}
   async clear() {this.writes++;throw Error('Recovery is read-only');}
-  sequences():number[] {return this.calls.flatMap(value=>Array.isArray(value)?value.map(name=>Number(name.slice(prefix.length))):[]);}
+  sequences():number[] {return this.calls.flatMap(value=>Array.isArray(value)?value.filter(name=>name.startsWith(prefix)).map(name=>Number(name.slice(prefix.length))):[]);}
 }
 const fixture=(head=120)=>{
   const storage=new Storage(head);
@@ -67,6 +74,15 @@ const rejects=async(storage:Storage,input:Scope=scope,code='GOAL_JOURNAL_EVENT')
   await assert.rejects(()=>reader.read(storage,input),(error:any)=>error.code===code);
   assert.equal(storage.writes,0);
 };
+
+{
+ const storage=fixture();
+ storage.put(creation(110,'current-op',{kind:'goal.wait_elapsed'}));
+ const snapshot=await reader.read(storage,scope);
+ assert.equal(snapshot.verification.anchors.find((a:Row)=>a.operationId==='current-op').eventKind,'goal.wait_elapsed');
+ storage.put(creation(110,'current-op',{kind:'goal.wait_elapsed',phase:'waiting'}));
+ await rejects(storage,scope,'GOAL_JOURNAL_ANCHOR');
+}
 
 // A large foreign prefix and tail cannot become recovery evidence or force a
 // history-wide read. Nonmonotonic wall clocks cannot discard scoped events.
@@ -254,3 +270,275 @@ for(const patch of [
   assert.ok(storage.sequences().every(sequence=>sequence>=71),'split reads never fall through to old history');
 }
 console.log('Goal recovery journal: fixed-head creation suffix, bounded foreign payloads, exact manual binding, strict gaps/corruption and incremental read-only refresh.');
+
+// This observes only the current unused token, never historical delivery.
+// The token/claims/payload remain intact; no journal history is read at all.
+const closedOwner=17,closedOperation='closed-transfer',closedRecord='chatgpt-handoff:'+closedOwner;
+function closedFixture() {
+ const storage=new Storage(200600);
+ storage.meta={sequence:200600,startedAt:1,journalFloor:200500,
+  active:{[closedOwner]:{kind:'handoff.sending',operationId:closedOperation,at:2}},requests:{},
+  handoffSourceClaims:{[foreign]:{operationId:closedOperation,tabId:closedOwner,at:1}},
+  handoffNavigationClaims:{[closedOperation]:{sourceUrl:foreign,tabId:closedOwner,at:1}}};
+ storage.data[closedRecord]={id:closedOperation,sourceUrl:foreign,stage:'sending',prompt:'Preserve exact synthetic context\n  and attachments',fileName:'context.txt'};
+ storage.data['chatgpt-goal:'+url]={id:'untouched-goal',goal:'Exact saved objective',phase:'waiting'};
+ return storage;
+}
+const observeClosed=(storage:Storage,openTabIds=[7])=>reader.observeClosedUnspentHandoff({storage,owner:closedOwner,openTabIds});
+for(const explicitFalse of [false,true]) {
+ const storage=closedFixture();
+ if(explicitFalse)Object.assign(storage.meta.active[closedOwner],{consumed:false,requestBinding:null,requestBindingSchema:1});
+ const before=JSON.stringify({meta:storage.meta,data:storage.data}),plan=await observeClosed(storage);
+ assert.equal(plan.ok,true);assert.equal(plan.code,'HANDOFF_UNSPENT_TOKEN_OBSERVED');assert.equal(plan.head,200600);assert.equal(plan.journalStartedAt,1);
+ assert.equal(Object.isFrozen(plan),true);assert.ok(JSON.stringify(plan).length<300,'public plans contain only coarse bounded metadata');
+ assert.equal(JSON.stringify(plan).includes(closedOperation),false);assert.equal(JSON.stringify(plan).includes(foreign),false);
+ assert.deepEqual(storage.sequences(),[],'current-token observation never reads the historical journal');assert.equal(storage.writes,0);
+ assert.equal(JSON.stringify({meta:storage.meta,data:storage.data}),before);
+ storage.calls=[];storage.meta.sequence=200602;
+ const fresh=await reader.refreshClosedUnspentHandoff({storage,plan,openTabIds:[7],expectedOwner:closedOwner,expectedOperationId:closedOperation,expectedToken:storage.meta.active[closedOwner]});
+ assert.equal(fresh.head,200602);assert.deepEqual(storage.sequences(),[],'refresh also checks only current state');
+ await assert.rejects(()=>reader.refreshClosedUnspentHandoff({storage,plan:structuredClone(plan),openTabIds:[]}),{code:'HANDOFF_UNSPENT_SNAPSHOT'});
+ await assert.rejects(()=>reader.refreshClosedUnspentHandoff({storage:closedFixture(),plan,openTabIds:[]}),{code:'HANDOFF_UNSPENT_SNAPSHOT'});
+ await assert.rejects(()=>reader.refreshClosedUnspentHandoff({storage,plan,openTabIds:[],expectedOwner:18}),{code:'HANDOFF_UNSPENT_SCOPE'});
+ await assert.rejects(()=>reader.refreshClosedUnspentHandoff({storage,plan,openTabIds:[],expectedOperationId:'another-operation'}),{code:'HANDOFF_UNSPENT_SCOPE'});
+ await assert.rejects(()=>reader.refreshClosedUnspentHandoff({storage,plan,openTabIds:[],expectedToken:{...storage.meta.active[closedOwner],at:3}}),{code:'HANDOFF_UNSPENT_SCOPE'});
+ assert.equal(storage.writes,0);
+}
+for(const kind of ['consumed','malformed-consumed','live','invalid-owner','invalid-open','claim-owner','claim-source','duplicate-source','navigation-owner','missing-record','record-id',
+ 'receipt','accepted','terminal','request-binding','request-index','retry-index','goal-provisional','retry-provisional','record-request','invalid-at','owner-conflict','race']) {
+ const storage=closedFixture(),active=storage.meta.active[closedOwner];let owner=closedOwner,openTabIds=[7];
+ if(kind==='consumed')active.consumed=true;
+ if(kind==='malformed-consumed')active.consumed='false';
+ if(kind==='live')openTabIds.push(closedOwner);
+ if(kind==='invalid-owner')owner=-1;
+ if(kind==='invalid-open')openTabIds=[Number.NaN];
+ if(kind==='claim-owner')storage.meta.handoffSourceClaims[foreign].tabId=18;
+ if(kind==='claim-source')storage.meta.handoffNavigationClaims[closedOperation].sourceUrl=url;
+ if(kind==='duplicate-source')storage.meta.handoffSourceClaims[url]={...storage.meta.handoffSourceClaims[foreign]};
+ if(kind==='navigation-owner')storage.meta.handoffNavigationClaims[closedOperation].tabId=18;
+ if(kind==='missing-record')delete storage.data[closedRecord];
+ if(kind==='record-id')storage.data[closedRecord].id='other-handoff';
+ if(kind==='receipt')storage.data[closedRecord].sendReceipt={};
+ if(kind==='accepted')storage.data[closedRecord].acceptance={};
+ if(kind==='terminal')storage.data[closedRecord].stage='sent';
+ if(kind==='request-binding')active.requestBinding={requestId:'observed-request'};
+ if(kind==='record-request')storage.data[closedRecord].requestWitnesses=[{requestId:'native-request'}];
+ if(kind==='request-index')storage.meta.requests.r={operationId:closedOperation,sourceUrl:foreign};
+ if(kind==='retry-index')storage.meta.retryConsumedOperations={[closedOperation]:200521};
+ if(kind==='goal-provisional')storage.data['chatgpt-goal-cas:provisional']={schema:1};
+ if(kind==='retry-provisional')storage.data['chatgpt-retry-cas:provisional']={schema:1};
+ if(kind==='invalid-at')active.at=Number.NaN;
+ if(kind==='owner-conflict')storage.meta.active[18]={...active};
+ let headers=0;
+ if(kind==='race')storage.onGet=names=>{if(names[0]===metaKey&&++headers===2)active.consumed=true;};
+ await assert.rejects(()=>reader.observeClosedUnspentHandoff({storage,owner,openTabIds}),kind);
+ assert.equal(storage.writes,0,kind+' never modifies any storage');
+}
+{
+ const storage=closedFixture();let live=true;
+ storage.onGet=names=>{if(names.includes(closedRecord))live=false;};
+ await assert.rejects(()=>reader.observeClosedUnspentHandoff({storage,owner:closedOwner,openTabIds:[],live:()=>live}),{code:'HANDOFF_UNSPENT_OBSERVATION_CANCELLED'});
+ assert.equal(storage.calls.length,2,'cancellation stops before another metadata read');assert.equal(storage.writes,0);
+}
+for(const kind of ['live','reused-id','changed-schema','changed-record','regression','new-journal','journal-error']) {
+ const storage=closedFixture(),plan=await observeClosed(storage);let openTabIds=[7];
+ if(kind==='live')openTabIds.push(closedOwner);
+ if(kind==='reused-id')storage.meta.active[closedOwner].at++;
+ if(kind==='changed-schema')storage.meta.active[closedOwner].requestBindingSchema=1;
+ if(kind==='changed-record')storage.data[closedRecord].prompt+=' Changed';
+ if(kind==='regression')storage.meta.sequence--;
+ if(kind==='new-journal')storage.meta.startedAt++;
+ await assert.rejects(()=>reader.refreshClosedUnspentHandoff({storage,plan,openTabIds,journalError:kind==='journal-error'?'Synthetic writer failure':''}),kind);
+ assert.equal(storage.writes,0);
+}
+{
+ const storage=closedFixture();storage.meta.sequence=Number.NaN;
+ await assert.rejects(()=>observeClosed(storage),{code:'HANDOFF_UNSPENT_JOURNAL_META'});
+ assert.equal(storage.writes,0);
+}
+{
+ const storage=closedFixture();let headers=0;
+ storage.onGet=names=>{if(names[0]===metaKey&&++headers===2)storage.meta.sequence++;};
+ assert.equal((await observeClosed(storage)).head,200601,'unrelated journal append does not invalidate the unchanged current token');
+ assert.equal(storage.writes,0);assert.deepEqual(storage.sequences(),[]);
+}
+console.log('Closed unused handoff token: current-state private plans, exact fingerprints/claims/payload, zero history reads/writes and changed/live/consumed/health refusals passed.');
+
+const rootUrl='https://chatgpt.com/',foreignGoal='foreign-root-goal',foreignBinding='chatgpt-goal-composer-binding:'+foreignGoal;
+function foreignFixture() {
+ const storage=new Storage(120),fence={requestSequence:100,requestId:'current-request',startedAt:1,userId:'current-user'};
+ storage.put({sequence:100,kind:'request.started',tabId:7,requestId:fence.requestId,eventAt:1,sourceUrl:url});
+ storage.put({sequence:110,kind:'request.started',tabId:8,requestId:'root-request',eventAt:100000,sourceUrl:rootUrl,observedTabUrl:rootUrl});
+ storage.put({sequence:115,kind:'goal.manual_started',tabId:8,requestId:'root-request',startedAt:100000,sourceUrl:foreign,
+  observedTabUrl:foreign,composerSourceUrl:rootUrl,goalId:foreignGoal,operationId:foreignGoal,promptKey:'/c/foreign-fixture|foreign-user:0:user',userId:'foreign-user',userSentAtMs:100005,text:'Exact foreign submitted objective'});
+ const proof=storage.data[key(115)];
+ storage.data[foreignBinding]={url:foreign,tabId:8,requestId:proof.requestId,startedAt:proof.startedAt,promptKey:proof.promptKey,
+  userId:proof.userId,userSentAtMs:proof.userSentAtMs,userText:proof.text};
+ const input={storage,url,tabId:7,fence,meta:structuredClone(storage.meta),goalId:scope.goalId,operationId:scope.operationId};
+ return {storage,fence,input,request:storage.data[key(110)],proof,binding:storage.data[foreignBinding]};
+}
+for(const [identity,pendingSource] of [[false,false],[true,false],[false,true]] as const) {
+ const f=foreignFixture();
+ if(pendingSource)f.proof.sourceUrl=rootUrl;
+ if(identity){f.proof.userSentAtMs=null;f.proof.bindingProof='request-user-id';Object.assign(f.binding,{userSentAtMs:null,bindingProof:'request-user-id'});}
+ const before=JSON.stringify({meta:f.storage.meta,data:f.storage.data}),result=await reader.foreignSuffixEvents(f.input);
+ assert.deepEqual(Array.from(result.requestSequences),[110]);assert.deepEqual(Array.from(result.writeErrorSequences),[]);
+ assert.ok(Object.isFrozen(result)&&Object.isFrozen(result.requestSequences));assert.equal(JSON.stringify(result).includes('foreign-user'),false);
+ assert.equal(JSON.stringify({meta:f.storage.meta,data:f.storage.data}),before);assert.equal(f.storage.writes,0);
+ assert.ok(f.storage.sequences().every(sequence=>sequence>=100),'foreign classification never reads the old prefix');
+ f.storage.calls=[];const delta=await reader.foreignSuffixEvents({...f.input,firstSequence:111});
+ assert.deepEqual(Array.from(delta.requestSequences),[]);assert.ok(f.storage.sequences().every(sequence=>sequence>=111));
+}
+for(const kind of ['missing-proof','missing-binding','request-owner','request-observed','automatic','current-owner','current-request-id','current-goal','current-op','null-manual-op','arbitrary-manual-op','current-route','pending-current','pending-observed-mismatch','pending-unallocated',
+ 'observed-conflict','composer-source','wrong-time','null-no-identity','wrong-user','wrong-prompt','wrong-text','wrong-binding-time','wrong-binding-owner','duplicate-proof','reused-request']) {
+ const f=foreignFixture();
+ if(kind==='missing-proof')delete f.storage.data[key(115)];
+ if(kind==='missing-binding')delete f.storage.data[foreignBinding];
+ if(kind==='request-owner')f.request.tabId=null;
+ if(kind==='request-observed')delete f.request.observedTabUrl;
+ if(kind==='automatic')f.request.operationId='automatic-root-send';
+ if(kind==='current-owner')f.request.tabId=7;
+ if(kind==='current-request-id')f.request.requestId=f.fence.requestId;
+ if(kind==='current-goal')f.proof.goalId=scope.goalId;
+ if(kind==='current-op')f.proof.operationId=scope.operationId;
+ if(kind==='null-manual-op')f.proof.operationId=null;
+ if(kind==='arbitrary-manual-op')f.proof.operationId='unrelated-operation';
+ if(kind==='current-route')f.proof.sourceUrl=url;
+ if(kind.startsWith('pending-')){f.proof.sourceUrl=rootUrl;f.proof.observedTabUrl=kind==='pending-current'?url:kind==='pending-unallocated'?rootUrl:'https://chatgpt.com/c/another-foreign';}
+ if(kind==='observed-conflict')f.proof.observedTabUrl=url;
+ if(kind==='composer-source')f.proof.composerSourceUrl=foreign;
+ if(kind==='wrong-time')f.proof.startedAt++;
+ if(kind==='null-no-identity'){f.proof.userSentAtMs=null;f.binding.userSentAtMs=null;}
+ if(kind==='wrong-user')f.binding.userId='different-native-user';
+ if(kind==='wrong-prompt')f.binding.promptKey+='changed';
+ if(kind==='wrong-text')f.binding.userText+=' Changed';
+ if(kind==='wrong-binding-time')f.binding.userSentAtMs++;
+ if(kind==='wrong-binding-owner')f.binding.tabId=9;
+ if(kind==='duplicate-proof')f.storage.put({...f.proof,sequence:116});
+ if(kind==='reused-request')f.storage.put({...f.request,sequence:111,sourceUrl:url,observedTabUrl:url,tabId:9});
+ assert.deepEqual(Array.from((await reader.foreignSuffixEvents(f.input)).requestSequences),[],kind+' remains unresolved under the caller strict fence');
+ assert.equal(f.storage.writes,0);
+}
+for(const kind of ['foreign','legacy','unknown','current-owner','current-route','root-route','empty-routes','null-route','current-goal','current-op','bad-schema','goal-no-id','overflow']) {
+ const f=foreignFixture(),context:Row={schema:1,tabId:8,kind:'request.started',routes:[foreign],unknown:false};
+ if(kind==='unknown')context.unknown=true;
+ if(kind==='current-owner')context.tabId=7;
+ if(kind==='current-route')context.routes.push(url);
+ if(kind==='root-route')context.routes=[rootUrl];
+ if(kind==='empty-routes')context.routes=[];
+ if(kind==='null-route')context.routes=[null];
+ if(kind==='current-goal')context.goalId=scope.goalId;
+ if(kind==='current-op')context.operationId=scope.operationId;
+ if(kind==='bad-schema')context.schema=2;
+ if(kind==='goal-no-id')context.kind='goal.send_intent';
+ f.storage.put({sequence:116,kind:'watcher.started',sourceUrl:url,previousWriteError:'Synthetic failure',
+  ...(kind==='legacy'?{}:{previousWriteContexts:kind==='overflow'?Array(17).fill(context):[context]})});
+ const result=await reader.foreignSuffixEvents(f.input);
+ assert.deepEqual(Array.from(result.writeErrorSequences),kind==='foreign'?[116]:[],kind+' write error classification');assert.equal(f.storage.writes,0);
+}
+{
+ const f=foreignFixture();f.storage.missing.add(112);
+ await assert.rejects(()=>reader.foreignSuffixEvents(f.input),{code:'GOAL_JOURNAL_EVENT'});assert.equal(f.storage.writes,0);
+}
+for(const kind of ['manual','automatic','both','index-moved','index-deleted','immutable-uid-conflict','immutable-request-conflict','wrong-sequence','wrong-owner','wrong-proof','wrong-time','wrong-uid','wrong-prompt','wrong-route','current-goal','current-op','operation-conflict','duplicate','route-conflict']) {
+ const f=foreignFixture();
+ if(!['both','index-moved','index-deleted','immutable-uid-conflict','immutable-request-conflict','route-conflict'].includes(kind))delete f.storage.data[key(115)];
+ const binding:Row={sequence:117,kind:'request.source_bound',requestSequence:110,requestId:'root-request',startedAt:100000,
+  tabId:8,userId:'foreign-user',promptKey:'/c/foreign-fixture|foreign-user:0:user',sourceUrl:foreign,
+  nativeUserSentAtMs:100005,proof:'captured-native-user',operationId:null};
+ if(kind==='automatic'){f.request.operationId='foreign-automatic';binding.operationId='foreign-automatic';}
+ if(kind==='wrong-sequence')binding.requestSequence--;
+ if(kind==='wrong-owner')binding.tabId=9;
+ if(kind==='wrong-proof')binding.proof='unverified';
+ if(kind==='wrong-time')binding.nativeUserSentAtMs+=20000;
+ if(kind==='wrong-uid')binding.userId=f.fence.userId;
+ if(kind==='wrong-prompt')binding.promptKey='/c/other|user';
+ if(kind==='wrong-route')binding.sourceUrl=url;
+ if(kind==='current-goal')binding.goalId=scope.goalId;
+ if(kind==='current-op'){f.request.operationId=scope.operationId;binding.operationId=scope.operationId;}
+ if(kind==='operation-conflict')binding.operationId='different-automatic';
+ if(kind==='route-conflict'){binding.sourceUrl='https://chatgpt.com/c/another-foreign';binding.promptKey='/c/another-foreign|foreign-user:0:user';delete f.storage.data[foreignBinding];}
+ if(kind==='index-moved')f.binding.url='https://chatgpt.com/c/foreign-handoff-target';
+ if(kind==='index-deleted')delete f.storage.data[foreignBinding];
+ if(kind==='immutable-uid-conflict'){f.proof.userId='another-user';f.binding.userId='another-user';delete f.storage.data[foreignBinding];}
+ if(kind==='immutable-request-conflict'){f.proof.startedAt++;f.binding.url='https://chatgpt.com/c/foreign-handoff-target';}
+ f.storage.put(binding);
+ if(kind==='duplicate')f.storage.put({...binding,sequence:118});
+ const result=await reader.foreignSuffixEvents(f.input);
+ assert.deepEqual(Array.from(result.requestSequences),['manual','automatic','both','index-moved','index-deleted'].includes(kind)?[110]:[],kind+' typed ROOT source classification');
+ assert.equal(f.storage.writes,0);
+}
+console.log('Foreign suffix classification: persisted Goal/native ROOT source proof, strict identities/reuse/lineage/gaps, scoped errors only and zero writes passed.');
+const wireRoute='https://chatgpt.com/c/abcdef01-2345-6789-abcd-ef0123456789',wireUser='10000000-0000-0000-0000-000000000008';
+for(const kind of ['foreign','automatic','missing','null','bad-url','array-url','bad-uid','bad-proof','bad-schema','bad-clock','current-route','current-user','current-goal','current-op','duplicate',
+ 'native-matches','native-route-conflict','native-uid-conflict','native-request-conflict','manual-matches','manual-route-conflict','manual-uid-conflict']) {
+ const f=foreignFixture();delete f.storage.data[key(115)];delete f.storage.data[foreignBinding];
+ Object.assign(f.request,{schema:1,wireSourceUrl:wireRoute,wireUserId:wireUser,wireSourceProof:'captured-conversation-id'});
+ if(kind==='automatic')f.request.operationId='foreign-automatic-wire';
+ if(kind==='missing')delete f.request.wireSourceUrl;
+ if(kind==='null')f.request.wireSourceUrl=null;
+ if(kind==='bad-url')f.request.wireSourceUrl='https://chatgpt.com/c/not-a-uuid';
+ if(kind==='array-url')f.request.wireSourceUrl=[wireRoute];
+ if(kind==='bad-uid')f.request.wireUserId='short';
+ if(kind==='bad-proof')f.request.wireSourceProof='url-guess';
+ if(kind==='bad-schema')delete f.request.schema;
+ if(kind==='bad-clock')f.request.eventAt=Number.NaN;
+ if(kind==='current-route'){f.input.url=wireRoute;f.storage.data[key(100)].sourceUrl=wireRoute;}
+ if(kind==='current-user')f.fence.userId=wireUser;
+ if(kind==='current-goal')f.request.goalId=scope.goalId;
+ if(kind==='current-op')f.request.operationId=scope.operationId;
+ if(kind==='duplicate')f.storage.put({...f.request,sequence:111});
+ if(kind.startsWith('native-')) {
+  const proof:Row={schema:1,sequence:115,kind:'request.source_bound',tabId:8,requestSequence:110,requestId:f.request.requestId,startedAt:100000,
+   sourceUrl:wireRoute,promptKey:new URL(wireRoute).pathname+'|wire-user:0:user',userId:wireUser,nativeUserSentAtMs:100005,proof:'captured-native-user'};
+  if(kind==='native-route-conflict'){proof.sourceUrl=foreign;proof.promptKey='/c/foreign-fixture|wire-user:0:user';}
+  if(kind==='native-uid-conflict')proof.userId='10000000-0000-0000-0000-000000000009';
+  if(kind==='native-request-conflict')proof.startedAt++;
+  f.storage.put(proof);
+ }
+ if(kind.startsWith('manual-')) {
+  const proof:Row={...f.proof,sequence:115,sourceUrl:rootUrl,observedTabUrl:wireRoute,userId:wireUser,promptKey:new URL(wireRoute).pathname+'|wire-user:0:user'};
+  if(kind==='manual-route-conflict')proof.observedTabUrl=foreign;
+  if(kind==='manual-uid-conflict')proof.userId='10000000-0000-0000-0000-000000000009';
+  f.storage.put(proof);
+ }
+ const result=await reader.foreignSuffixEvents(f.input);
+ assert.deepEqual(Array.from(result.requestSequences),['foreign','automatic','native-matches','manual-matches'].includes(kind)?[110]:[],kind+' additive wire authority');
+ assert.equal(f.request.sourceUrl,rootUrl);assert.equal(f.request.observedTabUrl,rootUrl);assert.equal(f.storage.writes,0);
+}
+// The real journal producer must keep ROOT semantics while stamping wire
+// provenance. Resolve that committed row without a later CP/native witness.
+for(const kind of ['foreign','missing','null','malformed','current']) {
+ const data:Row={},writes:Row[]=[];
+ const storage={get:async(names:string|string[])=>structuredClone(Object.fromEntries((Array.isArray(names)?names:[names]).map(name=>[name,data[name]]))),
+  set:async(values:Row)=>{writes.push(structuredClone(values));Object.assign(data,structuredClone(values));}};
+ const context=createContext({URL,console,chrome:{runtime:{getManifest:()=>({version:'synthetic-wire'})},storage:{local:storage}}});
+ runInContext(readFileSync('extension/journal-store.js','utf8'),context);runInContext(readFileSync('extension/goal-recovery-journal.js','utf8'),context);
+ const currentUrl=kind==='current'?wireRoute:url;
+ const anchor=await context.appendJournal({kind:'request.started',sourceUrl:currentUrl,requestId:'actual-current',eventAt:1},{id:7,url:currentUrl});
+ await context.appendJournal({kind:'tab.updated'},{id:8,url:rootUrl});
+ const details={tabId:8,requestId:'actual-wire-root',timeStamp:100000,documentUrl:rootUrl};
+ const captured=kind==='missing'?undefined:kind==='null'?null:{url:kind==='malformed'?wireRoute+'-bad':wireRoute,userId:wireUser};
+ const started=await context.journalRequest('request.started',details,captured),record=data[key(started.sequence)],before=JSON.stringify(data),count=writes.length;
+ assert.equal(record.sourceUrl,rootUrl);assert.equal(record.observedTabUrl,rootUrl);
+ const result=await context.ChatGPTGoalRecoveryJournal.foreignSuffixEvents({storage,url:currentUrl,tabId:7,
+  fence:{requestSequence:anchor.sequence,requestId:'actual-current',userId:'actual-current-user'},meta:data[metaKey],goalId:scope.goalId,operationId:scope.operationId});
+ assert.deepEqual(Array.from(result.requestSequences),kind==='foreign'?[started.sequence]:[],kind+' actual additive wire producer');
+ assert.equal(JSON.stringify(data),before);assert.equal(writes.length,count,'wire classification never writes');
+}
+{
+ const f=foreignFixture();f.storage.meta.sequence=300;f.input.meta=structuredClone(f.storage.meta);
+ for(let i=0;i<65;i++)f.storage.put({sequence:150+i,kind:'request.started',tabId:8,requestId:'bounded-root-'+i,eventAt:100000+i,sourceUrl:rootUrl,observedTabUrl:rootUrl});
+ await assert.rejects(()=>reader.foreignSuffixEvents(f.input),{code:'GOAL_JOURNAL_OVERFLOW'});assert.equal(f.storage.writes,0);
+}
+
+// More than one batch of proven foreign ROOT requests must not permanently
+// starve a matured wait. Duplicate identity in another batch remains unknown.
+for(const duplicate of [false,true]) {
+ const f=foreignFixture();f.storage.meta.sequence=300;f.input.meta=structuredClone(f.storage.meta);
+ for(let i=0;i<130;i++)f.storage.put({schema:1,sequence:150+i,kind:'request.started',tabId:8,requestId:'proven-root-'+i,eventAt:100000+i,sourceUrl:rootUrl,observedTabUrl:rootUrl,wireSourceUrl:wireRoute,wireUserId:wireUser,wireSourceProof:'captured-conversation-id'});
+ if(duplicate)f.storage.put({schema:1,sequence:295,kind:'request.started',tabId:9,requestId:'proven-root-0',eventAt:100000,sourceUrl:foreign,observedTabUrl:foreign});
+ const result=await reader.foreignSuffixEvents(f.input);assert.equal(result.requestSequences.length,duplicate?130:131);
+ assert.equal(result.requestSequences.includes(150),!duplicate,'cross-batch duplicate cannot acquire a foreign proof');
+ assert.equal(f.storage.writes,0);
+}
